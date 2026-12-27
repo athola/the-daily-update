@@ -109,6 +109,7 @@ fn empty_dashboard_shows_placeholders() {
         &render(&empty_app()),
         &[
             "No news available",
+            "┌ STOCKS ",
             "No stocks in watchlist",
             "Weather unavailable",
         ],

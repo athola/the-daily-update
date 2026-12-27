@@ -217,6 +217,13 @@ mod tests {
         assert!(client.get_cached_name("NONEXISTENT_XYZ_999").is_none());
     }
 
+    #[tokio::test]
+    async fn resolve_name_uses_cache_before_the_network() {
+        let client = make_test_client();
+        client.cache_name("AAPL", "Apple Inc");
+        assert_eq!(client.resolve_name("AAPL").await, "Apple Inc");
+    }
+
     #[test]
     fn test_name_cache_overwrites_existing() {
         let client = make_test_client();

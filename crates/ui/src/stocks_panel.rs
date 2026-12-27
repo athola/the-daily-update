@@ -34,10 +34,8 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
 
     let block = panel_block(title_parts, &app.errors.stocks, is_active);
 
+    let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    // Inner area for stock cards
-    let inner = Block::default().inner(area);
 
     if app.stocks.is_empty() {
         let msg = Paragraph::new("No stocks in watchlist. Press 's' to add some.")
@@ -64,7 +62,6 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
     let card_areas = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(constraints)
-        .margin(1)
         .split(inner);
 
     // Render each stock card

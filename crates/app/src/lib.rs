@@ -55,6 +55,10 @@ pub struct App {
     fetch_rx: Option<mpsc::Receiver<FetchUpdate>>,
     /// Handle to current background fetch task
     fetch_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Shared across fetches so API clients keep their connections and name cache
+    fetcher: Arc<BackgroundFetcher>,
+    /// Symbols to fetch once the current fetch completes
+    pending_symbols: Vec<String>,
     /// Selected date for news filtering (None = today)
     pub selected_date: Option<NaiveDate>,
 }
@@ -127,6 +131,8 @@ impl App {
             watchlist
         };
 
+        let fetcher = Arc::new(BackgroundFetcher::new(config.clone()));
+
         Self {
             running: true,
             config,
@@ -146,6 +152,8 @@ impl App {
             errors: PanelErrors::default(),
             fetch_rx: None,
             fetch_handle: None,
+            fetcher,
+            pending_symbols: Vec::new(),
             selected_date: None,
         }
     }
@@ -159,11 +167,13 @@ impl App {
 
         self.fetching = true;
         self.errors = PanelErrors::default();
+        // The full fetch below covers the whole watchlist
+        self.pending_symbols.clear();
 
         let (tx, rx) = mpsc::channel(FETCH_CHANNEL_CAPACITY);
         self.fetch_rx = Some(rx);
 
-        let fetcher = BackgroundFetcher::new(self.config.clone());
+        let fetcher = Arc::clone(&self.fetcher);
         let db = Arc::clone(&self.db);
         let watchlist = self.watchlist.clone();
         let from_date = self.selected_date;
@@ -173,19 +183,12 @@ impl App {
         }));
     }
 
-    /// Fetch stock data for additional symbols (non-blocking)
-    /// Creates a new channel for receiving stock updates
-    pub fn fetch_additional_stocks(&mut self, symbols: Vec<String>) {
-        if symbols.is_empty() {
-            return;
-        }
+    /// Fetch stock data for additional symbols (non-blocking).
+    /// Replaces the fetch channel, so call only when no fetch is running.
+    fn fetch_additional_stocks(&mut self, symbols: Vec<String>) {
+        self.fetching = true;
 
-        // Abort any in-flight fetch task
-        if let Some(handle) = self.fetch_handle.take() {
-            handle.abort();
-        }
-
-        let fetcher = BackgroundFetcher::new(self.config.clone());
+        let fetcher = Arc::clone(&self.fetcher);
         let db = Arc::clone(&self.db);
 
         // Create new channel for stock updates
@@ -245,20 +248,21 @@ impl App {
             }
         }
 
-        // D1 fix: Complete the current fetch BEFORE starting additional fetches,
-        // so fetch_additional_stocks can set a new fetch_rx without it being nulled.
+        if news_updated {
+            let new_symbols = self.auto_populate_watchlist();
+            self.pending_symbols.extend(new_symbols);
+        }
+
+        // Newly mentioned stocks wait for the current fetch to complete: starting
+        // sooner would cancel its weather and stock updates.
         if should_complete {
             self.fetching = false;
             self.fetch_rx = None;
             self.fetch_handle = None;
-        }
 
-        if news_updated {
-            let new_symbols = self.auto_populate_watchlist();
-
-            // Fetch data for newly added stocks immediately
-            if !new_symbols.is_empty() {
-                self.fetch_additional_stocks(new_symbols);
+            let symbols = std::mem::take(&mut self.pending_symbols);
+            if !symbols.is_empty() {
+                self.fetch_additional_stocks(symbols);
             }
         }
     }
@@ -523,7 +527,9 @@ impl StockBrowserState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use data::test_helpers::{create_test_news_item, create_test_stock_data};
+    use data::test_helpers::{
+        create_test_news_item, create_test_stock_data, create_test_weather_data,
+    };
 
     fn app_with_db(db: Database) -> App {
         App::new(Config::default(), db)
@@ -701,6 +707,42 @@ mod tests {
         assert_eq!(app.errors.weather.as_deref(), Some("w"));
         assert_eq!(app.errors.stocks.as_deref(), Some("s"));
         assert!(!app.fetching);
+    }
+
+    #[tokio::test]
+    async fn new_mentions_do_not_interrupt_the_running_fetch() {
+        let mut app = make_test_app();
+        let (tx, rx) = mpsc::channel(FETCH_CHANNEL_CAPACITY);
+        app.fetching = true;
+        app.fetch_rx = Some(rx);
+        app.fetch_handle = Some(tokio::spawn(std::future::pending()));
+
+        // News lands first and mentions a company outside the watchlist
+        let _ = tx.try_send(FetchUpdate::NewsUpdated(news(&["Tesla opens factory"])));
+        app.process_fetch_updates();
+        assert!(app.watchlist.contains(&"TSLA".to_string()));
+
+        // The rest of the same fetch arrives on a later tick
+        let _ = tx.try_send(FetchUpdate::WeatherUpdated(
+            create_test_weather_data("Boston"),
+            WeatherSource::Default,
+        ));
+        let _ = tx.try_send(FetchUpdate::StocksUpdated(vec![create_test_stock_data(
+            "SPY",
+        )]));
+        let _ = tx.try_send(FetchUpdate::Complete);
+        app.process_fetch_updates();
+
+        assert_eq!(app.weather.as_ref().unwrap().location, "Boston");
+        assert_eq!(app.stocks[0].symbol, "SPY");
+
+        // Only then does the follow-up for the new symbol run, to completion
+        assert!(app.fetching);
+        let follow_up = app.fetch_handle.take().expect("follow-up fetch started");
+        follow_up.await.unwrap();
+        app.process_fetch_updates();
+        assert!(!app.fetching);
+        assert!(app.fetch_rx.is_none());
     }
 
     // === Watchlist ===

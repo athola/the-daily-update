@@ -13,13 +13,18 @@ const WEATHER_API_BASE_URL: &str = "https://api.openweathermap.org/data/2.5";
 #[derive(Debug, Error)]
 pub enum WeatherApiError {
     #[error("HTTP request failed: {0}")]
-    RequestFailed(#[from] reqwest::Error),
-
-    #[error("Failed to parse response: {0}")]
-    ParseError(String),
+    RequestFailed(#[source] reqwest::Error),
 
     #[error("API error: {0}")]
     ApiError(String),
+}
+
+impl From<reqwest::Error> for WeatherApiError {
+    /// Drops the URL: OpenWeatherMap takes the API key as a query parameter,
+    /// and these errors are shown in the UI.
+    fn from(error: reqwest::Error) -> Self {
+        Self::RequestFailed(error.without_url())
+    }
 }
 
 /// Response from OpenWeatherMap /data/2.5/weather endpoint
@@ -150,10 +155,7 @@ impl WeatherClient {
             return Ok(None);
         }
 
-        let results: Vec<GeocodingResponse> = response
-            .json()
-            .await
-            .map_err(|e| WeatherApiError::ParseError(e.to_string()))?;
+        let results: Vec<GeocodingResponse> = response.json().await?;
 
         Ok(results.first().map(|r| (r.lat, r.lon)))
     }
@@ -307,6 +309,26 @@ mod tests {
         ] {
             assert_eq!(normalize_location(location), location);
         }
+    }
+
+    #[tokio::test]
+    async fn request_errors_do_not_expose_the_api_key() {
+        // Nothing listens on port 1, so this is refused or times out locally
+        let error = Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap()
+            .get("http://127.0.0.1:1/weather")
+            .query(&[("appid", "SECRET")])
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("SECRET"));
+
+        let error = WeatherApiError::from(error);
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+        assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
     }
 
     #[test]
