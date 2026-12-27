@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 app = { workspace = true }
 data = { workspace = true }
-config = { workspace = true }
 ratatui = { workspace = true }
 chrono = { workspace = true }
 

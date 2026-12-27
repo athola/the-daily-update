@@ -4,12 +4,13 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState},
+    widgets::{List, ListItem, ListState},
     Frame,
 };
 
+use super::layout::panel_block;
+use super::relative_time::format_relative_time;
 use app::{App, Panel};
-use data::cache::format_relative_time;
 
 /// Render the news panel
 pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -25,21 +26,7 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    if let Some(err) = &app.errors.news {
-        title_parts.push(Span::styled(
-            format!("⚠ {} ", err),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-
-    let block = Block::default()
-        .title(Line::from(title_parts))
-        .borders(Borders::ALL)
-        .border_style(if is_active {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
+    let block = panel_block(title_parts, &app.errors.news, is_active);
 
     // Build list items
     let items: Vec<ListItem> = if app.news.is_empty() {

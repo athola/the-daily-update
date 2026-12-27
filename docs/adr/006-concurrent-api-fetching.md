@@ -10,7 +10,8 @@ the sum of all three round trips.
 
 ## Decision
 Fetch news first, as it may influence weather location selection. Then fetch weather
-and stocks concurrently using `tokio::join!`:
+and stocks concurrently using `tokio::join!`. Only weather depends on the news result;
+stocks waits as well to keep the flow simple:
 
 ```
 news  ---|
@@ -31,5 +32,5 @@ news  ---|
   some failure scenarios)
 
 ### Neutral
-- The dependency on news completing first is a domain requirement, not an architectural
-  limitation
+- Weather waiting for news is a domain requirement; stocks waiting is not, and could be
+  lifted if latency matters

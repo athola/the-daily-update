@@ -1,34 +1,25 @@
-# ADR-007: Cache Staleness Strategy and Data Pruning
+# ADR-007: Cached Startup Data and Pruning
 
 ## Status
-Accepted
+Accepted (amended: staleness thresholds removed)
 
 ## Context
-Without staleness checks, every application launch triggers API calls regardless of
-whether cached data is still fresh. Without pruning, the SQLite database grows
-unboundedly over time.
+Showing nothing until the network responds makes startup feel slow and leaves the app
+useless offline. Without pruning, the SQLite database could keep old news indefinitely.
 
 ## Decision
-Introduce `CacheConfig` with per-domain staleness thresholds:
+On startup, delete news older than 7 days, display whatever the database holds, then
+always start a background refresh.
 
-- **News**: 1 hour
-- **Weather**: 30 minutes
-- **Stocks**: 15 minutes
-
-Before fetching, check the age of cached data. If data is within its staleness window,
-serve from cache and skip the API call. On startup, run `prune_old_data` to delete
-records older than 7 days.
+An earlier version of this ADR also specified per-domain staleness thresholds
+(`CacheConfig`, `is_stale`) for skipping API calls while cached data was fresh. The
+helpers were never called outside tests, so they were removed. Reintroduce them together
+with the check in `fetch` if API quota becomes a concern.
 
 ## Consequences
 ### Positive
-- Reduces unnecessary API calls, preserving rate-limit quota
-- Bounded database size due to periodic pruning
-- Faster startup when cached data is still fresh
+- Instant startup, and cached data remains visible when offline
+- Bounded news retention without a background cleanup task
 
 ### Negative
-- Users may see slightly stale data until the next fetch cycle
-- Staleness thresholds are static; changing them requires a configuration update
-
-### Neutral
-- The 7-day retention window is a reasonable default for a daily news aggregator
-- Pruning on startup is simple and avoids the need for a background cleanup task
+- Every launch uses API quota, even when the cache is fresh

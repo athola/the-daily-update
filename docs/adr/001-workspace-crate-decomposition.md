@@ -13,12 +13,12 @@ Decompose the project into a Cargo workspace with 7 crates arranged as a directe
 acyclic graph:
 
 - **config** (leaf) -- settings, setup wizard, environment handling
-- **data** (leaf) -- SQLite schema, cache logic, persistence types
+- **data** (leaf) -- SQLite schema and persistence types
 - **api** (depends on data) -- provider traits and concrete API clients
 - **fetch** (depends on api, data, config) -- background orchestration of API calls
-- **app** (depends on fetch, data, config) -- application state machine
-- **ui** (depends on app) -- Ratatui-based TUI rendering
-- **daily-update** (binary, depends on ui, app) -- entry point
+- **app** (depends on fetch, api, data, config) -- application state machine
+- **ui** (depends on app, data) -- Ratatui-based TUI rendering
+- **daily-update** (binary, depends on ui, app, data, config) -- entry point
 
 ## Consequences
 ### Positive

@@ -1,8 +1,10 @@
 //! Main layout composition
 
-use chrono::Utc;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
     Frame,
 };
 
@@ -49,20 +51,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 
 /// Render the status bar
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    use ratatui::style::{Color, Style};
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::Paragraph;
-
     let mut spans = vec![];
-
-    // Offline indicator
-    if app.offline {
-        spans.push(Span::styled(
-            " OFFLINE ",
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        ));
-        spans.push(Span::raw(" "));
-    }
 
     // Fetching indicator
     if app.fetching {
@@ -74,12 +63,9 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Date selector
-    let today = Utc::now().date_naive();
-    let effective_date = app.selected_date.unwrap_or(today);
-    let date_display = if effective_date == today {
-        "Today".to_string()
-    } else {
-        effective_date.format("%a %b %d").to_string()
+    let date_display = match app.selected_date {
+        None => "Today".to_string(),
+        Some(date) => date.format("%a %b %d").to_string(),
     };
 
     spans.push(Span::styled("◀ ", Style::default().fg(Color::DarkGray)));
@@ -103,8 +89,32 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(status, area);
 }
 
+/// Bordered block for a main panel, showing its error and highlighting it when active
+pub(crate) fn panel_block<'a>(
+    mut title: Vec<Span<'a>>,
+    error: &Option<String>,
+    is_active: bool,
+) -> Block<'a> {
+    if let Some(err) = error {
+        title.push(Span::styled(
+            format!("⚠ {} ", err),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+
+    let border = if is_active {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    Block::default()
+        .title(Line::from(title))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border))
+}
+
 /// Calculate the area for a centered modal
-pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

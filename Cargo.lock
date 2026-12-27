@@ -46,14 +46,12 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.17",
- "tokio",
 ]
 
 [[package]]
 name = "app"
 version = "0.1.1"
 dependencies = [
- "anyhow",
  "api",
  "chrono",
  "config",
@@ -138,7 +136,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -214,7 +211,6 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "app",
- "chrono",
  "config",
  "crossterm",
  "data",
@@ -265,8 +261,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "rusqlite",
- "serde",
- "serde_json",
 ]
 
 [[package]]

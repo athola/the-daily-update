@@ -1,8 +1,9 @@
 //! UI components for the TUI
 
-pub mod help_overlay;
+mod help_overlay;
 pub mod layout;
-pub mod news_panel;
-pub mod stock_browser;
-pub mod stocks_panel;
-pub mod weather_widget;
+mod news_panel;
+mod relative_time;
+mod stock_browser;
+mod stocks_panel;
+mod weather_widget;

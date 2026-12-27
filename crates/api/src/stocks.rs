@@ -54,9 +54,7 @@ impl StocksClient {
     pub fn new(api_key: ApiKey) -> Result<Self, reqwest::Error> {
         Ok(Self {
             api_key,
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()?,
+            client: crate::http_client()?,
             name_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -113,11 +111,6 @@ impl StocksClient {
         }
 
         symbol.to_uppercase()
-    }
-
-    /// Get default watchlist symbols
-    pub fn default_watchlist() -> Vec<String> {
-        vec!["SPY".to_string(), "QQQ".to_string(), "DIA".to_string()]
     }
 
     /// Get available stocks for the browser
@@ -193,13 +186,10 @@ impl crate::StocksProvider for StocksClient {
             .map(|(item, name)| {
                 let symbol = item.ticker.to_uppercase();
                 let change_percent = match (item.last_price, item.prev_close) {
-                    (Some(last), Some(prev)) if prev > 0.0 => {
-                        Some(((last - prev) / prev) * 100.0)
-                    }
+                    (Some(last), Some(prev)) if prev > 0.0 => Some(((last - prev) / prev) * 100.0),
                     _ => None,
                 };
                 StockData {
-                    id: None,
                     symbol,
                     name: Some(name),
                     price: item.last_price,
@@ -222,16 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn test_name_cache_stores_and_retrieves() {
-        let client = make_test_client();
-        client.cache_name("TEST_SYM", "Test Company");
-        assert_eq!(
-            client.get_cached_name("TEST_SYM"),
-            Some("Test Company".to_string())
-        );
-    }
-
-    #[test]
     fn test_name_cache_returns_none_for_unknown() {
         let client = make_test_client();
         assert!(client.get_cached_name("NONEXISTENT_XYZ_999").is_none());
@@ -246,13 +226,6 @@ mod tests {
             client.get_cached_name("OVERWRITE_SYM"),
             Some("New Name".to_string())
         );
-    }
-
-    #[test]
-    fn test_default_watchlist() {
-        let watchlist = StocksClient::default_watchlist();
-        assert!(watchlist.contains(&"SPY".to_string()));
-        assert_eq!(watchlist.len(), 3);
     }
 
     #[test]

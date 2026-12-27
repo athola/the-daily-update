@@ -6,9 +6,25 @@ pub mod news;
 pub mod stocks;
 pub mod weather;
 
+use std::time::Duration;
+
 use chrono::NaiveDate;
 use data::models::{NewsItem, StockData, WeatherData};
 use thiserror::Error;
+
+const USER_AGENT: &str = concat!(
+    "TheDailyUpdate/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/athola/the-daily-update)"
+);
+
+/// HTTP client configuration shared by all providers
+fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(30))
+        .build()
+}
 
 /// Trait for news data providers
 pub trait NewsProvider {
@@ -53,7 +69,6 @@ pub enum ApiKeyError {
 ///
 /// Provides type safety and validation for API keys used across
 /// all API clients (news, weather, stocks).
-#[derive(Debug, Clone)]
 pub struct ApiKey(String);
 
 impl std::str::FromStr for ApiKey {
@@ -79,44 +94,9 @@ impl std::str::FromStr for ApiKey {
 }
 
 impl ApiKey {
-    /// Create an ApiKey without validation (for trusted sources like env vars)
-    pub fn from_trusted(key: String) -> Self {
-        Self(key)
-    }
-
     /// Get the key as a string slice
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// Check if the key appears to be a placeholder/test key
-    pub fn is_placeholder(&self) -> bool {
-        let lower = self.0.to_lowercase();
-        lower.contains("your-key")
-            || lower.contains("placeholder")
-            || lower == "test"
-            || lower == "demo"
-    }
-}
-
-impl AsRef<str> for ApiKey {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ApiKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Mask the key for security in logs/display
-        // Use .chars() to avoid panicking on non-ASCII from from_trusted()
-        let chars: Vec<char> = self.0.chars().collect();
-        if chars.len() > 8 {
-            let prefix: String = chars[..4].iter().collect();
-            let suffix: String = chars[chars.len() - 4..].iter().collect();
-            write!(f, "{}...{}", prefix, suffix)
-        } else {
-            write!(f, "****")
-        }
     }
 }
 
@@ -125,60 +105,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_valid_api_key() {
-        let key: Result<ApiKey, _> = "abc123-def456".parse();
-        assert!(key.is_ok());
-        assert_eq!(key.unwrap().as_str(), "abc123-def456");
+    fn valid_key_is_trimmed_and_accepted() {
+        let key: ApiKey = " abc123-def_456 ".parse().unwrap();
+        assert_eq!(key.as_str(), "abc123-def_456");
     }
 
     #[test]
-    fn test_empty_api_key() {
-        let key: Result<ApiKey, _> = "".parse();
-        assert!(matches!(key, Err(ApiKeyError::Empty)));
+    fn blank_keys_are_rejected() {
+        for blank in ["", "   "] {
+            assert!(matches!(blank.parse::<ApiKey>(), Err(ApiKeyError::Empty)));
+        }
     }
 
     #[test]
-    fn test_whitespace_only_key() {
-        let key: Result<ApiKey, _> = "   ".parse();
-        assert!(matches!(key, Err(ApiKeyError::Empty)));
-    }
-
-    #[test]
-    fn test_placeholder_detection() {
-        let key = ApiKey::from_trusted("your-key-here".to_string());
-        assert!(key.is_placeholder());
-
-        let real = ApiKey::from_trusted("abc123def456".to_string());
-        assert!(!real.is_placeholder());
-    }
-
-    #[test]
-    fn test_display_masks_key() {
-        let key = ApiKey::from_trusted("1234567890abcdef".to_string());
-        let display = format!("{}", key);
-        assert!(!display.contains("567890abc"));
-        assert!(display.contains("..."));
-    }
-
-    #[test]
-    fn test_invalid_characters_rejected() {
-        let key: Result<ApiKey, _> = "abc!@#def".parse();
-        assert!(matches!(key, Err(ApiKeyError::InvalidCharacters)));
-    }
-
-    #[test]
-    fn test_display_short_key_fully_masked() {
-        let key = ApiKey::from_trusted("short".to_string());
-        let display = format!("{}", key);
-        assert_eq!(display, "****");
-    }
-
-    #[test]
-    fn test_display_non_ascii_key_does_not_panic() {
-        // from_trusted bypasses validation, so non-ASCII is possible
-        let key = ApiKey::from_trusted("café1234résumé".to_string());
-        let display = format!("{}", key);
-        // Should mask without panicking on multi-byte char boundaries
-        assert!(display.contains("..."));
+    fn invalid_characters_are_rejected() {
+        assert!(matches!(
+            "abc!@#def".parse::<ApiKey>(),
+            Err(ApiKeyError::InvalidCharacters)
+        ));
     }
 }

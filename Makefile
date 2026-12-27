@@ -4,8 +4,7 @@
 # Uses Cargo workspace for modular compilation
 
 .PHONY: help lint test test-unit test-integration test-verbose test-crate \
-        build release clean check fmt fmt-check run info all precommit ci \
-        validate-makefile install
+        build release clean check fmt fmt-check run all precommit ci install
 
 # Default target
 .DEFAULT_GOAL := help
@@ -73,26 +72,6 @@ install: release ## Install the release binary via cargo
 clean: ## Clean build artifacts
 	cargo clean
 
-##@ Demo & Features
-
-info: ## Show feature keybindings for demos
-	@echo "$(CYAN)The Daily Update - Feature Demo$(RESET)"
-	@echo ""
-	@echo "$(YELLOW)Date Navigation:$(RESET)"
-	@echo "  $(GREEN)←/→$(RESET) or $(GREEN)h/l$(RESET)  Navigate dates (past 7 days)"
-	@echo "  $(GREEN)d$(RESET)            Jump to today"
-	@echo ""
-	@echo "$(YELLOW)Navigation:$(RESET)"
-	@echo "  $(GREEN)↑/↓$(RESET) or $(GREEN)j/k$(RESET)  Navigate news headlines"
-	@echo "  $(GREEN)Tab$(RESET)          Switch panels"
-	@echo ""
-	@echo "$(YELLOW)Actions:$(RESET)"
-	@echo "  $(GREEN)r$(RESET)            Refresh data"
-	@echo "  $(GREEN)w$(RESET)            Toggle weather"
-	@echo "  $(GREEN)s$(RESET)            Stock browser"
-	@echo "  $(GREEN)?$(RESET)            Help overlay"
-	@echo "  $(GREEN)q$(RESET)            Quit"
-
 ##@ Quality Assurance
 
 all: ## Run full quality pipeline (format, lint, test, build)
@@ -106,6 +85,3 @@ ci: fmt-check lint test build ## Full CI pipeline (non-mutating format check)
 
 precommit: lint test ## Run pre-commit checks (lint and test)
 	@echo "$(GREEN)Pre-commit checks passed!$(RESET)"
-
-validate-makefile: ## Validate Makefile syntax
-	@$(MAKE) -n help > /dev/null 2>&1 && echo "$(GREEN)Makefile syntax is valid$(RESET)" || (echo "$(YELLOW)Makefile syntax error$(RESET)" && exit 1)

@@ -21,5 +21,3 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }
-config = { workspace = true }
-chrono = { workspace = true }

@@ -24,31 +24,30 @@ pub enum WeatherApiError {
 
 /// Response from OpenWeatherMap /data/2.5/weather endpoint
 #[derive(Debug, Deserialize)]
-pub struct WeatherApiResponse {
-    pub main: WeatherMain,
-    pub weather: Vec<WeatherCondition>,
-    pub wind: Option<WeatherWind>,
-    pub name: String,
+struct WeatherApiResponse {
+    main: WeatherMain,
+    weather: Vec<WeatherCondition>,
+    wind: Option<WeatherWind>,
+    name: String,
 }
 
 /// Main weather metrics from API response
 #[derive(Debug, Deserialize)]
-pub struct WeatherMain {
-    pub temp: f64,
-    pub humidity: i32,
+struct WeatherMain {
+    temp: f64,
+    humidity: i32,
 }
 
 /// Weather condition from API response
 #[derive(Debug, Deserialize)]
-pub struct WeatherCondition {
-    pub main: String,
-    pub description: String,
+struct WeatherCondition {
+    main: String,
 }
 
 /// Wind data from API response
 #[derive(Debug, Deserialize)]
-pub struct WeatherWind {
-    pub speed: f64,
+struct WeatherWind {
+    speed: f64,
 }
 
 /// Client for interacting with OpenWeatherMap API
@@ -61,24 +60,7 @@ pub struct WeatherClient {
 ///
 /// OpenWeatherMap rejects US state abbreviations in location strings.
 /// This function converts "City, STATE" to "City,US" format.
-///
-/// # Arguments
-/// * `location` - Original location string
-///
-/// # Returns
-/// Normalized location string suitable for OpenWeatherMap API
-///
-/// # Examples
-/// ```
-/// use api::weather::normalize_location;
-///
-/// assert_eq!(normalize_location("Austin, TX"), "Austin,US");
-/// assert_eq!(normalize_location("New York, NY"), "New York,US");
-/// assert_eq!(normalize_location("London, UK"), "London, UK");
-/// assert_eq!(normalize_location("Paris"), "Paris");
-/// assert_eq!(normalize_location("Boston,US"), "Boston,US");
-/// ```
-pub fn normalize_location(location: &str) -> String {
+fn normalize_location(location: &str) -> String {
     // List of US state abbreviations
     const US_STATES: &[&str] = &[
         "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA",
@@ -138,7 +120,6 @@ struct GeocodingResponse {
 }
 
 const NWS_API_BASE: &str = "https://api.weather.gov";
-const NWS_USER_AGENT: &str = concat!("TheDailyUpdate/", env!("CARGO_PKG_VERSION"), " (https://github.com/athola/the-daily-update)");
 const OWM_GEO_BASE: &str = "https://api.openweathermap.org/geo/1.0";
 
 impl WeatherClient {
@@ -146,9 +127,7 @@ impl WeatherClient {
     pub fn new(api_key: ApiKey) -> Result<Self, reqwest::Error> {
         Ok(Self {
             api_key,
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()?,
+            client: crate::http_client()?,
         })
     }
 
@@ -186,7 +165,6 @@ impl WeatherClient {
         let response = self
             .client
             .get(&url)
-            .header("User-Agent", NWS_USER_AGENT)
             .header("Accept", "application/geo+json")
             .send()
             .await
@@ -198,7 +176,7 @@ impl WeatherClient {
 
         let alerts: NwsAlertsResponse = response.json().await.ok()?;
 
-        // Return the most severe/recent alert
+        // Use the first alert in the order NWS returns them
         alerts.features.into_iter().next().map(|f| {
             let props = f.properties;
             let title = props
@@ -269,7 +247,6 @@ impl crate::WeatherProvider for WeatherClient {
 
         // Convert API response to WeatherData
         let weather_data = WeatherData {
-            id: None,
             location: api_response.name,
             temperature: Some(api_response.main.temp),
             condition: api_response.weather.first().map(|w| w.main.clone()),
@@ -289,203 +266,47 @@ impl crate::WeatherProvider for WeatherClient {
 mod tests {
     use super::*;
 
-    // ============================================================
-    // Location Normalization Tests
-    // ============================================================
-
     #[test]
-    fn given_austin_tx_when_normalized_then_converts_to_austin_us() {
-        assert_eq!(normalize_location("Austin, TX"), "Austin,US");
-    }
-
-    #[test]
-    fn given_new_york_ny_when_normalized_then_converts_to_new_york_us() {
-        assert_eq!(normalize_location("New York, NY"), "New York,US");
-    }
-
-    #[test]
-    fn given_san_francisco_ca_when_normalized_then_converts_to_san_francisco_us() {
-        assert_eq!(normalize_location("San Francisco, CA"), "San Francisco,US");
-    }
-
-    #[test]
-    fn given_miami_fl_when_normalized_then_converts_to_miami_us() {
-        assert_eq!(normalize_location("Miami, FL"), "Miami,US");
-    }
-
-    #[test]
-    fn given_seattle_wa_when_normalized_then_converts_to_seattle_us() {
-        assert_eq!(normalize_location("Seattle, WA"), "Seattle,US");
-    }
-
-    #[test]
-    fn given_washington_dc_when_normalized_then_converts_to_washington_us() {
-        assert_eq!(normalize_location("Washington, DC"), "Washington,US");
-    }
-
-    #[test]
-    fn given_lowercase_state_when_normalized_then_converts_to_city_us() {
-        assert_eq!(normalize_location("Boston, ma"), "Boston,US");
-    }
-
-    #[test]
-    fn given_mixed_case_state_when_normalized_then_converts_to_city_us() {
-        assert_eq!(normalize_location("Denver, Co"), "Denver,US");
-    }
-
-    #[test]
-    fn given_no_space_after_comma_when_normalized_then_converts_correctly() {
-        assert_eq!(normalize_location("Portland,OR"), "Portland,US");
-    }
-
-    #[test]
-    fn given_extra_spaces_when_normalized_then_trims_correctly() {
-        assert_eq!(normalize_location("Chicago,  IL  "), "Chicago,US");
-    }
-
-    #[test]
-    fn given_city_only_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("London"), "London");
-    }
-
-    #[test]
-    fn given_city_with_country_code_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("London,UK"), "London,UK");
-    }
-
-    #[test]
-    fn given_city_with_full_country_name_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("Paris, France"), "Paris, France");
-    }
-
-    #[test]
-    fn given_already_us_format_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("Boston,US"), "Boston,US");
-    }
-
-    #[test]
-    fn given_international_location_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("Tokyo, Japan"), "Tokyo, Japan");
-    }
-
-    #[test]
-    fn given_non_state_abbreviation_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("City, AB"), "City, AB");
-    }
-
-    #[test]
-    fn given_empty_string_when_normalized_then_returns_empty() {
-        assert_eq!(normalize_location(""), "");
-    }
-
-    #[test]
-    fn given_trailing_comma_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location("City,"), "City,");
-    }
-
-    #[test]
-    fn given_just_comma_when_normalized_then_returns_unchanged() {
-        assert_eq!(normalize_location(","), ",");
-    }
-
-    #[test]
-    fn given_multi_comma_location_when_normalized_then_handles_correctly() {
-        // DC after "D.C.," should be recognized as state abbreviation
-        assert_eq!(
-            normalize_location("Washington, D.C., DC"),
-            "Washington, D.C.,US"
-        );
-    }
-
-    #[test]
-    fn given_multi_part_international_when_normalized_then_returns_unchanged() {
-        assert_eq!(
-            normalize_location("City, Province, Canada"),
-            "City, Province, Canada"
-        );
-    }
-
-    #[test]
-    fn given_all_us_states_when_normalized_then_all_convert_to_us() {
-        let test_cases = vec![
-            ("City, AL", "City,US"),
-            ("City, AK", "City,US"),
-            ("City, AZ", "City,US"),
-            ("City, AR", "City,US"),
-            ("City, CA", "City,US"),
-            ("City, CO", "City,US"),
-            ("City, CT", "City,US"),
-            ("City, DE", "City,US"),
-            ("City, FL", "City,US"),
-            ("City, GA", "City,US"),
-            ("City, HI", "City,US"),
-            ("City, ID", "City,US"),
-            ("City, IL", "City,US"),
-            ("City, IN", "City,US"),
-            ("City, IA", "City,US"),
-            ("City, KS", "City,US"),
-            ("City, KY", "City,US"),
-            ("City, LA", "City,US"),
-            ("City, ME", "City,US"),
-            ("City, MD", "City,US"),
-            ("City, MA", "City,US"),
-            ("City, MI", "City,US"),
-            ("City, MN", "City,US"),
-            ("City, MS", "City,US"),
-            ("City, MO", "City,US"),
-            ("City, MT", "City,US"),
-            ("City, NE", "City,US"),
-            ("City, NV", "City,US"),
-            ("City, NH", "City,US"),
-            ("City, NJ", "City,US"),
-            ("City, NM", "City,US"),
-            ("City, NY", "City,US"),
-            ("City, NC", "City,US"),
-            ("City, ND", "City,US"),
-            ("City, OH", "City,US"),
-            ("City, OK", "City,US"),
-            ("City, OR", "City,US"),
-            ("City, PA", "City,US"),
-            ("City, RI", "City,US"),
-            ("City, SC", "City,US"),
-            ("City, SD", "City,US"),
-            ("City, TN", "City,US"),
-            ("City, TX", "City,US"),
-            ("City, UT", "City,US"),
-            ("City, VT", "City,US"),
-            ("City, VA", "City,US"),
-            ("City, WA", "City,US"),
-            ("City, WV", "City,US"),
-            ("City, WI", "City,US"),
-            ("City, WY", "City,US"),
-            ("City, DC", "City,US"),
-        ];
-
-        for (input, expected) in test_cases {
-            assert_eq!(
-                normalize_location(input),
-                expected,
-                "Failed for input: {}",
-                input
-            );
+    fn us_state_suffix_becomes_country_code() {
+        for (input, expected) in [
+            ("Austin, TX", "Austin,US"),
+            ("New York, NY", "New York,US"),
+            ("Washington, DC", "Washington,US"),
+            ("Boston, ma", "Boston,US"),
+            ("Portland,OR", "Portland,US"),
+            ("Chicago,  IL  ", "Chicago,US"),
+            ("Washington, D.C., DC", "Washington, D.C.,US"),
+        ] {
+            assert_eq!(normalize_location(input), expected);
         }
     }
 
-    // ============================================================
-    // WeatherClient Tests
-    // ============================================================
-
     #[test]
-    fn test_weather_client_creation() {
-        let client: WeatherClient = "test_api_key".parse().unwrap();
-        assert_eq!(client.api_key.as_str(), "test_api_key");
+    fn every_state_and_dc_is_recognized() {
+        let codes =
+            "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT \
+                     NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC";
+        assert_eq!(codes.split_whitespace().count(), 51);
+        for code in codes.split_whitespace() {
+            assert_eq!(normalize_location(&format!("City, {code}")), "City,US");
+        }
     }
 
     #[test]
-    fn test_weather_client_with_api_key() {
-        let api_key = ApiKey::from_trusted("my-weather-key".to_string());
-        let client = WeatherClient::new(api_key).unwrap();
-        assert_eq!(client.api_key.as_str(), "my-weather-key");
+    fn other_locations_are_unchanged() {
+        for location in [
+            "",
+            ",",
+            "City,",
+            "London",
+            "London,UK",
+            "Paris, France",
+            "Boston,US",
+            "City, AB",
+            "City, Province, Canada",
+        ] {
+            assert_eq!(normalize_location(location), location);
+        }
     }
 
     #[test]
@@ -497,8 +318,7 @@ mod tests {
             },
             "weather": [
                 {
-                    "main": "Clear",
-                    "description": "clear sky"
+                    "main": "Clear"
                 }
             ],
             "wind": {
@@ -524,8 +344,7 @@ mod tests {
             },
             "weather": [
                 {
-                    "main": "Clear",
-                    "description": "clear sky"
+                    "main": "Clear"
                 }
             ],
             "name": "New York"
@@ -535,10 +354,6 @@ mod tests {
             serde_json::from_str(json).expect("Should deserialize without wind");
         assert!(response.wind.is_none());
     }
-
-    // ============================================================
-    // NWS Alert Deserialization Tests
-    // ============================================================
 
     #[test]
     fn test_nws_alerts_response_deserialization() {

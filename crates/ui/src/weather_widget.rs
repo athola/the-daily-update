@@ -8,8 +8,9 @@ use ratatui::{
     Frame,
 };
 
+use super::relative_time::format_relative_time;
 use app::App;
-use data::cache::format_relative_time;
+use data::models::WeatherSource;
 
 /// Render the weather widget (floating in bottom-left of parent area)
 pub fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
@@ -36,10 +37,7 @@ fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
 
     let content = match &app.weather {
         Some(weather) => {
-            let temp = weather
-                .temperature
-                .map(|t| format!("{:.0}°F", t))
-                .unwrap_or_else(|| "N/A".to_string());
+            let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
 
             let icon = get_weather_icon(weather.condition.as_deref());
 
@@ -51,12 +49,11 @@ fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
             };
 
             // Context indicator for news-based location
-            let context_indicator =
-                if app.weather_source == data::models::WeatherSource::NewsContext {
-                    Span::styled(" [news]", Style::default().fg(Color::Magenta))
-                } else {
-                    Span::raw("")
-                };
+            let context_indicator = if app.weather_source == WeatherSource::NewsContext {
+                Span::styled(" [news]", Style::default().fg(Color::Magenta))
+            } else {
+                Span::raw("")
+            };
 
             vec![Line::from(vec![
                 Span::raw(icon),
@@ -105,26 +102,17 @@ fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
 
     match &app.weather {
         Some(weather) => {
-            let temp = weather
-                .temperature
-                .map(|t| format!("{:.0}°F", t))
-                .unwrap_or_else(|| "N/A".to_string());
+            let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
 
-            let humidity = weather
-                .humidity
-                .map(|h| format!("{}%", h))
-                .unwrap_or_else(|| "N/A".to_string());
+            let humidity = format_or_na(weather.humidity, |h| format!("{}%", h));
 
-            let wind = weather
-                .wind_speed
-                .map(|w| format!("{:.1} mph", w))
-                .unwrap_or_else(|| "N/A".to_string());
+            let wind = format_or_na(weather.wind_speed, |w| format!("{:.1} mph", w));
 
             let condition = weather.condition.as_deref().unwrap_or("Unknown");
             let icon = get_weather_icon(Some(condition));
             let updated = format_relative_time(weather.fetched_at);
 
-            let context_label = if app.weather_source == data::models::WeatherSource::NewsContext {
+            let context_label = if app.weather_source == WeatherSource::NewsContext {
                 " (from news context)"
             } else {
                 ""
@@ -186,6 +174,10 @@ fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
             frame.render_widget(msg, inner);
         }
     }
+}
+
+fn format_or_na<T>(value: Option<T>, format: impl FnOnce(T) -> String) -> String {
+    value.map_or_else(|| "N/A".to_string(), format)
 }
 
 /// Get weather icon based on condition

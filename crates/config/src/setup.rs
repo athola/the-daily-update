@@ -5,13 +5,8 @@ use std::io::{self, Write};
 
 use super::settings::Config;
 
-/// Check if first-run setup is needed
-pub fn needs_setup(config: &Config) -> bool {
-    !config.has_api_keys()
-}
-
 /// Display security guidance
-pub fn display_security_guidance() {
+fn display_security_guidance() {
     println!(
         r#"
 ╭─────────────────── API Key Security ───────────────────╮
@@ -30,6 +25,16 @@ pub fn display_security_guidance() {
 ╰────────────────────────────────────────────────────────╯
 "#
     );
+}
+
+/// Print a prompt and read one trimmed line
+fn prompt(text: &str) -> Result<String> {
+    print!("{}", text);
+    io::stdout().flush()?;
+
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input.trim().to_string())
 }
 
 /// Run interactive setup wizard
@@ -55,13 +60,7 @@ pub fn run_setup_wizard(config: &mut Config) -> Result<()> {
         println!();
 
         // Ask if user wants to enter them now
-        print!("Would you like to enter them now? (y/n): ");
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        if input.trim().to_lowercase() == "y" {
+        if prompt("Would you like to enter them now? (y/n): ")?.to_lowercase() == "y" {
             prompt_for_api_keys(config, &missing)?;
         }
     }
@@ -70,17 +69,13 @@ pub fn run_setup_wizard(config: &mut Config) -> Result<()> {
     println!();
     println!("Enter your default location for weather.");
     println!("  Format: City, State (e.g., New York, NY or London, UK)");
-    print!("  Location [{}]: ", config.general.default_location);
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let input = input.trim();
+    let input = prompt(&format!(
+        "  Location [{}]: ",
+        config.general.default_location
+    ))?;
 
     if !input.is_empty() {
-        // Clean up common input variations
-        let cleaned = clean_location_input(input);
-        config.general.default_location = cleaned;
+        config.general.default_location = clean_location_input(&input);
     }
 
     // Watchlist configuration
@@ -88,34 +83,23 @@ pub fn run_setup_wizard(config: &mut Config) -> Result<()> {
     println!("Configure your default stock watchlist.");
     println!("  Available: SPY, QQQ, DIA, AAPL, GOOGL, MSFT, AMZN, TSLA, META, NVDA");
     println!("  Enter comma-separated symbols (e.g., SPY,AAPL,MSFT)");
-    print!(
+    let input = prompt(&format!(
         "  Watchlist [{}]: ",
         config.general.default_watchlist.join(",")
-    );
-    io::stdout().flush()?;
+    ))?;
 
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let input = input.trim();
-
-    if !input.is_empty() {
-        let symbols: Vec<String> = input
-            .split(',')
-            .map(|s| s.trim().to_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !symbols.is_empty() {
-            config.general.default_watchlist = symbols;
-        }
+    let symbols: Vec<String> = input
+        .split(',')
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !symbols.is_empty() {
+        config.general.default_watchlist = symbols;
     }
 
     // Ask about vim mode
-    print!("Enable vim-style keybindings? (y/n) [n]: ");
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    config.general.vim_mode = input.trim().to_lowercase() == "y";
+    config.general.vim_mode =
+        prompt("Enable vim-style keybindings? (y/n) [n]: ")?.to_lowercase() == "y";
 
     // Save config
     config.save()?;
@@ -135,12 +119,7 @@ fn prompt_for_api_keys(config: &mut Config, missing: &[&str]) -> Result<()> {
     println!();
 
     for key in missing {
-        print!("Enter {}: ", key);
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let value = input.trim().to_string();
+        let value = prompt(&format!("Enter {}: ", key))?;
 
         if !value.is_empty() {
             match *key {
@@ -191,6 +170,9 @@ fn clean_location_input(input: &str) -> String {
 pub fn display_banner() {
     println!();
     println!("╔═════════════════════════════════════════╗");
-    println!("║       The Daily Update v{}           ║", env!("CARGO_PKG_VERSION"));
+    println!(
+        "║       The Daily Update v{}           ║",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("╚═════════════════════════════════════════╝");
 }

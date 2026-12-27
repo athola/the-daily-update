@@ -7,14 +7,13 @@ use tokio::sync::mpsc;
 use api::company_mapping::extract_symbols;
 use api::stocks::StocksClient;
 use chrono::{Duration, NaiveDate};
-use config::settings::Config;
+use config::settings::{default_watchlist, Config};
 use data::db::Database;
 use data::models::{AvailableStock, NewsItem, StockData, WeatherData, WeatherSource};
 use fetch::background::{BackgroundFetcher, FetchSource, FetchUpdate};
 
 const MAX_NEWS_ITEMS: usize = 10;
 const FETCH_CHANNEL_CAPACITY: usize = 32;
-const STOCK_FETCH_CHANNEL_CAPACITY: usize = 16;
 /// 6 days back from today = 7 total days including today
 const MAX_DATE_HISTORY_DAYS: i64 = 6;
 
@@ -50,8 +49,6 @@ pub struct App {
     pub stock_browser: StockBrowserState,
     /// Whether data is currently being fetched
     pub fetching: bool,
-    /// Whether we're offline
-    pub offline: bool,
     /// Current error messages per panel
     pub errors: PanelErrors,
     /// Channel receiver for fetch updates
@@ -100,12 +97,7 @@ impl App {
                     .get_weather(&config.general.default_location)
                     .ok()
                     .flatten();
-                let watchlist = db
-                    .get_watchlist()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|w| w.symbol)
-                    .collect::<Vec<_>>();
+                let watchlist = db.get_watchlist().unwrap_or_default();
                 let stocks = db.get_watchlist_stocks().unwrap_or_default();
                 (news, weather, stocks, watchlist)
             }
@@ -119,7 +111,7 @@ impl App {
         // Initialize watchlist with configured defaults if empty
         let watchlist = if watchlist.is_empty() {
             let defaults = if config.general.default_watchlist.is_empty() {
-                StocksClient::default_watchlist()
+                default_watchlist()
             } else {
                 config.general.default_watchlist.clone()
             };
@@ -149,9 +141,8 @@ impl App {
             weather_expanded: false,
             stock_browser_open: false,
             help_open: false,
-            stock_browser: StockBrowserState::new(),
+            stock_browser: StockBrowserState::new(&[]),
             fetching: false,
-            offline: false,
             errors: PanelErrors::default(),
             fetch_rx: None,
             fetch_handle: None,
@@ -198,7 +189,7 @@ impl App {
         let db = Arc::clone(&self.db);
 
         // Create new channel for stock updates
-        let (tx, rx) = mpsc::channel(STOCK_FETCH_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel(FETCH_CHANNEL_CAPACITY);
         self.fetch_rx = Some(rx);
 
         self.fetch_handle = Some(tokio::spawn(async move {
@@ -216,12 +207,8 @@ impl App {
                 match update {
                     FetchUpdate::NewsUpdated(items) => {
                         self.news = items;
-                        // Clamp news_selected to valid range
-                        if !self.news.is_empty() {
-                            self.news_selected = self.news_selected.min(self.news.len() - 1);
-                        } else {
-                            self.news_selected = 0;
-                        }
+                        self.news_selected =
+                            self.news_selected.min(self.news.len().saturating_sub(1));
                         self.errors.news = None;
                         news_updated = true;
                     }
@@ -246,10 +233,10 @@ impl App {
                         }
                         self.errors.stocks = None;
                     }
-                    FetchUpdate::Error(err) => match err.source {
-                        FetchSource::News => self.errors.news = Some(err.message),
-                        FetchSource::Weather => self.errors.weather = Some(err.message),
-                        FetchSource::Stocks => self.errors.stocks = Some(err.message),
+                    FetchUpdate::Error(source, message) => match source {
+                        FetchSource::News => self.errors.news = Some(message),
+                        FetchSource::Weather => self.errors.weather = Some(message),
+                        FetchSource::Stocks => self.errors.stocks = Some(message),
                     },
                     FetchUpdate::Complete => {
                         should_complete = true;
@@ -267,7 +254,6 @@ impl App {
         }
 
         if news_updated {
-            self.process_news_mentions();
             let new_symbols = self.auto_populate_watchlist();
 
             // Fetch data for newly added stocks immediately
@@ -304,7 +290,7 @@ impl App {
 
     /// Open stock browser modal
     pub fn open_stock_browser(&mut self) {
-        self.stock_browser = StockBrowserState::new_with_watchlist(&self.watchlist);
+        self.stock_browser = StockBrowserState::new(&self.watchlist);
         self.stock_browser_open = true;
     }
 
@@ -431,7 +417,7 @@ impl App {
             .unwrap_or_else(|| chrono::Utc::now().date_naive())
     }
 
-    /// Navigate to previous day (up to 7 days ago)
+    /// Navigate to previous day (up to `MAX_DATE_HISTORY_DAYS` back)
     pub fn date_prev(&mut self) {
         let today = chrono::Utc::now().date_naive();
         let min_date = today - Duration::days(MAX_DATE_HISTORY_DAYS);
@@ -468,37 +454,14 @@ impl App {
         }
     }
 
-    /// Process news items and extract stock mentions
-    pub fn process_news_mentions(&self) {
-        if let Ok(db) = self.db.lock() {
-            for news in &self.news {
-                if let Some(news_id) = news.id {
-                    let symbols = extract_symbols(&news.headline);
-                    for symbol in symbols {
-                        if let Err(e) = db.add_stock_mention(news_id, &symbol) {
-                            eprintln!("Warning: failed to add stock mention {}: {}", symbol, e);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Auto-add mentioned stocks to watchlist
     /// Adds any stock mentioned in headlines that isn't already in watchlist
     pub fn auto_populate_watchlist(&mut self) -> Vec<String> {
-        // Collect unique symbols mentioned in news (excluding default SPY)
-        let mut mentioned = HashSet::new();
-
-        for news in &self.news {
-            let symbols = extract_symbols(&news.headline);
-            for symbol in symbols {
-                // Skip default SPY - only add explicitly mentioned companies
-                if symbol != "SPY" {
-                    mentioned.insert(symbol);
-                }
-            }
-        }
+        let mentioned: HashSet<String> = self
+            .news
+            .iter()
+            .flat_map(|news| extract_symbols(&news.headline))
+            .collect();
 
         // Add any mentioned stock not already in watchlist
         let to_add: Vec<String> = mentioned
@@ -522,11 +485,7 @@ impl App {
 }
 
 impl StockBrowserState {
-    pub fn new() -> Self {
-        Self::new_with_watchlist(&[])
-    }
-
-    pub fn new_with_watchlist(watchlist: &[String]) -> Self {
+    pub fn new(watchlist: &[String]) -> Self {
         let available = StocksClient::available_stocks()
             .into_iter()
             .map(|(symbol, name)| {
@@ -561,357 +520,285 @@ impl StockBrowserState {
     }
 }
 
-impl Default for StockBrowserState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
-    use data::test_helpers::create_test_news_item;
+    use data::test_helpers::{create_test_news_item, create_test_stock_data};
 
+    fn app_with_db(db: Database) -> App {
+        App::new(Config::default(), db)
+    }
+
+    /// The default config has no API keys, so fetches started here build no
+    /// clients and make no network requests.
     fn make_test_app() -> App {
-        let config = Config::default();
+        app_with_db(Database::in_memory().unwrap())
+    }
+
+    fn news(headlines: &[&str]) -> Vec<NewsItem> {
+        headlines.iter().map(|h| create_test_news_item(h)).collect()
+    }
+
+    /// Deliver updates the way a background fetch would
+    fn deliver(app: &mut App, updates: Vec<FetchUpdate>) {
+        let (tx, rx) = mpsc::channel(updates.len());
+        for update in updates {
+            tx.try_send(update).unwrap();
+        }
+        app.fetch_rx = Some(rx);
+        app.process_fetch_updates();
+    }
+
+    // === Startup ===
+
+    #[test]
+    fn new_app_loads_cached_data() {
         let db = Database::in_memory().unwrap();
-        App::new(config, db)
+        db.insert_news(&create_test_news_item("Cached")).unwrap();
+        db.add_to_watchlist("AAPL").unwrap();
+        db.upsert_stock(&create_test_stock_data("AAPL")).unwrap();
+
+        let app = app_with_db(db);
+
+        assert!(app.is_running());
+        assert_eq!(app.news[0].headline, "Cached");
+        assert_eq!(app.watchlist, ["AAPL"]);
+        assert_eq!(app.stocks[0].symbol, "AAPL");
     }
 
     #[test]
-    fn test_effective_date_defaults_to_today() {
-        let app = make_test_app();
-        let today = Utc::now().date_naive();
+    fn empty_watchlist_is_seeded_from_config_then_builtin_defaults() {
+        for (configured, expected) in [
+            (vec!["AAPL", "MSFT"], vec!["AAPL", "MSFT"]),
+            (vec![], vec!["SPY", "QQQ", "DIA"]),
+        ] {
+            let mut config = Config::default();
+            config.general.default_watchlist = configured.into_iter().map(String::from).collect();
+            let app = App::new(config, Database::in_memory().unwrap());
+
+            assert_eq!(app.watchlist, expected);
+            assert_eq!(app.db.lock().unwrap().get_watchlist().unwrap(), expected);
+        }
+    }
+
+    // === Date navigation ===
+
+    #[tokio::test]
+    async fn date_prev_stops_at_history_limit() {
+        let mut app = make_test_app();
+        let today = chrono::Utc::now().date_naive();
         assert_eq!(app.effective_date(), today);
-    }
 
-    #[test]
-    fn test_date_prev_moves_back_one_day() {
-        let mut app = make_test_app();
-        let today = Utc::now().date_naive();
-
-        // Call the actual method (without triggering fetch in test)
-        app.selected_date = Some(today); // Start from today explicitly
-        let current = app.effective_date();
-        let min_date = today - Duration::days(MAX_DATE_HISTORY_DAYS);
-        let new_date = current - Duration::days(1);
-        if new_date >= min_date {
-            app.selected_date = Some(new_date);
-        }
-
+        app.date_prev();
         assert_eq!(app.selected_date, Some(today - Duration::days(1)));
+
+        for _ in 0..10 {
+            app.date_prev();
+        }
+        assert_eq!(
+            app.selected_date,
+            Some(today - Duration::days(MAX_DATE_HISTORY_DAYS))
+        );
     }
 
-    #[test]
-    fn test_date_prev_stops_at_7_days_ago() {
+    #[tokio::test]
+    async fn date_next_returns_to_today_and_stops() {
         let mut app = make_test_app();
-        let today = Utc::now().date_naive();
-        let min_date = today - Duration::days(MAX_DATE_HISTORY_DAYS);
+        app.date_prev();
+        app.date_next();
+        assert_eq!(app.selected_date, None);
 
-        // Move back 6 days (to the limit)
-        for i in 1..=6 {
-            let current = app.effective_date();
-            let new_date = current - Duration::days(1);
-            if new_date >= min_date {
-                app.selected_date = Some(new_date);
-            }
-            assert_eq!(app.selected_date, Some(today - Duration::days(i as i64)));
-        }
-
-        let date_at_limit = app.selected_date;
-
-        // Try to go back one more - should stay at limit
-        let current = app.effective_date();
-        let new_date = current - Duration::days(1);
-        if new_date >= min_date {
-            app.selected_date = Some(new_date);
-        }
-        assert_eq!(app.selected_date, date_at_limit);
-    }
-
-    #[test]
-    fn test_date_next_from_yesterday_returns_to_today() {
-        let mut app = make_test_app();
-        let today = Utc::now().date_naive();
-
-        // Set to yesterday
-        app.selected_date = Some(today - Duration::days(1));
-
-        // Move forward to today - test the logic
-        let current = app.effective_date();
-        let new_date = current + Duration::days(1);
-        if new_date <= today {
-            app.selected_date = if new_date == today {
-                None
-            } else {
-                Some(new_date)
-            };
-        }
-
-        assert_eq!(app.selected_date, None); // None means today
-    }
-
-    #[test]
-    fn test_date_today_resets_to_none() {
-        let mut app = make_test_app();
-        let today = Utc::now().date_naive();
-
-        // Set to two days ago
-        app.selected_date = Some(today - Duration::days(2));
-        assert!(app.selected_date.is_some());
-
-        // Call actual method logic
-        if app.selected_date.is_some() {
-            app.selected_date = None;
-        }
-
+        app.date_next();
         assert_eq!(app.selected_date, None);
     }
 
-    // ============================================================
-    // News Selection Clamping Tests
-    // ============================================================
+    #[tokio::test]
+    async fn date_today_clears_selection() {
+        let mut app = make_test_app();
+        app.date_prev();
+        app.date_prev();
+        app.date_today();
+        assert_eq!(app.selected_date, None);
+    }
+
+    // === News ===
 
     #[test]
-    fn given_news_selected_out_of_bounds_when_news_shrinks_then_clamped() {
+    fn news_navigation_wraps() {
         let mut app = make_test_app();
+        app.news = news(&["a", "b", "c"]);
 
-        // Simulate having 10 items with index 9 selected
-        for i in 0..10 {
-            app.news
-                .push(create_test_news_item(&format!("Headline {}", i)));
-        }
-        app.news_selected = 9;
-
-        // Simulate receiving a smaller news update
-        let new_news = vec![
-            create_test_news_item("A"),
-            create_test_news_item("B"),
-            create_test_news_item("C"),
-        ];
-        app.news = new_news;
-        // Clamp like process_fetch_updates does
-        if !app.news.is_empty() {
-            app.news_selected = app.news_selected.min(app.news.len() - 1);
-        } else {
-            app.news_selected = 0;
-        }
-
-        assert_eq!(app.news_selected, 2); // Clamped to last valid index
+        app.news_prev();
+        assert_eq!(app.news_selected, 2);
+        app.news_next();
+        assert_eq!(app.news_selected, 0);
     }
 
     #[test]
-    fn given_empty_news_when_nav_called_then_no_panic() {
+    fn news_navigation_is_safe_when_empty() {
         let mut app = make_test_app();
-        app.news.clear();
-        app.news_selected = 0;
-
         app.news_next();
         app.news_prev();
         assert_eq!(app.news_selected, 0);
     }
 
-    // ============================================================
-    // News Mention Processing and Auto-populate Tests
-    // ============================================================
+    #[test]
+    fn news_update_clamps_selection() {
+        let mut app = make_test_app();
+        app.news_selected = 9;
+        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["a", "b"]))]);
+        assert_eq!(app.news_selected, 1);
+
+        deliver(&mut app, vec![FetchUpdate::NewsUpdated(Vec::new())]);
+        assert_eq!(app.news_selected, 0);
+    }
+
+    // === Fetch updates ===
 
     #[test]
-    fn given_news_with_company_mentions_when_processed_then_mentions_stored() {
+    fn stocks_added_merges_and_stocks_updated_replaces() {
         let mut app = make_test_app();
-
-        // Manually add news with IDs (simulating DB insert)
-        if let Ok(db) = app.db.lock() {
-            let news = create_test_news_item("Apple stock rises on iPhone sales");
-            let id = db.insert_news(&news).unwrap();
-            app.news.push(NewsItem {
-                id: Some(id),
-                ..news
-            });
-        }
-
-        app.process_news_mentions();
-
-        if let Ok(db) = app.db.lock() {
-            let symbols = db.get_recently_mentioned_symbols(10).unwrap();
-            assert!(
-                symbols.contains(&"AAPL".to_string()),
-                "Expected AAPL in symbols, got: {:?}",
-                symbols
-            );
+        app.stocks = vec![create_test_stock_data("SPY"), create_test_stock_data("QQQ")];
+        let repriced = StockData {
+            price: Some(1.0),
+            ..create_test_stock_data("SPY")
         };
+
+        deliver(
+            &mut app,
+            vec![FetchUpdate::StocksAdded(vec![
+                repriced,
+                create_test_stock_data("TSLA"),
+            ])],
+        );
+        let symbols: Vec<_> = app.stocks.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(symbols, ["SPY", "QQQ", "TSLA"]);
+        assert_eq!(app.stocks[0].price, Some(1.0));
+
+        deliver(
+            &mut app,
+            vec![FetchUpdate::StocksUpdated(vec![create_test_stock_data(
+                "DIA",
+            )])],
+        );
+        assert_eq!(app.stocks.len(), 1);
     }
 
     #[test]
-    fn given_multiple_mentions_when_auto_populate_then_adds_to_watchlist() {
+    fn errors_go_to_their_panel_and_complete_ends_fetching() {
         let mut app = make_test_app();
+        app.fetching = true;
+        deliver(
+            &mut app,
+            vec![
+                FetchUpdate::Error(FetchSource::News, "n".to_string()),
+                FetchUpdate::Error(FetchSource::Weather, "w".to_string()),
+                FetchUpdate::Error(FetchSource::Stocks, "s".to_string()),
+                FetchUpdate::Complete,
+            ],
+        );
+        assert_eq!(app.errors.news.as_deref(), Some("n"));
+        assert_eq!(app.errors.weather.as_deref(), Some("w"));
+        assert_eq!(app.errors.stocks.as_deref(), Some("s"));
+        assert!(!app.fetching);
+    }
 
-        // Add multiple news mentioning same company
-        if let Ok(db) = app.db.lock() {
-            let news1 = create_test_news_item("Tesla announces new factory");
-            let news2 = create_test_news_item("Tesla stock surges on delivery numbers");
-            let id1 = db.insert_news(&news1).unwrap();
-            let id2 = db.insert_news(&news2).unwrap();
-            app.news.push(NewsItem {
-                id: Some(id1),
-                ..news1
-            });
-            app.news.push(NewsItem {
-                id: Some(id2),
-                ..news2
-            });
-        }
+    // === Watchlist ===
 
-        let initial_watchlist_len = app.watchlist.len();
-        app.auto_populate_watchlist();
+    #[test]
+    fn mentioned_companies_join_the_watchlist_once() {
+        let mut app = make_test_app();
+        app.news = news(&[
+            "Tesla announces new factory",
+            "Tesla stock surges",
+            "Markets mixed today",
+        ]);
 
-        assert!(
-            app.watchlist.contains(&"TSLA".to_string()),
-            "Expected TSLA in watchlist, got: {:?}",
+        assert_eq!(app.auto_populate_watchlist(), ["TSLA"]);
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "TSLA"]);
+        assert_eq!(
+            app.db.lock().unwrap().get_watchlist().unwrap(),
             app.watchlist
         );
-        assert!(
-            app.watchlist.len() > initial_watchlist_len,
-            "Watchlist should have grown"
-        );
+        assert!(app.auto_populate_watchlist().is_empty());
     }
 
-    #[test]
-    fn given_no_company_mentions_when_processed_then_spy_added() {
+    #[tokio::test]
+    async fn saving_stock_browser_persists_selection() {
         let mut app = make_test_app();
-
-        if let Ok(db) = app.db.lock() {
-            let news = create_test_news_item("Market sees mixed trading today");
-            let id = db.insert_news(&news).unwrap();
-            app.news.push(NewsItem {
-                id: Some(id),
-                ..news
-            });
+        app.open_stock_browser();
+        for c in "aapl".chars() {
+            app.stock_browser_type(c);
         }
+        app.stock_browser_toggle();
+        app.save_stock_browser();
 
-        app.process_news_mentions();
-
-        if let Ok(db) = app.db.lock() {
-            let symbols = db.get_recently_mentioned_symbols(10).unwrap();
-            assert!(
-                symbols.contains(&"SPY".to_string()),
-                "Expected SPY in symbols when no company mentioned, got: {:?}",
-                symbols
-            );
-        };
-    }
-
-    #[test]
-    fn given_config_with_custom_watchlist_when_app_created_then_uses_config_watchlist() {
-        let mut config = Config::default();
-        config.general.default_watchlist = vec!["AAPL".to_string(), "MSFT".to_string()];
-        let db = Database::in_memory().unwrap();
-        let app = App::new(config, db);
-
-        assert_eq!(app.watchlist, vec!["AAPL", "MSFT"]);
-    }
-
-    #[test]
-    fn given_config_with_empty_watchlist_when_app_created_then_uses_hardcoded_defaults() {
-        let mut config = Config::default();
-        config.general.default_watchlist = vec![];
-        let db = Database::in_memory().unwrap();
-        let app = App::new(config, db);
-
-        assert!(app.watchlist.contains(&"SPY".to_string()));
-        assert_eq!(app.watchlist.len(), 3);
-    }
-
-    #[test]
-    fn given_single_mention_when_auto_populate_then_adds_to_watchlist() {
-        let mut app = make_test_app();
-
-        // Add single news mentioning a company (should be added with threshold=1)
-        if let Ok(db) = app.db.lock() {
-            let news = create_test_news_item("Apple announces new iPhone features");
-            let id = db.insert_news(&news).unwrap();
-            app.news.push(NewsItem {
-                id: Some(id),
-                ..news
-            });
-        }
-
-        let initial_watchlist_len = app.watchlist.len();
-        app.auto_populate_watchlist();
-
-        assert!(
-            app.watchlist.contains(&"AAPL".to_string()),
-            "Expected AAPL in watchlist from single mention, got: {:?}",
+        assert!(!app.stock_browser_open);
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "AAPL"]);
+        assert_eq!(
+            app.db.lock().unwrap().get_watchlist().unwrap(),
             app.watchlist
         );
-        assert!(
-            app.watchlist.len() > initial_watchlist_len,
-            "Watchlist should have grown"
-        );
-    }
-
-    // ============================================================
-    // App Lifecycle Tests
-    // ============================================================
-
-    #[test]
-    fn given_new_app_when_checked_then_is_running() {
-        let app = make_test_app();
-        assert!(app.is_running());
     }
 
     #[test]
-    fn given_running_app_when_quit_then_not_running() {
+    fn closing_stock_browser_discards_selection() {
         let mut app = make_test_app();
-        assert!(app.is_running());
+        app.open_stock_browser();
+        app.stock_browser_toggle();
+        app.close_stock_browser();
+
+        assert!(!app.stock_browser_open);
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
+    }
+
+    #[test]
+    fn stock_browser_filters_by_symbol_or_name() {
+        let mut app = make_test_app();
+        app.open_stock_browser();
+        let all = app.stock_browser.filtered_stocks().len();
+
+        for filter in ["nvda", "nvidia"] {
+            app.stock_browser.filter = filter.to_string();
+            let matches = app.stock_browser.filtered_stocks();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].symbol, "NVDA");
+        }
+
+        app.stock_browser.filter = "x".to_string();
+        app.stock_browser_backspace();
+        assert_eq!(app.stock_browser.filtered_stocks().len(), all);
+    }
+
+    #[test]
+    fn stock_browser_navigation_wraps() {
+        let mut app = make_test_app();
+        app.open_stock_browser();
+        app.stock_browser_prev();
+        assert_eq!(
+            app.stock_browser.selected,
+            app.stock_browser.available.len() - 1
+        );
+        app.stock_browser_next();
+        assert_eq!(app.stock_browser.selected, 0);
+    }
+
+    // === Simple state ===
+
+    #[test]
+    fn toggles_and_quit() {
+        let mut app = make_test_app();
+        app.toggle_weather();
+        assert!(app.weather_expanded);
+        app.toggle_weather();
+        assert!(!app.weather_expanded);
+
+        app.next_panel();
+        assert_eq!(app.active_panel, Panel::Stocks);
+        app.next_panel();
+        assert_eq!(app.active_panel, Panel::News);
+
         app.quit();
         assert!(!app.is_running());
-    }
-
-    // ============================================================
-    // Save Stock Browser Tests
-    // ============================================================
-
-    #[test]
-    fn given_stock_browser_with_selections_when_db_updated_then_watchlist_persisted() {
-        let mut app = make_test_app();
-
-        // Open stock browser and toggle a stock
-        app.open_stock_browser();
-        if let Some(stock) = app
-            .stock_browser
-            .available
-            .iter_mut()
-            .find(|s| s.symbol == "AAPL")
-        {
-            stock.in_watchlist = true;
-        }
-
-        // Simulate what save_stock_browser does without triggering start_fetch (requires tokio)
-        let new_watchlist: Vec<String> = app
-            .stock_browser
-            .available
-            .iter()
-            .filter(|s| s.in_watchlist)
-            .map(|s| s.symbol.clone())
-            .collect();
-
-        if let Ok(db) = app.db.lock() {
-            for symbol in &app.watchlist {
-                db.remove_from_watchlist(symbol).unwrap();
-            }
-            for symbol in &new_watchlist {
-                db.add_to_watchlist(symbol).unwrap();
-            }
-        }
-        app.watchlist = new_watchlist;
-        app.stock_browser_open = false;
-
-        assert!(app.watchlist.contains(&"AAPL".to_string()));
-        assert!(!app.stock_browser_open);
-
-        // Verify DB persistence
-        let in_watchlist = app.db.lock().unwrap().is_in_watchlist("AAPL").unwrap();
-        assert!(in_watchlist);
     }
 }

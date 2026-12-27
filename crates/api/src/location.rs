@@ -119,7 +119,7 @@ const US_CITIES: &[(&str, &str)] = &[
 /// Look up location for a known news source by name
 ///
 /// Returns the headquarters city for known news sources.
-pub fn get_source_location(source_name: &str) -> Option<String> {
+fn get_source_location(source_name: &str) -> Option<String> {
     let source_lower = source_name.to_lowercase();
 
     for (source, location) in SOURCE_LOCATIONS {
@@ -134,7 +134,7 @@ pub fn get_source_location(source_name: &str) -> Option<String> {
 /// Extract location from text (headline or description)
 ///
 /// Returns the first matching city name, or None if no location found.
-pub fn extract_location(text: &str) -> Option<String> {
+fn extract_location(text: &str) -> Option<String> {
     let text_lower = text.to_lowercase();
 
     for (city, state) in US_CITIES {
@@ -233,13 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn given_headline_with_new_york_when_extracted_then_returns_ny() {
-        let headline = "New York Mayor announces new transit plan";
-        let result = extract_location(headline);
-        assert_eq!(result, Some("New York, NY".to_string()));
-    }
-
-    #[test]
     fn given_lowercase_city_when_extracted_then_still_matches() {
         let headline = "Storm hits chicago area causing delays";
         let result = extract_location(headline);
@@ -249,15 +242,6 @@ mod tests {
     // ============================================================
     // Combined Location Extraction Tests (with source priority)
     // ============================================================
-
-    #[test]
-    fn given_known_source_when_extracting_then_uses_source_location() {
-        let headline = "Tech stocks surge on earnings reports";
-        let description = Some("Markets react positively");
-        let source = Some("Bloomberg");
-        let result = extract_location_from_news(headline, description, source);
-        assert_eq!(result, Some("New York, NY".to_string()));
-    }
 
     #[test]
     fn given_known_source_and_city_in_headline_when_extracting_then_prefers_source() {
@@ -279,14 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn given_no_source_and_city_in_headline_when_extracting_then_uses_headline() {
-        let headline = "Seattle tech company announces layoffs";
-        let description = None;
-        let result = extract_location_from_news(headline, description, None);
-        assert_eq!(result, Some("Seattle, WA".to_string()));
-    }
-
-    #[test]
     fn given_news_item_with_location_in_description_when_extracted_then_uses_description() {
         let headline = "Breaking news update";
         let description = Some("Officials in Miami report flooding");
@@ -300,12 +276,5 @@ mod tests {
         let description = Some("The company, based in Miami, is restructuring");
         let result = extract_location_from_news(headline, description, None);
         assert_eq!(result, Some("Seattle, WA".to_string()));
-    }
-
-    #[test]
-    fn given_bbc_source_when_extracting_then_returns_london() {
-        let headline = "Global economy shows signs of recovery";
-        let result = extract_location_from_news(headline, None, Some("BBC News"));
-        assert_eq!(result, Some("London, UK".to_string()));
     }
 }

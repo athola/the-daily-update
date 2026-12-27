@@ -10,15 +10,11 @@ use crate::location::extract_location_from_news;
 use crate::ApiKey;
 
 const NEWS_API_BASE_URL: &str = "https://newsapi.org/v2";
-const USER_AGENT: &str = concat!("TheDailyUpdate/", env!("CARGO_PKG_VERSION"), " (https://github.com/athola/the-daily-update)");
 
 #[derive(Debug, Error)]
 pub enum NewsApiError {
     #[error("HTTP request failed: {0}")]
     RequestFailed(#[from] reqwest::Error),
-
-    #[error("Failed to parse response: {0}")]
-    ParseError(String),
 
     #[error("API error: {0}")]
     ApiError(String),
@@ -26,35 +22,27 @@ pub enum NewsApiError {
 
 /// Response from NewsAPI /v2/top-headlines endpoint
 #[derive(Debug, Deserialize)]
-pub struct NewsApiResponse {
-    pub status: String,
-    #[serde(rename = "totalResults")]
-    pub total_results: Option<u32>,
-    pub articles: Option<Vec<NewsApiArticle>>,
-    pub code: Option<String>,
-    pub message: Option<String>,
+struct NewsApiResponse {
+    status: String,
+    articles: Option<Vec<NewsApiArticle>>,
+    message: Option<String>,
 }
 
 /// Article from NewsAPI response
 #[derive(Debug, Deserialize)]
-pub struct NewsApiArticle {
-    pub source: NewsApiSource,
-    pub author: Option<String>,
-    pub title: String,
-    pub description: Option<String>,
-    pub url: String,
-    #[serde(rename = "urlToImage")]
-    pub url_to_image: Option<String>,
+struct NewsApiArticle {
+    source: NewsApiSource,
+    title: String,
+    description: Option<String>,
+    url: String,
     #[serde(rename = "publishedAt")]
-    pub published_at: String,
-    pub content: Option<String>,
+    published_at: String,
 }
 
 /// Source information from NewsAPI
 #[derive(Debug, Deserialize)]
-pub struct NewsApiSource {
-    pub id: Option<String>,
-    pub name: String,
+struct NewsApiSource {
+    name: String,
 }
 
 /// Client for interacting with NewsAPI
@@ -68,9 +56,7 @@ impl NewsClient {
     pub fn new(api_key: ApiKey) -> Result<Self, reqwest::Error> {
         Ok(Self {
             api_key,
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()?,
+            client: crate::http_client()?,
         })
     }
 }
@@ -104,8 +90,7 @@ impl crate::NewsProvider for NewsClient {
         let mut request = self
             .client
             .get(&url)
-            .header("X-Api-Key", self.api_key.as_str())
-            .header("User-Agent", USER_AGENT);
+            .header("X-Api-Key", self.api_key.as_str());
 
         // Add query parameters
         if let Some(country) = country {
@@ -169,7 +154,6 @@ impl crate::NewsProvider for NewsClient {
             );
 
             news_items.push(NewsItem {
-                id: None, // Will be set when saved to database
                 headline: article.title,
                 source: Some(article.source.name),
                 description: article.description,
@@ -181,31 +165,5 @@ impl crate::NewsProvider for NewsClient {
         }
 
         Ok(news_items)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_news_client_creation() {
-        let client: NewsClient = "test_api_key".parse().unwrap();
-        assert_eq!(client.api_key.as_str(), "test_api_key");
-    }
-
-    #[test]
-    fn test_news_client_with_api_key() {
-        let api_key = ApiKey::from_trusted("my-news-key".to_string());
-        let client = NewsClient::new(api_key).unwrap();
-        assert_eq!(client.api_key.as_str(), "my-news-key");
-    }
-
-    #[test]
-    fn test_extract_symbols_from_article() {
-        use crate::company_mapping::extract_symbols;
-        let title = "Tesla stock surges after earnings beat";
-        let symbols = extract_symbols(title);
-        assert!(symbols.contains(&"TSLA".to_string()));
     }
 }

@@ -12,23 +12,21 @@ be tightly coupled to specific providers.
 Define async traits in the api crate:
 
 - `NewsProvider` -- fetches headline articles
-- `WeatherProvider` -- fetches forecasts and alerts
+- `WeatherProvider` -- fetches current conditions and alerts
 - `StocksProvider` -- fetches quotes and metadata
 
-Concrete clients implement these traits. Orchestration code depends on trait objects
-or generics rather than concrete types.
+Concrete clients implement these traits. `BackgroundFetcher` holds the concrete clients;
+its weather and stocks fetch tasks are generic over the traits.
 
 ## Consequences
 ### Positive
-- Unit tests can substitute mock implementations with predictable responses
+- The generic fetch tasks can be tested with mock implementations
 - Satisfies the Dependency Inversion Principle; high-level modules depend on abstractions
 - Swapping a provider (e.g., replacing NewsAPI with a different source) requires only
   a new trait implementation
 
 ### Negative
-- Async traits require `async-trait` or `impl Future` return types, adding some syntax
-  overhead
-- Trait objects introduce dynamic dispatch; negligible cost for network-bound operations
+- Async traits need `impl Future` return types, adding some syntax overhead
 
 ### Neutral
 - Provider traits also serve as living documentation of each API's expected contract

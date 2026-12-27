@@ -8,8 +8,9 @@ use ratatui::{
     Frame,
 };
 
+use super::layout::panel_block;
+use super::relative_time::format_relative_time;
 use app::{App, Panel};
-use data::cache::format_relative_time;
 use data::models::StockData;
 
 const MAX_STOCK_CARDS: usize = 6;
@@ -31,21 +32,7 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    if let Some(err) = &app.errors.stocks {
-        title_parts.push(Span::styled(
-            format!("⚠ {} ", err),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-
-    let block = Block::default()
-        .title(Line::from(title_parts))
-        .borders(Borders::ALL)
-        .border_style(if is_active {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
+    let block = panel_block(title_parts, &app.errors.stocks, is_active);
 
     frame.render_widget(block, area);
 

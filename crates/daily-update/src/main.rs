@@ -13,9 +13,10 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 
 use app::App;
 use config::settings::Config;
-use config::setup::{display_banner, needs_setup, run_setup_wizard};
-use data::cache::prune_old_data;
+use config::setup::{display_banner, run_setup_wizard};
 use data::db::Database;
+
+const NEWS_RETENTION_DAYS: u32 = 7;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -23,7 +24,7 @@ async fn main() -> Result<()> {
     let mut config = Config::load()?;
 
     // Run first-time setup if needed
-    if needs_setup(&config) {
+    if !config.has_api_keys() {
         display_banner();
         run_setup_wizard(&mut config)?;
     }
@@ -42,7 +43,7 @@ async fn main() -> Result<()> {
     let db = Database::open(&db_path)?;
 
     // Prune stale data on startup
-    if let Err(e) = prune_old_data(&db) {
+    if let Err(e) = db.prune_news_older_than_days(NEWS_RETENTION_DAYS) {
         eprintln!("Warning: failed to prune old data: {}", e);
     }
 
@@ -132,8 +133,8 @@ async fn run_app<B: ratatui::backend::Backend>(
                     KeyCode::Char('w') => app.toggle_weather(),
                     KeyCode::Char('s') => app.open_stock_browser(),
                     KeyCode::Char('?') => app.toggle_help(),
-                    KeyCode::Tab => app.next_panel(),
-                    KeyCode::BackTab => app.next_panel(), // Same as Tab for now
+                    // Two panels, so forward and back are the same
+                    KeyCode::Tab | KeyCode::BackTab => app.next_panel(),
 
                     // Date navigation
                     KeyCode::Left => app.date_prev(),
