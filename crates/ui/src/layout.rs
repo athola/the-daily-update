@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
 
@@ -89,47 +89,61 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(status, area);
 }
 
-/// Bordered block for a main panel, showing its error and highlighting it when active
-pub(crate) fn panel_block<'a>(
-    mut title: Vec<Span<'a>>,
-    error: &Option<String>,
+/// Draw a bordered panel, highlighted when active, and return the area left for content.
+///
+/// A short error goes in the title. A longer one is wrapped at the top of the panel, as
+/// the title would cut it off.
+pub(crate) fn render_panel(
+    frame: &mut Frame,
+    area: Rect,
+    title: Vec<Span>,
+    error: Option<&str>,
     is_active: bool,
-) -> Block<'a> {
-    if let Some(err) = error {
-        title.push(Span::styled(
-            format!("⚠ {} ", err),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-
+) -> Rect {
+    let warning = Style::default().fg(Color::Yellow);
     let border = if is_active {
         Color::Cyan
     } else {
         Color::DarkGray
     };
-    Block::default()
-        .title(Line::from(title))
+
+    let mut title = Line::from(title);
+    let error = error.map(|error| Line::styled(format!("⚠ {error} "), warning));
+    let fits = |error: &Line| title.width() + error.width() + 2 <= area.width as usize;
+    let mut wrapped = None;
+    match error {
+        Some(error) if fits(&error) => {
+            title.extend(error.spans.into_iter().map(|s| s.style(warning)))
+        }
+        error => wrapped = error,
+    }
+
+    let block = Block::default()
+        .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border))
+        .border_style(Style::default().fg(border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(error) = wrapped else {
+        return inner;
+    };
+    // One spare line, because wrapping at words can need it. Half stays for content.
+    let lines = error.width().div_ceil(inner.width.max(1) as usize) + 1;
+    let height = (lines as u16).min(inner.height.div_ceil(2));
+    let [error_area, content] =
+        Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(error).wrap(Wrap { trim: true }), error_area);
+    content
 }
 
 /// Calculate the area for a centered modal
 pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+    let centered = |percent: u16| {
+        let margin = Constraint::Percentage((100 - percent) / 2);
+        [margin, Constraint::Percentage(percent), margin]
+    };
+    let [_, row, _] = Layout::vertical(centered(percent_y)).areas(area);
+    let [_, modal, _] = Layout::horizontal(centered(percent_x)).areas(row);
+    modal
 }

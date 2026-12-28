@@ -10,7 +10,7 @@ use ratatui::{
 
 use app::App;
 
-use super::layout::{centered_rect, panel_block};
+use super::layout::{centered_rect, render_panel};
 
 /// Render the stock browser modal
 pub fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
@@ -20,14 +20,9 @@ pub fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
     // Clear the background
     frame.render_widget(Clear, modal_area);
 
-    // Main modal block
-    let title = vec![Span::raw(" Add to Watchlist ")];
-    let block = panel_block(title, &app.stock_browser.error, true);
-
-    frame.render_widget(block.clone(), modal_area);
-
-    // Get inner area for content
-    let inner = block.inner(modal_area);
+    let title = vec![Span::raw(" Edit Watchlist ")];
+    let error = app.stock_browser.error.as_deref();
+    let inner = render_panel(frame, modal_area, title, error, true);
 
     // Split into sections: filter input (top), list (middle), help (bottom)
     let chunks = Layout::default()

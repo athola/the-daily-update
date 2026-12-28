@@ -1,14 +1,14 @@
 //! Stocks watchlist panel
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
 
-use super::layout::panel_block;
+use super::layout::render_panel;
 use super::relative_time::format_relative_time;
 use app::{App, Panel};
 use data::models::StockData;
@@ -40,10 +40,13 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    let block = panel_block(title_parts, &app.errors.stocks, is_active);
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = render_panel(
+        frame,
+        area,
+        title_parts,
+        app.errors.stocks_panel(),
+        is_active,
+    );
 
     if app.stocks.is_empty() {
         let text = if app.watchlist.is_empty() {
@@ -56,29 +59,12 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    // Calculate card layout - horizontal row of cards
-    let card_count = app.stocks.len().min(MAX_STOCK_CARDS);
-    let base = 100u16 / card_count as u16;
-    let remainder = 100u16 % card_count as u16;
-    let constraints: Vec<Constraint> = (0..card_count)
-        .map(|i| {
-            let pct = if i == card_count - 1 {
-                base + remainder
-            } else {
-                base
-            };
-            Constraint::Percentage(pct)
-        })
-        .collect();
-
-    let card_areas = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .split(inner);
-
-    // Render each stock card
-    for (i, stock) in app.stocks.iter().take(MAX_STOCK_CARDS).enumerate() {
-        render_stock_card(frame, stock, card_areas[i]);
+    // A row of equally wide cards
+    let shown = app.stocks.len().min(MAX_STOCK_CARDS);
+    let widths = vec![Constraint::Ratio(1, shown as u32); shown];
+    let card_areas = Layout::horizontal(widths).split(inner);
+    for (stock, area) in app.stocks.iter().zip(card_areas.iter()) {
+        render_stock_card(frame, stock, *area);
     }
 }
 
@@ -104,9 +90,8 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    frame.render_widget(card.clone(), area);
-
     let inner = card.inner(area);
+    frame.render_widget(card, area);
 
     // Only render content if we have enough space
     if inner.height >= 2 {
@@ -119,7 +104,7 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
             ]),
         ];
 
-        if let Some(name) = stock.name.as_ref().filter(|name| **name != stock.symbol) {
+        if let Some(name) = stock.company_name() {
             content.push(Line::styled(name, Style::default().fg(Color::DarkGray)));
         }
 

@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+test-helpers = []
+
 [dependencies]
 data = { workspace = true }
 config = { workspace = true }
@@ -15,4 +18,5 @@ tokio = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
 data = { path = "../data", features = ["test-helpers"] }

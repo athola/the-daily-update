@@ -1,6 +1,7 @@
 //! NewsAPI client for fetching top headlines
 
 use chrono::{DateTime, Utc};
+use config::ApiKey;
 use data::models::{clean_text, NewsItem};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
@@ -8,7 +9,6 @@ use thiserror::Error;
 
 use crate::http::{fetch_json, http_client, HttpError};
 use crate::location::extract_location_from_news;
-use crate::ApiKey;
 
 const NEWS_API_BASE_URL: &str = "https://newsapi.org/v2";
 
@@ -19,6 +19,16 @@ pub enum NewsApiError {
 
     #[error("API error: {0}")]
     ApiError(String),
+
+    #[error("None of the {0} headlines received had a title and a date")]
+    NoUsableHeadlines(usize),
+}
+
+impl NewsApiError {
+    /// Whether the provider refused the API key
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Http(error) if error.is_unauthorized())
+    }
 }
 
 /// Response from NewsAPI /v2/top-headlines endpoint
@@ -70,15 +80,6 @@ impl NewsClient {
     }
 }
 
-impl std::str::FromStr for NewsClient {
-    type Err = Box<dyn std::error::Error + Send + Sync>;
-
-    fn from_str(api_key: &str) -> Result<Self, Self::Err> {
-        let key: ApiKey = api_key.parse()?;
-        Ok(Self::new(key)?)
-    }
-}
-
 impl crate::NewsProvider for NewsClient {
     async fn fetch_top_headlines(
         &self,
@@ -98,35 +99,52 @@ fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<NewsIt
 
     let fetched_at = Utc::now();
     let articles = response.articles.unwrap_or_default();
-    Ok(articles
+    let received = articles.len();
+    let news: Vec<NewsItem> = articles
         .into_iter()
         .filter_map(|article| to_news_item(article, fetched_at))
         .take(limit)
-        .collect())
+        .collect();
+    if news.is_empty() && received > 0 {
+        return Err(NewsApiError::NoUsableHeadlines(received));
+    }
+    Ok(news)
 }
 
 /// Convert an article, or skip it if it has no usable title or date
 fn to_news_item(article: NewsApiArticle, fetched_at: DateTime<Utc>) -> Option<NewsItem> {
+    let source = article.source.and_then(|s| s.name).map(|s| clean_text(&s));
     let headline = clean_text(&article.title?);
+    let headline = without_publisher(&headline, source.as_deref()).to_string();
     if headline.is_empty() {
         return None;
     }
     let published_at = DateTime::parse_from_rfc3339(&article.published_at?)
         .ok()?
         .with_timezone(&Utc);
-    let source = article.source.and_then(|s| s.name).map(|s| clean_text(&s));
-    let description = article.description.map(|d| clean_text(&d));
-    let location = extract_location_from_news(&headline, description.as_deref(), source.as_deref());
+    let location = extract_location_from_news(&headline, article.description.as_deref());
 
     Some(NewsItem {
         headline,
         source,
-        description,
         url: article.url,
         location,
         published_at,
         fetched_at,
     })
+}
+
+/// Remove a trailing " - Publisher". The source is shown separately, and a name such as
+/// "Los Angeles Times" would be taken for the story's city.
+fn without_publisher<'a>(headline: &'a str, source: Option<&str>) -> &'a str {
+    match (headline.rsplit_once(" - "), source) {
+        (Some((story, publisher)), Some(source))
+            if !story.is_empty() && publisher.eq_ignore_ascii_case(source) =>
+        {
+            story
+        }
+        _ => headline,
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +157,7 @@ mod tests {
 
     #[test]
     fn request_uses_documented_parameters_and_hides_the_key() {
-        let client: NewsClient = "SECRET".parse().unwrap();
+        let client = NewsClient::new(ApiKey::parse("SECRET").unwrap()).unwrap();
         let request = client.headlines_request("us", 10).build().unwrap();
         assert_eq!(
             request.url().as_str(),
@@ -176,6 +194,7 @@ mod tests {
         let news = parse(
             r#"{"status": "ok", "articles": [
                 {"title": null, "publishedAt": "2026-01-02T03:04:05Z"},
+                {"title": " \u001b ", "publishedAt": "2026-01-02T03:04:05Z"},
                 {"title": "No date"},
                 {"title": "Bad date", "publishedAt": "yesterday"},
                 {"title": "Good", "source": {"name": null}, "publishedAt": "2026-01-02T03:04:05Z"},
@@ -192,5 +211,56 @@ mod tests {
     fn api_errors_are_reported() {
         let error = parse(r#"{"status": "error", "message": "rate limited"}"#, 10).unwrap_err();
         assert_eq!(error.to_string(), "API error: rate limited");
+    }
+
+    #[test]
+    fn a_batch_shares_its_fetch_time_and_finds_cities_in_descriptions() {
+        let news = parse(
+            r#"{"status": "ok", "articles": [
+                {"title": "One", "description": "Crews in Seattle",
+                 "publishedAt": "2026-01-02T03:04:05Z"},
+                {"title": "Two", "publishedAt": "2026-01-02T03:04:05Z"}
+            ]}"#,
+            10,
+        )
+        .unwrap();
+        assert_eq!(news[0].fetched_at, news[1].fetched_at);
+        assert_eq!(news[0].location.as_deref(), Some("Seattle, WA"));
+        assert_eq!(news[1].location, None);
+    }
+
+    #[test]
+    fn the_publisher_is_not_part_of_the_story() {
+        let news = parse(
+            r#"{"status": "ok", "articles": [{
+                "source": {"name": "Los Angeles Times"},
+                "title": "Wildfire forces thousands out - Los Angeles Times",
+                "description": "Crews in Seattle are fighting the blaze",
+                "publishedAt": "2026-01-02T03:04:05Z"
+            }]}"#,
+            10,
+        )
+        .unwrap();
+        assert_eq!(news[0].headline, "Wildfire forces thousands out");
+        assert_eq!(news[0].location.as_deref(), Some("Seattle, WA"));
+
+        for (headline, source) in [
+            ("Storm nears - what to know", Some("CNN")),
+            (" - CNN", Some("CNN")),
+            ("Storm nears - CNN", None),
+        ] {
+            assert_eq!(without_publisher(headline, source), headline);
+        }
+    }
+
+    #[test]
+    fn unusable_headlines_differ_from_none() {
+        let empty = parse(r#"{"status": "ok", "articles": []}"#, 10).unwrap();
+        assert!(empty.is_empty());
+        let unusable = parse(
+            r#"{"status": "ok", "articles": [{"title": "No date"}]}"#,
+            10,
+        );
+        assert!(matches!(unusable, Err(NewsApiError::NoUsableHeadlines(1))));
     }
 }

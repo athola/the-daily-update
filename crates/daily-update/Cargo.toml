@@ -22,3 +22,6 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["event", "process", "pty", "termios"] }

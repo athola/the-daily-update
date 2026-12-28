@@ -20,6 +20,12 @@ const MAX_ERROR_CHARS: usize = 200;
 /// URL: OpenWeatherMap takes the API key as a query parameter.
 #[derive(Debug, Error)]
 pub enum HttpError {
+    #[error("Timed out waiting for a reply")]
+    Timeout,
+
+    #[error("Could not connect. Check your network")]
+    Connect,
+
     #[error("HTTP request failed: {0}")]
     Request(#[source] reqwest::Error),
 
@@ -35,7 +41,24 @@ pub enum HttpError {
 
 impl From<reqwest::Error> for HttpError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Request(error.without_url())
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect
+        } else {
+            Self::Request(error.without_url())
+        }
+    }
+}
+
+impl HttpError {
+    /// Whether the provider refused the API key
+    pub fn is_unauthorized(&self) -> bool {
+        self.has_status(StatusCode::UNAUTHORIZED) || self.has_status(StatusCode::FORBIDDEN)
+    }
+
+    fn has_status(&self, expected: StatusCode) -> bool {
+        matches!(self, Self::Status { status, .. } if *status == expected)
     }
 }
 
@@ -110,27 +133,51 @@ fn error_message(body: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::sync::mpsc;
 
     /// Serve one canned response on localhost and return the server's base URL
     pub(crate) fn serve(status: &str, headers: &str, body: &str) -> String {
-        let response = format!(
-            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        serve_each(&[(status, headers, body)]).0
+    }
+
+    /// Serve canned responses in turn, passing on the requests they answered
+    pub(crate) fn serve_each(responses: &[(&str, &str, &str)]) -> (String, mpsc::Receiver<String>) {
+        let responses: Vec<String> = responses
+            .iter()
+            .map(|(status, headers, body)| {
+                format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, requests) = mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 4096]);
-            let _ = stream.write_all(response.as_bytes());
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&request[..length]).into_owned());
+                let _ = stream.write_all(response.as_bytes());
+            }
         });
-        url
+        (url, requests)
+    }
+
+    /// A client that can reach the test servers, which do not use HTTPS
+    pub(crate) fn test_client() -> Client {
+        client_builder()
+            .https_only(false)
+            .no_proxy()
+            .build()
+            .unwrap()
     }
 
     async fn fetch(status: &str, body: &str) -> Result<Vec<i32>, HttpError> {
         let url = serve(status, "", body);
-        let client = Client::builder().no_proxy().build().unwrap();
-        fetch_json(client.get(url)).await
+        fetch_json(test_client().get(url)).await
     }
 
     #[tokio::test]
@@ -147,10 +194,12 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "HTTP 401 Unauthorized: Bad [2J key");
+        assert!(error.is_unauthorized());
 
         let page = format!("<html>{}", "x".repeat(5000));
         let error = fetch("502 Bad Gateway", &page).await.unwrap_err();
         assert!(error.to_string().len() < 250);
+        assert!(!error.is_unauthorized());
     }
 
     #[tokio::test]
@@ -168,21 +217,33 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn request_errors_do_not_expose_the_api_key() {
-        // Nothing listens on port 1, so this is refused or times out locally
-        let error = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(100))
-            .build()
+        // Refused by the HTTPS rule, so nothing is sent
+        let request = http_client()
             .unwrap()
-            .get("http://127.0.0.1:1/weather?appid=SECRET")
-            .send()
-            .await
-            .unwrap_err();
+            .get("http://127.0.0.1:1/?appid=SECRET");
+        let error = request.send().await.unwrap_err();
         assert!(error.to_string().contains("SECRET"));
 
         let error = HttpError::from(error);
         assert!(!error.to_string().contains("SECRET"), "{error}");
         assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn connection_failures_are_told_apart() {
+        // Take a free port, then stop listening on it
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let result: Result<(), _> = fetch_json(test_client().get(url)).await;
+        assert!(matches!(result, Err(HttpError::Connect)), "{result:?}");
+
+        // Connections are accepted by the system but never answered
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let request = test_client().get(url).timeout(Duration::from_millis(100));
+        let result: Result<(), _> = fetch_json(request).await;
+        assert!(matches!(result, Err(HttpError::Timeout)), "{result:?}");
     }
 
     #[tokio::test]
@@ -198,13 +259,7 @@ pub(crate) mod tests {
         // Same server, different host name
         let target = target.replace("127.0.0.1", "localhost");
         let url = serve("302 Found", &format!("Location: {target}\r\n"), "");
-        // The real settings, except that the test servers do not use HTTPS
-        let client = client_builder()
-            .https_only(false)
-            .no_proxy()
-            .build()
-            .unwrap();
-        let result: Result<Vec<i32>, _> = fetch_json(client.get(url)).await;
+        let result: Result<Vec<i32>, _> = fetch_json(test_client().get(url)).await;
         assert!(matches!(result, Err(HttpError::Status { .. })));
     }
 }

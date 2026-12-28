@@ -1,27 +1,30 @@
 //! Background data fetching
 
+use std::fmt::Display;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::mpsc;
 
+use api::http::HttpError;
 use api::news::NewsClient;
 use api::stocks::StocksClient;
 use api::weather::WeatherClient;
 use api::{NewsProvider, StocksProvider, WeatherProvider};
 use config::settings::Config;
+use config::ApiKey;
 use data::db::Database;
-use data::models::{NewsItem, StockData, WeatherData, WeatherSource};
+use data::models::{NewsItem, StockData, WeatherData};
 
 const MAX_HEADLINES_PER_FETCH: usize = 10;
 
-type SharedDatabase = Arc<Mutex<Database>>;
+pub type SharedDatabase = Arc<Mutex<Database>>;
 
 /// Messages sent from background fetcher to UI
 #[derive(Debug, Clone)]
 pub enum FetchUpdate {
     /// News data has been updated
     NewsUpdated(Vec<NewsItem>),
-    /// Weather data has been updated with source context
-    WeatherUpdated(WeatherData, WeatherSource),
+    /// Weather for the default location has been updated
+    WeatherUpdated(WeatherData),
     /// Stocks data has been updated (full refresh: replaces all)
     StocksUpdated(Vec<StockData>),
     /// Additional stocks fetched (incremental: merges into existing)
@@ -43,7 +46,7 @@ pub enum FetchSource {
 /// Background fetcher that updates data asynchronously.
 ///
 /// Each client is an error message if it could not be created, for example because
-/// its API key is malformed. The message is reported on every fetch.
+/// its API key is missing. The message is reported on every fetch.
 pub struct BackgroundFetcher<N = NewsClient, W = WeatherClient, S = StocksClient> {
     default_location: String,
     news_client: Result<N, String>,
@@ -55,42 +58,40 @@ impl BackgroundFetcher {
     /// Create a new background fetcher. `cached_stocks` supply known company names.
     pub fn new(config: &Config, cached_stocks: &[StockData]) -> Self {
         let keys = config.api_keys();
-        let stocks_client: Result<StocksClient, String> = create_client(keys.tiingo_api_key);
+        let stocks_client = create_client(keys.tiingo, "TIINGO_API_KEY", StocksClient::new);
         if let Ok(client) = &stocks_client {
             client.remember_names(cached_stocks);
         }
 
         Self {
             default_location: config.general.default_location.clone(),
-            news_client: create_client(keys.news_api_key),
-            weather_client: create_client(keys.weather_api_key),
+            news_client: create_client(keys.news, "NEWS_API_KEY", NewsClient::new),
+            weather_client: create_client(keys.weather, "WEATHER_API_KEY", WeatherClient::new),
             stocks_client,
         }
     }
 }
 
-fn create_client<C>(key: Option<String>) -> Result<C, String>
-where
-    C: std::str::FromStr<Err: std::fmt::Display>,
-{
-    key.ok_or("API key is not set")?
-        .parse()
-        .map_err(|e: C::Err| e.to_string())
+fn create_client<C>(
+    key: Option<ApiKey>,
+    name: &str,
+    new: fn(ApiKey) -> Result<C, HttpError>,
+) -> Result<C, String> {
+    let key = key.ok_or_else(|| format!("{name} is missing or invalid"))?;
+    new(key).map_err(|e| e.to_string())
 }
 
 impl<N: NewsProvider, W: WeatherProvider, S: StocksProvider> BackgroundFetcher<N, W, S> {
-    /// Fetch everything, sending updates through the channel.
-    /// News comes first because the lead story decides the weather location; weather
-    /// and stocks are then fetched concurrently.
+    /// Fetch everything concurrently, sending updates through the channel
     pub async fn fetch_all(
         &self,
         db: SharedDatabase,
         watchlist: Vec<String>,
         tx: mpsc::Sender<FetchUpdate>,
     ) {
-        let news = self.fetch_news(&db, &tx).await;
         tokio::join!(
-            self.fetch_weather(&news, &db, &tx),
+            self.fetch_news(&db, &tx),
+            self.fetch_weather(&db, &tx),
             self.fetch_stocks(&watchlist, FetchUpdate::StocksUpdated, &db, &tx),
         );
         let _ = tx.send(FetchUpdate::Complete).await;
@@ -109,70 +110,51 @@ impl<N: NewsProvider, W: WeatherProvider, S: StocksProvider> BackgroundFetcher<N
         let _ = tx.send(FetchUpdate::Complete).await;
     }
 
-    async fn fetch_news(
-        &self,
-        db: &SharedDatabase,
-        tx: &mpsc::Sender<FetchUpdate>,
-    ) -> Vec<NewsItem> {
+    /// Look up the weather for a place, without storing it
+    pub async fn weather_for(&self, location: &str) -> Result<WeatherData, String> {
+        let client = self.weather_client.as_ref()?;
+        client
+            .fetch_weather(location)
+            .await
+            .map_err(|e| describe(&e, e.is_unauthorized(), "WEATHER_API_KEY"))
+    }
+
+    async fn fetch_news(&self, db: &SharedDatabase, tx: &mpsc::Sender<FetchUpdate>) {
         let result = match &self.news_client {
             Ok(client) => client
                 .fetch_top_headlines("us", MAX_HEADLINES_PER_FETCH)
                 .await
-                .map_err(|e| e.to_string()),
+                .map_err(|e| describe(&e, e.is_unauthorized(), "NEWS_API_KEY")),
             Err(e) => Err(e.clone()),
         };
         let error = match result {
             Ok(news) if !news.is_empty() => {
-                let stored = news.clone();
-                let saved = write_db(db, move |db| db.store_news(&stored)).await;
-                let _ = tx.send(FetchUpdate::NewsUpdated(news.clone())).await;
-                report_unsaved(tx, FetchSource::News, saved).await;
-                return news;
+                let update = FetchUpdate::NewsUpdated(news.clone());
+                let save = move |db: &Database| db.store_news(&news);
+                return publish(db, tx, FetchSource::News, update, None, save).await;
             }
             // Keep showing the previous headlines
             Ok(_) => "No headlines returned".to_string(),
             Err(e) => e,
         };
-        send_error(tx, FetchSource::News, &error).await;
-        Vec::new()
+        send_error(tx, FetchSource::News, error).await;
     }
 
-    async fn fetch_weather(
-        &self,
-        news: &[NewsItem],
-        db: &SharedDatabase,
-        tx: &mpsc::Sender<FetchUpdate>,
-    ) {
-        let client = match &self.weather_client {
-            Ok(client) => client,
-            Err(e) => {
-                send_error(tx, FetchSource::Weather, e).await;
-                return;
-            }
-        };
-
-        let (mut location, mut source) = weather_target(news, &self.default_location);
-        let mut result = client.fetch_weather(location).await;
-        if result.is_err() && source == WeatherSource::NewsContext {
-            (location, source) = (&self.default_location, WeatherSource::Default);
-            result = client.fetch_weather(location).await;
-        }
-
-        match result {
+    async fn fetch_weather(&self, db: &SharedDatabase, tx: &mpsc::Sender<FetchUpdate>) {
+        let location = &self.default_location;
+        match self.weather_for(location).await {
             Ok(weather) => {
                 // Stored under the requested location, which is what startup looks up:
                 // the provider's own name for the place can differ
                 let stored = WeatherData {
-                    location: location.to_string(),
+                    location: location.clone(),
                     ..weather.clone()
                 };
-                let saved = write_db(db, move |db| db.upsert_weather(&stored)).await;
-                let _ = tx.send(FetchUpdate::WeatherUpdated(weather, source)).await;
-                report_unsaved(tx, FetchSource::Weather, saved).await;
+                let update = FetchUpdate::WeatherUpdated(weather);
+                let save = move |db: &Database| db.upsert_weather(&stored);
+                publish(db, tx, FetchSource::Weather, update, None, save).await;
             }
-            Err(e) => {
-                send_error(tx, FetchSource::Weather, &e.to_string()).await;
-            }
+            Err(e) => send_error(tx, FetchSource::Weather, format!("{location}: {e}")).await,
         }
     }
 
@@ -188,28 +170,63 @@ impl<N: NewsProvider, W: WeatherProvider, S: StocksProvider> BackgroundFetcher<N
             Ok(client) => client
                 .fetch_stocks(symbols)
                 .await
-                .map_err(|e| e.to_string()),
+                .map_err(|e| describe(&e, e.is_unauthorized(), "TIINGO_API_KEY")),
             Err(e) => Err(e.clone()),
         };
         match result {
             Ok(stocks) => {
-                let stored = stocks.clone();
-                let saved = write_db(db, move |db| {
-                    stored.iter().try_for_each(|stock| db.upsert_stock(stock))
-                })
-                .await;
-                let _ = tx.send(on_success(stocks)).await;
-                report_unsaved(tx, FetchSource::Stocks, saved).await;
+                let problem = without_quotes(symbols, &stocks);
+                let update = on_success(stocks.clone());
+                let save =
+                    move |db: &Database| stocks.iter().try_for_each(|stock| db.upsert_stock(stock));
+                publish(db, tx, FetchSource::Stocks, update, problem, save).await;
             }
-            Err(e) => {
-                send_error(tx, FetchSource::Stocks, &e).await;
-            }
+            Err(e) => send_error(tx, FetchSource::Stocks, e).await,
         }
     }
 }
 
+/// Describe a failed request, naming the key to check if the provider refused it
+fn describe(error: &impl Display, unauthorized: bool, key: &str) -> String {
+    if unauthorized {
+        format!("Check {key}. {error}")
+    } else {
+        error.to_string()
+    }
+}
+
+/// Name the requested symbols that have no quote, which are most likely typing errors
+fn without_quotes(symbols: &[String], stocks: &[StockData]) -> Option<String> {
+    let missing: Vec<&str> = symbols
+        .iter()
+        .map(String::as_str)
+        .filter(|symbol| !stocks.iter().any(|stock| stock.symbol == *symbol))
+        .collect();
+    (!missing.is_empty()).then(|| format!("No quote for {}", missing.join(", ")))
+}
+
+/// Save fetched data and send it, then report any problem with it. The data goes first,
+/// because its arrival clears its panel's error.
+async fn publish<E: Display>(
+    db: &SharedDatabase,
+    tx: &mpsc::Sender<FetchUpdate>,
+    source: FetchSource,
+    update: FetchUpdate,
+    problem: Option<String>,
+    save: impl FnOnce(&Database) -> Result<(), E> + Send + 'static,
+) {
+    let saved = write_db(db, save).await;
+    let _ = tx.send(update).await;
+
+    let unsaved = saved.err().map(|e| format!("Not saved: {e}"));
+    let problems: Vec<String> = [problem, unsaved].into_iter().flatten().collect();
+    if !problems.is_empty() {
+        send_error(tx, source, problems.join("; ")).await;
+    }
+}
+
 /// Run a database write on the blocking thread pool
-async fn write_db<E: std::fmt::Display>(
+async fn write_db<E: Display>(
     db: &SharedDatabase,
     write: impl FnOnce(&Database) -> Result<(), E> + Send + 'static,
 ) -> Result<(), String> {
@@ -223,40 +240,14 @@ async fn write_db<E: std::fmt::Display>(
     .unwrap_or_else(|e| Err(e.to_string()))
 }
 
-/// Report a failed fetch, for which there is no data
-async fn send_error(tx: &mpsc::Sender<FetchUpdate>, source: FetchSource, message: &str) {
-    let _ = tx
-        .send(FetchUpdate::Error(source, message.to_string()))
-        .await;
-}
-
-/// Report a failed save. Send this after the data, whose arrival clears errors.
-async fn report_unsaved(
-    tx: &mpsc::Sender<FetchUpdate>,
-    source: FetchSource,
-    saved: Result<(), String>,
-) {
-    if let Err(e) = saved {
-        let message = format!("Not saved: {e}");
-        let _ = tx.send(FetchUpdate::Error(source, message)).await;
-    }
-}
-
-/// Pick the weather location: the lead story's location, else the configured default
-pub fn weather_target<'a>(news: &'a [NewsItem], default: &'a str) -> (&'a str, WeatherSource) {
-    match news.first().and_then(|item| item.location.as_deref()) {
-        Some(location) => (location, WeatherSource::NewsContext),
-        None => (default, WeatherSource::Default),
-    }
+async fn send_error(tx: &mpsc::Sender<FetchUpdate>, source: FetchSource, message: String) {
+    let _ = tx.send(FetchUpdate::Error(source, message)).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::http::HttpError;
     use api::news::NewsApiError;
-    use api::stocks::StocksApiError;
-    use api::weather::WeatherApiError;
     use data::test_helpers::{
         create_test_news_item, create_test_stock_data, create_test_weather_data,
     };
@@ -265,7 +256,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         news: Vec<NewsItem>,
-        unknown_location: Option<&'static str>,
+        unknown_location: bool,
+        unknown_symbol: Option<&'static str>,
     }
 
     impl NewsProvider for Fake {
@@ -279,9 +271,9 @@ mod tests {
     }
 
     impl WeatherProvider for Fake {
-        async fn fetch_weather(&self, location: &str) -> Result<WeatherData, WeatherApiError> {
-            if self.unknown_location == Some(location) {
-                return Err(HttpError::TooLarge.into());
+        async fn fetch_weather(&self, location: &str) -> Result<WeatherData, HttpError> {
+            if self.unknown_location {
+                return Err(HttpError::TooLarge);
             }
             // Like the real provider, answer with the bare city name
             let city = location.split(',').next().unwrap();
@@ -290,8 +282,12 @@ mod tests {
     }
 
     impl StocksProvider for Fake {
-        async fn fetch_stocks(&self, symbols: &[String]) -> Result<Vec<StockData>, StocksApiError> {
-            Ok(symbols.iter().map(|s| create_test_stock_data(s)).collect())
+        async fn fetch_stocks(&self, symbols: &[String]) -> Result<Vec<StockData>, HttpError> {
+            Ok(symbols
+                .iter()
+                .filter(|s| self.unknown_symbol != Some(s.as_str()))
+                .map(|s| create_test_stock_data(s))
+                .collect())
         }
     }
 
@@ -324,18 +320,6 @@ mod tests {
         updates
     }
 
-    fn weather(updates: &[FetchUpdate]) -> (&str, WeatherSource) {
-        updates
-            .iter()
-            .find_map(|update| match update {
-                FetchUpdate::WeatherUpdated(data, source) => {
-                    Some((data.location.as_str(), *source))
-                }
-                _ => None,
-            })
-            .expect("weather update")
-    }
-
     fn errors(updates: &[FetchUpdate]) -> Vec<(FetchSource, &str)> {
         updates
             .iter()
@@ -346,59 +330,79 @@ mod tests {
             .collect()
     }
 
-    fn news_at(location: Option<&str>) -> NewsItem {
-        NewsItem {
-            location: location.map(str::to_string),
-            ..create_test_news_item("Headline")
-        }
-    }
-
-    #[test]
-    fn weather_follows_the_lead_story() {
-        let news = [news_at(Some("Boston, MA")), news_at(Some("Seattle, WA"))];
-        assert_eq!(
-            weather_target(&news, "Miami, FL"),
-            ("Boston, MA", WeatherSource::NewsContext)
-        );
-    }
-
-    #[test]
-    fn weather_uses_default_without_a_lead_location() {
-        let expected = ("Miami, FL", WeatherSource::Default);
-        assert_eq!(weather_target(&[], "Miami, FL"), expected);
-
-        let news = [news_at(None), news_at(Some("Seattle, WA"))];
-        assert_eq!(weather_target(&news, "Miami, FL"), expected);
-    }
-
     #[tokio::test]
     async fn results_are_sent_and_stored() {
         let db = database();
         let fetcher = fetcher(|| Fake {
-            news: vec![news_at(Some("Boston, MA"))],
+            news: vec![create_test_news_item("Headline")],
             ..Fake::default()
         });
         let updates = fetch_all(&fetcher, &db, &["SPY"]).await;
 
-        assert_eq!(weather(&updates), ("Boston", WeatherSource::NewsContext));
+        let weather = updates.iter().find_map(|update| match update {
+            FetchUpdate::WeatherUpdated(weather) => Some(weather.location.as_str()),
+            _ => None,
+        });
+        assert_eq!(weather, Some("Austin"));
         assert!(errors(&updates).is_empty());
 
         let db = db.lock().unwrap();
         assert_eq!(db.get_latest_news(10).unwrap().len(), 1);
         // Found again under the location that was asked for, not the provider's name
-        assert!(db.get_weather("Boston, MA").unwrap().is_some());
+        assert!(db.get_weather("Austin, TX").unwrap().is_some());
         db.add_to_watchlist("SPY").unwrap();
         assert_eq!(db.get_watchlist_stocks().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn unknown_story_location_falls_back_to_the_default() {
+    async fn added_stocks_are_merged_and_nothing_else_is_fetched() {
+        let (tx, mut rx) = mpsc::channel(32);
+        fetcher(Fake::default)
+            .fetch_stocks_only(vec!["TSLA".to_string()], database(), tx)
+            .await;
+        match rx.recv().await {
+            Some(FetchUpdate::StocksAdded(stocks)) => assert_eq!(stocks[0].symbol, "TSLA"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(rx.recv().await, Some(FetchUpdate::Complete)));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn problems_name_the_location_and_symbols() {
         let fetcher = fetcher(|| Fake {
-            news: vec![news_at(Some("Atlantis"))],
-            unknown_location: Some("Atlantis"),
+            news: vec![create_test_news_item("Headline")],
+            unknown_location: true,
+            unknown_symbol: Some("APPL"),
         });
-        let updates = fetch_all(&fetcher, &database(), &[]).await;
-        assert_eq!(weather(&updates), ("Austin", WeatherSource::Default));
+        let updates = fetch_all(&fetcher, &database(), &["SPY", "APPL"]).await;
+        let mut errors = errors(&updates);
+        errors.sort_by_key(|(source, _)| *source == FetchSource::Stocks);
+        assert_eq!(
+            errors,
+            [
+                (FetchSource::Weather, "Austin, TX: Response is too large"),
+                (FetchSource::Stocks, "No quote for APPL"),
+            ]
+        );
+        assert!(updates
+            .iter()
+            .any(|u| matches!(u, FetchUpdate::StocksUpdated(stocks) if stocks.len() == 1)));
+    }
+
+    #[test]
+    fn a_refused_key_is_named() {
+        assert_eq!(describe(&"HTTP 401", true, "KEY"), "Check KEY. HTTP 401");
+        assert_eq!(describe(&"HTTP 500", false, "KEY"), "HTTP 500");
+    }
+
+    #[test]
+    fn saved_company_names_are_remembered() {
+        let mut config = Config::default();
+        config.apis.tiingo_api_key = Some("key".to_string());
+        let fetcher = BackgroundFetcher::new(&config, &[create_test_stock_data("SPY")]);
+        let client = fetcher.stocks_client.ok().unwrap();
+        assert_eq!(client.known_name("SPY").as_deref(), Some("SPY Inc."));
     }
 
     #[tokio::test]
@@ -433,7 +437,7 @@ mod tests {
             .execute_batch("DROP TABLE news; DROP TABLE weather; DROP TABLE stocks")
             .unwrap();
         let fetcher = fetcher(|| Fake {
-            news: vec![news_at(None)],
+            news: vec![create_test_news_item("Headline")],
             ..Fake::default()
         });
         let updates = fetch_all(&fetcher, &db, &["SPY"]).await;
@@ -462,9 +466,12 @@ mod tests {
         assert_eq!(
             errors(&updates),
             [
-                (FetchSource::News, "API key contains invalid characters"),
-                (FetchSource::Weather, "API key is not set"),
-                (FetchSource::Stocks, "API key is not set"),
+                (FetchSource::News, "NEWS_API_KEY is missing or invalid"),
+                (
+                    FetchSource::Weather,
+                    "New York,US: WEATHER_API_KEY is missing or invalid"
+                ),
+                (FetchSource::Stocks, "TIINGO_API_KEY is missing or invalid"),
             ]
         );
     }

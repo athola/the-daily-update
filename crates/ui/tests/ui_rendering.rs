@@ -8,7 +8,7 @@ use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 use app::{App, Panel};
 use config::settings::Config;
 use data::db::Database;
-use data::models::{NewsItem, StockData, WeatherData, WeatherSource};
+use data::models::{NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
 
 // ── Test Helpers ──
@@ -98,7 +98,7 @@ fn dashboard_shows_all_panels() {
             "Today",
         ],
     );
-    for hidden in ["Help - The Daily Update", "Add to Watchlist", "Refreshing"] {
+    for hidden in ["Help - The Daily Update", "Edit Watchlist", "Refreshing"] {
         assert!(!output.contains(hidden), "{hidden:?} should be hidden");
     }
 }
@@ -204,19 +204,19 @@ fn expanded_weather_shows_details_and_alert() {
         humidity: None,
         alert_title: Some("Hurricane Warning".to_string()),
         alert_description: Some("Major hurricane approaching".to_string()),
+        alert_severity: Some("Extreme".to_string()),
         ..weather("Miami", "Stormy")
     });
-    app.weather_source = WeatherSource::NewsContext;
     app.weather_expanded = true;
     assert_shows(
         &render(&app),
         &[
             "WEATHER",
-            "Miami (from news context) - Stormy",
+            "Miami - Stormy",
             "Temperature: 72°F",
             "Humidity: N/A",
             "Wind: 10.0 mph",
-            "⚠ ALERT: Hurricane Warning",
+            "⚠ ALERT (Extreme): Hurricane Warning",
             "Major hurricane approaching",
         ],
     );
@@ -254,7 +254,7 @@ fn stock_browser_shows_list_filter_and_help() {
     assert_shows(
         &render_sized(&app, 160, 40),
         &[
-            "Add to Watchlist",
+            "Edit Watchlist",
             "Type to filter...",
             "[x] SPY",
             "[ ] AAPL",
@@ -275,7 +275,11 @@ fn stock_browser_shows_list_filter_and_help() {
 fn every_state_renders_at_every_small_size() {
     let mut app = app_with_data();
     app.open_stock_browser();
-    app.stock_browser_open = false;
+    let error = Some("An error too long for the title of a small panel".to_string());
+    app.errors.news = error.clone();
+    app.errors.stocks = error.clone();
+    app.errors.weather = error.clone();
+    app.stock_browser.error = error;
     for (expanded, browser, help) in [
         (false, false, false),
         (true, false, false),
@@ -285,7 +289,8 @@ fn every_state_renders_at_every_small_size() {
         app.weather_expanded = expanded;
         app.stock_browser_open = browser;
         app.help_open = help;
-        for width in 1..=30 {
+        // Every height up to where all parts fit, at widths around each layout limit
+        for width in [1, 2, 3, 4, 5, 6, 12, 25, 30] {
             for height in 1..=20 {
                 draw(&app, width, height);
             }
@@ -322,7 +327,7 @@ fn help_fits_a_standard_terminal() {
 fn weather_errors_are_shown() {
     let mut app = empty_app();
     app.errors.weather = Some("HTTP 401".to_string());
-    assert_shows(&render(&app), &["update failed"]);
+    assert_shows(&render(&app), &["[w] error"]);
     app.weather_expanded = true;
     assert_shows(&render(&app), &["⚠ HTTP 401"]);
 }
@@ -334,8 +339,7 @@ fn collapsed_weather_fits_long_city_names() {
         alert_title: Some("Flood Warning".to_string()),
         ..weather("San Francisco", "Clear")
     });
-    app.weather_source = WeatherSource::NewsContext;
-    assert_shows(&render(&app), &["San Francisco 72°F", "⚠", "[news]"]);
+    assert_shows(&render(&app), &["San Francisco 72°F", "⚠"]);
 }
 
 #[test]
@@ -384,4 +388,87 @@ fn failed_watchlist_save_is_shown_in_the_browser() {
     app.open_stock_browser();
     app.stock_browser.error = Some("Not saved: disk full".to_string());
     assert_shows(&render(&app), &["⚠ Not saved: disk full"]);
+}
+
+#[test]
+fn long_errors_are_wrapped_inside_the_panel() {
+    let mut app = app_with_data();
+    let error = "Not saved: the first part is long enough to fill the title, and this is the end";
+    app.errors.news = Some(error.to_string());
+    app.open_stock_browser();
+    app.stock_browser.error = Some(error.to_string());
+
+    let output = render_sized(&app, 70, 40);
+    assert_eq!(output.matches("this is the end").count(), 2, "{output}");
+    assert_shows(&output, &["Tech stocks rally", "[x] SPY"]);
+}
+
+#[test]
+fn a_day_that_failed_to_load_is_not_called_empty() {
+    let mut app = empty_app();
+    app.date_prev();
+    app.errors.past_news = Some("News not loaded: disk error".to_string());
+    let output = render(&app);
+    assert_shows(&output, &["⚠ News not loaded", "could not be loaded"]);
+    assert!(!output.contains("No headlines were saved"));
+}
+
+#[test]
+fn the_selected_storys_weather_is_a_line_in_the_expanded_view() {
+    let mut app = app_with_data();
+    app.news[0].location = Some("Boston, MA".to_string());
+    assert!(!render(&app).contains("Story:"), "collapsed");
+
+    app.weather_expanded = true;
+    assert_shows(&render(&app), &["New York", "Story: Boston, MA loading"]);
+
+    app.set_story_weather("Boston, MA", Ok(weather("Boston", "Rain")));
+    assert_shows(&render(&app), &["New York", "Story: Boston, MA 72°F, Rain"]);
+    assert!(!render(&app).contains("alerts?"));
+
+    let unchecked = WeatherData {
+        alerts_unavailable: true,
+        ..weather("Boston", "Rain")
+    };
+    app.set_story_weather("Boston, MA", Ok(unchecked));
+    assert_shows(&render(&app), &["Story: Boston, MA 72°F, Rain  alerts?"]);
+
+    app.set_story_weather("Boston, MA", Err("Could not connect".to_string()));
+    assert_shows(
+        &render(&app),
+        &["Boston, MA unavailable: Could not connect"],
+    );
+
+    app.news_next();
+    assert!(!render(&app).contains("Story:"), "no city");
+}
+
+#[test]
+fn selections_and_price_changes_are_coloured() {
+    let mut app = app_with_data();
+    app.news_next();
+    let row_of = |buffer: &Buffer, text: &str| {
+        (0..40)
+            .find(|&y| {
+                let row: String = (0..120).map(|x| buffer[(x, y)].symbol()).collect();
+                row.contains(text)
+            })
+            .unwrap_or_else(|| panic!("missing {text}"))
+    };
+    let colour_of = |buffer: &Buffer, symbol: &str| {
+        let cell = buffer.content().iter().find(|cell| cell.symbol() == symbol);
+        cell.unwrap().fg
+    };
+
+    let buffer = draw(&app, 120, 40);
+    assert_eq!(buffer[(10, row_of(&buffer, "Fed holds"))].bg, Color::Cyan);
+    assert_ne!(buffer[(10, row_of(&buffer, "Tech stocks"))].bg, Color::Cyan);
+    assert_eq!(colour_of(&buffer, "▲"), Color::Green);
+    assert_eq!(colour_of(&buffer, "▼"), Color::Red);
+
+    app.open_stock_browser();
+    app.stock_browser_next();
+    let buffer = draw(&app, 120, 40);
+    assert_eq!(buffer[(40, row_of(&buffer, "[x] QQQ"))].bg, Color::DarkGray);
+    assert_ne!(buffer[(40, row_of(&buffer, "[x] SPY"))].bg, Color::DarkGray);
 }

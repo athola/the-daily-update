@@ -1,6 +1,6 @@
 [package]
 name = "data"
-description = "Data layer: database operations, models, and caching"
+description = "Data layer: models and the SQLite database"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

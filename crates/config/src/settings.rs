@@ -8,37 +8,53 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::ApiKey;
+
+/// Every key the config file may contain, by section
+const KNOWN_KEYS: &[(&str, &[&str])] = &[
+    (
+        "general",
+        &["default_location", "vim_mode", "default_watchlist"],
+    ),
+    ("ui", &["theme"]),
+    (
+        "apis",
+        &["news_api_key", "weather_api_key", "tiingo_api_key"],
+    ),
+];
+
 /// Main configuration structure
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub general: GeneralConfig,
-    #[serde(default)]
     pub ui: UiConfig,
     /// Keys stored in the config file
-    #[serde(default)]
     pub apis: ApiConfig,
     /// Keys from environment variables. These are never written to disk.
     #[serde(skip)]
     pub env_apis: ApiConfig,
+    /// Names in the config file that mean nothing to this version. Saving drops them,
+    /// after copying the file to `config.toml.bak`.
+    #[serde(skip)]
+    pub unknown_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralConfig {
-    #[serde(default = "default_location")]
     pub default_location: String,
-    #[serde(default)]
     pub vim_mode: bool,
-    #[serde(default = "default_watchlist")]
     pub default_watchlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
-    #[serde(default = "default_theme")]
     pub theme: String,
 }
 
+/// API keys as they were typed, which may be blank or malformed
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ApiConfig {
     pub news_api_key: Option<String>,
@@ -58,23 +74,23 @@ impl fmt::Debug for ApiConfig {
     }
 }
 
-fn default_location() -> String {
-    "New York,US".to_string()
+/// The usable API keys
+#[derive(Debug, Clone)]
+pub struct ApiKeys {
+    pub news: Option<ApiKey>,
+    pub weather: Option<ApiKey>,
+    pub tiingo: Option<ApiKey>,
 }
 
 /// Watchlist used when none is configured
 pub fn default_watchlist() -> Vec<String> {
-    vec!["SPY".to_string(), "QQQ".to_string(), "DIA".to_string()]
-}
-
-fn default_theme() -> String {
-    "dark".to_string()
+    ["SPY", "QQQ", "DIA"].map(String::from).into()
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            default_location: default_location(),
+            default_location: "New York,US".to_string(),
             vim_mode: false,
             default_watchlist: default_watchlist(),
         }
@@ -84,40 +100,37 @@ impl Default for GeneralConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            theme: default_theme(),
+            theme: "dark".to_string(),
         }
     }
 }
 
+fn project_dirs() -> Result<ProjectDirs> {
+    ProjectDirs::from("com", "dailyupdate", "daily-update")
+        .context("Could not find your home directory")
+}
+
+fn create_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("Failed to create directory {:?}", dir))
+}
+
 impl Config {
-    /// Get the config file path
+    /// Get the config file path, creating its directory
     pub fn config_path() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("com", "dailyupdate", "daily-update")
-            .context("Could not determine config directory")?;
-
-        let config_dir = proj_dirs.config_dir();
-        fs::create_dir_all(config_dir)?;
-
-        Ok(config_dir.join("config.toml"))
+        let dirs = project_dirs()?;
+        create_dir(dirs.config_dir())?;
+        Ok(dirs.config_dir().join("config.toml"))
     }
 
-    /// Get the data directory path
-    pub fn data_dir() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("com", "dailyupdate", "daily-update")
-            .context("Could not determine data directory")?;
-
-        let data_dir = proj_dirs.data_dir();
-        fs::create_dir_all(data_dir)?;
-
-        Ok(data_dir.to_path_buf())
-    }
-
-    /// Get the database path
+    /// Get the database path, creating its directory
     pub fn database_path() -> Result<PathBuf> {
-        Ok(Self::data_dir()?.join("data.db"))
+        let dirs = project_dirs()?;
+        create_dir(dirs.data_dir())?;
+        Ok(dirs.data_dir().join("data.db"))
     }
 
-    /// Load config from file, falling back to defaults
+    /// Load the config file and the API keys in environment variables.
+    /// A missing file means defaults; a malformed one is an error.
     pub fn load() -> Result<Self> {
         Self::load_from(&Self::config_path()?, |name| std::env::var(name).ok())
     }
@@ -127,7 +140,10 @@ impl Config {
             restrict_to_owner(path);
             let content = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config from {:?}", path))?;
-            toml::from_str(&content).map_err(|e| parse_error(path, &content, &e))?
+            let parse_error = |e| parse_error(path, &content, &e);
+            let mut config: Config = toml::from_str(&content).map_err(parse_error)?;
+            config.unknown_keys = unknown_keys(&content.parse().map_err(parse_error)?);
+            config
         } else {
             Config::default()
         };
@@ -147,46 +163,71 @@ impl Config {
 
     fn save_to(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
+        if !self.unknown_keys.is_empty() {
+            let backup = path.with_extension("toml.bak");
+            fs::read_to_string(path)
+                .map_err(Into::into)
+                .and_then(|old| write_private(&backup, &old))
+                .with_context(|| format!("Failed to back up config to {:?}", backup))?;
+        }
         // Follow a symlinked config instead of replacing the link
         let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         write_private(&path, &content)
             .with_context(|| format!("Failed to save config to {:?}", path))
     }
 
-    /// API keys to use: environment variables take precedence over the file
-    pub fn api_keys(&self) -> ApiConfig {
+    /// API keys to use: environment variables take precedence over the file, and
+    /// malformed keys are passed over
+    pub fn api_keys(&self) -> ApiKeys {
         let pick = |env: &Option<String>, file: &Option<String>| {
             [env, file]
                 .into_iter()
                 .flatten()
-                .find(|key| !key.trim().is_empty())
-                .cloned()
+                .find_map(|key| ApiKey::parse(key))
         };
-        ApiConfig {
-            news_api_key: pick(&self.env_apis.news_api_key, &self.apis.news_api_key),
-            weather_api_key: pick(&self.env_apis.weather_api_key, &self.apis.weather_api_key),
-            tiingo_api_key: pick(&self.env_apis.tiingo_api_key, &self.apis.tiingo_api_key),
+        ApiKeys {
+            news: pick(&self.env_apis.news_api_key, &self.apis.news_api_key),
+            weather: pick(&self.env_apis.weather_api_key, &self.apis.weather_api_key),
+            tiingo: pick(&self.env_apis.tiingo_api_key, &self.apis.tiingo_api_key),
         }
     }
 
-    /// Check if all required API keys are present and non-blank
+    /// Check if every required API key is present and well formed
     pub fn has_api_keys(&self) -> bool {
         self.missing_api_keys().is_empty()
     }
 
-    /// Get the environment variable names of missing or blank API keys
+    /// Get the environment variable names of missing, blank or malformed API keys
     pub fn missing_api_keys(&self) -> Vec<&'static str> {
         let keys = self.api_keys();
         [
-            ("NEWS_API_KEY", keys.news_api_key),
-            ("WEATHER_API_KEY", keys.weather_api_key),
-            ("TIINGO_API_KEY", keys.tiingo_api_key),
+            ("NEWS_API_KEY", keys.news),
+            ("WEATHER_API_KEY", keys.weather),
+            ("TIINGO_API_KEY", keys.tiingo),
         ]
         .into_iter()
         .filter(|(_, key)| key.is_none())
         .map(|(name, _)| name)
         .collect()
     }
+}
+
+/// List names the config does not use. Only names: a misplaced value may be a key.
+fn unknown_keys(file: &toml::Table) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for (section, value) in file {
+        let known = KNOWN_KEYS.iter().find(|(name, _)| name == section);
+        match (known, value) {
+            (Some((_, keys)), toml::Value::Table(entries)) => unknown.extend(
+                entries
+                    .keys()
+                    .filter(|key| !keys.contains(&key.as_str()))
+                    .map(|key| format!("{section}.{key}")),
+            ),
+            _ => unknown.push(section.clone()),
+        }
+    }
+    unknown
 }
 
 /// Describe a parse error by line only: TOML errors quote the line, which may hold a key
@@ -216,7 +257,7 @@ fn restrict_to_owner(path: &Path) {
     let _ = path;
 }
 
-/// Atomically write a file only its owner can read
+/// Atomically write a file, readable only by its owner on Unix
 fn write_private(path: &Path, content: &str) -> Result<()> {
     let temp = path.with_extension("toml.tmp");
     // A leftover file could have wider permissions
@@ -277,9 +318,9 @@ mod tests {
         .unwrap();
 
         let keys = config.api_keys();
-        assert_eq!(keys.news_api_key.as_deref(), Some("env-news"));
-        assert_eq!(keys.weather_api_key.as_deref(), Some("env-weather"));
-        assert_eq!(keys.tiingo_api_key.as_deref(), Some("file-tiingo"));
+        assert_eq!(keys.news, ApiKey::parse("env-news"));
+        assert_eq!(keys.weather, ApiKey::parse("env-weather"));
+        assert_eq!(keys.tiingo, ApiKey::parse("file-tiingo"));
 
         config.save_to(&path).unwrap();
         let saved = fs::read_to_string(&path).unwrap();
@@ -398,10 +439,82 @@ mod tests {
     }
 
     #[test]
-    fn blank_keys_count_as_missing() {
+    fn blank_and_malformed_keys_count_as_missing() {
         let mut config = Config::default();
         config.apis.news_api_key = Some(String::new());
         config.apis.weather_api_key = Some("  ".to_string());
+        config.apis.tiingo_api_key = Some("\"quoted\"".to_string());
         assert_eq!(config.missing_api_keys().len(), 3);
+
+        // A malformed environment key does not hide a good one in the file
+        config.apis.tiingo_api_key = Some("good".to_string());
+        config.env_apis.tiingo_api_key = Some("\"quoted\"".to_string());
+        assert_eq!(config.api_keys().tiingo, ApiKey::parse("good"));
+    }
+
+    #[test]
+    fn unknown_keys_are_named_without_their_values() {
+        let dir = TempDir::new("unknown");
+        let path = dir.config();
+        fs::write(
+            &path,
+            "news_api_key = \"SECRET\"\nui = {}\n[general]\nvim = true\nvim_mode = true",
+        )
+        .unwrap();
+        let config = Config::load_from(&path, |_| None).unwrap();
+        assert!(config.general.vim_mode);
+        assert_eq!(config.unknown_keys, ["general.vim", "news_api_key"]);
+
+        // Saving drops them, so the file as it was is kept
+        config.save_to(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("SECRET"));
+        let backup = dir.0.join("config.toml.bak");
+        assert!(fs::read_to_string(&backup).unwrap().contains("SECRET"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A later save has nothing to keep, and must not replace the backup
+        let config = Config::load_from(&path, |_| None).unwrap();
+        config.save_to(&path).unwrap();
+        assert!(fs::read_to_string(&backup).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn every_saved_key_is_known() {
+        let mut config = Config::default();
+        for key in [
+            &mut config.apis.news_api_key,
+            &mut config.apis.weather_api_key,
+            &mut config.apis.tiingo_api_key,
+        ] {
+            *key = Some("key".to_string());
+        }
+        let saved: toml::Table = toml::to_string(&config).unwrap().parse().unwrap();
+        assert!(unknown_keys(&saved).is_empty());
+        for (section, keys) in KNOWN_KEYS {
+            assert_eq!(saved[*section].as_table().unwrap().len(), keys.len());
+        }
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_stop_a_save() {
+        let dir = TempDir::new("leftover");
+        let path = dir.config();
+        fs::write(path.with_extension("toml.tmp"), "partial").unwrap();
+        Config::default().save_to(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("[general]"));
+    }
+
+    #[test]
+    fn directory_errors_name_the_path() {
+        let dir = TempDir::new("blocked");
+        let file = dir.0.join("file");
+        fs::write(&file, "").unwrap();
+        let error = create_dir(&file.join("sub")).unwrap_err();
+        assert!(error.to_string().contains("sub"), "{error}");
     }
 }

@@ -41,6 +41,7 @@ name = "api"
 version = "0.1.1"
 dependencies = [
  "chrono",
+ "config",
  "data",
  "futures",
  "reqwest",
@@ -225,6 +226,7 @@ dependencies = [
  "crossterm",
  "data",
  "ratatui",
+ "rustix 1.1.7",
  "tokio",
  "ui",
 ]

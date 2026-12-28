@@ -12,7 +12,8 @@ use ratatui::{backend::TestBackend, Terminal};
 
 #[test]
 fn cached_data_survives_restart_and_is_displayed() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("restart.db");
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("restart-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let config = Config::default();
 
@@ -38,4 +39,5 @@ fn cached_data_survives_restart_and_is_displayed() {
     for expected in ["Cached headline", "New York,US", "MSFT", "150.00"] {
         assert!(screen.contains(expected), "missing {expected:?}:\n{screen}");
     }
+    std::fs::remove_file(&path).unwrap();
 }

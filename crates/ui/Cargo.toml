@@ -13,5 +13,6 @@ ratatui = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+app = { path = "../app", features = ["test-helpers"] }
 data = { path = "../data", features = ["test-helpers"] }
 config = { workspace = true }

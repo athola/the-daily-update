@@ -1,0 +1,271 @@
+//! Runs the real program in a pseudo-terminal, with its own home directory and no network
+#![cfg(unix)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::{fcntl_setfd, FdFlags};
+use rustix::process::{kill_process, Pid, Signal};
+use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+use rustix::termios::{tcsetwinsize, Winsize};
+
+const LEAVE_ALTERNATE_SCREEN: &str = "\u{1b}[?1049l";
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let name = format!("home-{}-{name}", std::process::id());
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn command(&self, key: Option<&str>) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_daily-update"));
+        command
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("TERM", "xterm-256color")
+            // Requests fail at once and never leave the machine
+            .env("HTTPS_PROXY", broken_proxy());
+        for name in ["NEWS_API_KEY", "WEATHER_API_KEY", "TIINGO_API_KEY"] {
+            if let Some(key) = key {
+                command.env(name, key);
+            }
+        }
+        command
+    }
+
+    fn has_config(&self) -> bool {
+        // The location differs between systems
+        fn contains_config(dir: PathBuf) -> bool {
+            fs::read_dir(dir).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.ends_with("config.toml") || (path.is_dir() && contains_config(path))
+            })
+        }
+        contains_config(self.0.clone())
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The address of a proxy that drops every connection
+fn broken_proxy() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        url
+    })
+}
+
+/// The program running in a pseudo-terminal
+struct Session {
+    child: Child,
+    keyboard: Option<File>,
+    screen: Arc<Mutex<String>>,
+    reader: Option<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
+}
+
+impl Session {
+    fn start(command: Command) -> Self {
+        Self::start_with(command, true)
+    }
+
+    fn start_with(mut command: Command, errors_to_terminal: bool) -> Self {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        // Inherited by the program, it would keep the terminal open
+        fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let path = ptsname(&master, Vec::new()).unwrap();
+        let terminal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.to_str().unwrap())
+            .unwrap();
+        let size = Winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        tcsetwinsize(&terminal, size).unwrap();
+
+        let child = command
+            .stdin(Stdio::from(terminal.try_clone().unwrap()))
+            .stdout(Stdio::from(terminal.try_clone().unwrap()))
+            .stderr(match errors_to_terminal {
+                true => Stdio::from(terminal),
+                false => Stdio::null(),
+            })
+            .spawn()
+            .unwrap();
+
+        let keyboard = File::from(master);
+        let mut output = keyboard.try_clone().unwrap();
+        let screen = Arc::new(Mutex::new(String::new()));
+        let closing = Arc::new(AtomicBool::new(false));
+        let (seen, stop) = (Arc::clone(&screen), Arc::clone(&closing));
+        let reader = std::thread::spawn(move || {
+            let wait = Timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
+            let mut buffer = [0; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                // Never block in a read, which would keep the terminal open
+                if poll(&mut [PollFd::new(&output, PollFlags::IN)], Some(&wait)) == Ok(0) {
+                    continue;
+                }
+                let Ok(length @ 1..) = output.read(&mut buffer) else {
+                    return;
+                };
+                let text = String::from_utf8_lossy(&buffer[..length]);
+                seen.lock().unwrap().push_str(&text);
+            }
+        });
+        Self {
+            child,
+            keyboard: Some(keyboard),
+            screen,
+            reader: Some(reader),
+            closing,
+        }
+    }
+
+    /// Close the terminal as its window would: it goes away, and the program is told
+    fn close_terminal(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        self.reader.take().unwrap().join().unwrap();
+        self.keyboard = None;
+        self.signal(Signal::HUP);
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.child), signal).unwrap();
+    }
+
+    #[track_caller]
+    fn wait_for(&self, text: &str) {
+        let start = Instant::now();
+        while !self.screen.lock().unwrap().contains(text) {
+            let screen = self.screen.lock().unwrap().clone();
+            assert!(start.elapsed() < TIMEOUT, "no {text:?} in {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        let mut keyboard = self.keyboard.as_ref().unwrap();
+        keyboard.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[track_caller]
+    fn wait_for_exit(&mut self) -> ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(start.elapsed() < TIMEOUT, "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
+    let home = Home::new("run");
+    let mut session = Session::start(home.command(Some("key")));
+    session.wait_for("Welcome to The Daily Update!");
+    // Accept every default
+    session.type_text("\n\n\n");
+    session.wait_for("STOCKS");
+    assert!(home.has_config());
+    session.wait_for("⚠");
+    session.type_text("q");
+    assert!(session.wait_for_exit().success());
+    session.wait_for(LEAVE_ALTERNATE_SCREEN);
+
+    // Set up now, so it starts at once. Being asked to stop is a normal exit.
+    for signal in [Signal::TERM, Signal::HUP] {
+        let mut session = Session::start(home.command(Some("key")));
+        session.wait_for("STOCKS");
+        session.signal(signal);
+        assert!(session.wait_for_exit().success(), "{signal:?}");
+        session.wait_for(LEAVE_ALTERNATE_SCREEN);
+    }
+}
+
+/// Reading from a closed terminal never returns and printing to one fails, so neither the
+/// main loop nor an error message can be relied on
+#[test]
+fn closing_the_terminal_ends_the_program() {
+    let home = Home::new("close");
+    for errors_to_terminal in [true, false] {
+        let mut session = Session::start_with(home.command(Some("key")), errors_to_terminal);
+        if errors_to_terminal {
+            session.wait_for("Welcome to The Daily Update!");
+            session.type_text("\n\n\n");
+        }
+        session.wait_for("STOCKS");
+        // Close it while the program waits for a key
+        std::thread::sleep(Duration::from_millis(300));
+        session.close_terminal();
+        let status = session.wait_for_exit();
+        assert!(status.code().is_some(), "crashed: {status}");
+    }
+}
+
+#[test]
+fn missing_keys_stop_the_program_after_setup() {
+    let home = Home::new("keys");
+    let mut child = home
+        .command(None)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"n\n\n\n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("export TIINGO_API_KEY"), "{message}");
+    assert!(home.has_config());
+}
+
+#[test]
+fn closing_the_input_cancels_setup_without_saving() {
+    let home = Home::new("cancel");
+    let output = home.command(None).stdin(Stdio::null()).output().unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("Setup cancelled"), "{message}");
+    assert!(!home.has_config());
+}

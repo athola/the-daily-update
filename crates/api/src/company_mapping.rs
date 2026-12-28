@@ -1,8 +1,10 @@
 //! Company name to stock ticker mapping
 //!
 //! Provides a static mapping of well-known company names to their stock symbols.
-//! Symbols found here join the user's watchlist, so names that are also ordinary
-//! words are listed only in a form that is clearly the company.
+//! Symbols found here join the user's watchlist, so false matches matter. A name must
+//! be written with a capital letter, names that are also ordinary words ("target",
+//! "visa") are listed only in a form that is clearly the company, and `NOT_COMPANIES`
+//! lists phrases in which the rest mean something else.
 
 use crate::text_match::{find_name, without_phrases};
 
@@ -128,13 +130,6 @@ mod tests {
     }
 
     #[test]
-    fn given_headline_with_partial_match_when_extracted_then_no_false_positive() {
-        // "application" contains "apple" but shouldn't match
-        let symbols = extract_symbols("Mobile application downloads surge");
-        assert!(symbols.is_empty());
-    }
-
-    #[test]
     fn given_case_insensitive_when_extracted_then_matches() {
         let symbols = extract_symbols("NVIDIA GPUs dominate AI market");
         assert!(symbols.contains(&"NVDA".to_string()));
@@ -168,6 +163,7 @@ mod tests {
             "Fires spread in the Amazon rainforest",
             "Apple pie wins the county fair",
             "Schools return to zoom classes",
+            "PineApple growers report a record harvest",
         ] {
             assert!(extract_symbols(headline).is_empty(), "{headline}");
         }

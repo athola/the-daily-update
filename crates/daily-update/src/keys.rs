@@ -71,6 +71,7 @@ mod tests {
     use super::*;
     use config::settings::Config;
     use data::db::Database;
+    use data::test_helpers::create_test_news_item;
 
     fn test_app() -> App {
         App::new(Config::default(), Database::in_memory().unwrap())
@@ -149,5 +150,70 @@ mod tests {
         assert!(app.selected_date.is_some());
         press(&mut app, KeyCode::Char('d'));
         assert!(app.selected_date.is_none());
+    }
+
+    #[test]
+    fn main_keys_do_what_the_help_says() {
+        let mut app = test_app();
+        app.config.general.vim_mode = true;
+        app.news = ["a", "b", "c"].map(create_test_news_item).into();
+
+        for (code, selected) in [
+            (KeyCode::Down, 1),
+            (KeyCode::Char('j'), 2),
+            (KeyCode::Up, 1),
+            (KeyCode::Char('k'), 0),
+        ] {
+            press(&mut app, code);
+            assert_eq!(app.news_selected, selected, "{code:?}");
+        }
+
+        let today = app.effective_date();
+        for (code, days_back) in [
+            (KeyCode::Left, 1),
+            (KeyCode::Char('h'), 2),
+            (KeyCode::Right, 1),
+            (KeyCode::Char('l'), 0),
+        ] {
+            press(&mut app, code);
+            let shown = (today - app.effective_date()).num_days();
+            assert_eq!(shown, days_back, "{code:?}");
+        }
+
+        for code in [KeyCode::Tab, KeyCode::BackTab] {
+            let before = app.active_panel;
+            press(&mut app, code);
+            assert_ne!(app.active_panel, before, "{code:?}");
+        }
+
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.weather_expanded);
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.help_open);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(!app.help_open && app.is_running(), "closes help only");
+        press(&mut app, KeyCode::Char('q'));
+        assert!(!app.is_running());
+    }
+
+    #[test]
+    fn a_stock_can_be_found_ticked_and_saved() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut app = test_app();
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.stock_browser.selected, 1);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.stock_browser.selected, 0);
+
+        for key in "aaplx".chars() {
+            press(&mut app, KeyCode::Char(key));
+        }
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.stock_browser_open);
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "AAPL"]);
     }
 }

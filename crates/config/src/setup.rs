@@ -1,9 +1,10 @@
 //! First-run setup wizard
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::io::{self, BufRead, Write};
 
 use super::settings::Config;
+use super::ApiKey;
 
 /// Display security guidance
 fn display_security_guidance() {
@@ -11,7 +12,7 @@ fn display_security_guidance() {
         r#"
 ╭─────────────────── API Key Security ───────────────────╮
 │                                                        │
-│  Your API keys grant access to paid services.          │
+│  Your API keys give access to your provider accounts.  │
 │  Keep them secure:                                     │
 │                                                        │
 │  ✓ Use environment variables (recommended)             │
@@ -25,14 +26,22 @@ fn display_security_guidance() {
     );
 }
 
-/// Print a prompt and read one trimmed line
+/// Print a prompt and read one trimmed line. End of input cancels the setup, because
+/// it is not an answer to the questions that remain.
 fn prompt(input: &mut impl BufRead, text: &str) -> Result<String> {
     print!("{}", text);
     io::stdout().flush()?;
 
     let mut line = String::new();
-    input.read_line(&mut line)?;
+    if input.read_line(&mut line)? == 0 {
+        println!();
+        bail!("Setup cancelled, nothing was saved");
+    }
     Ok(line.trim().to_string())
+}
+
+fn is_yes(answer: &str) -> bool {
+    ["y", "yes"].contains(&answer.to_lowercase().as_str())
 }
 
 /// Run interactive setup wizard and save the result
@@ -54,13 +63,12 @@ fn ask_questions(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
     println!("═══════════════════════════════════════════════════════════");
     println!();
 
-    // Check for existing env vars
     let missing = config.missing_api_keys();
 
     if missing.is_empty() {
         println!("✓ All API keys found!");
     } else {
-        println!("Missing API keys: {}", missing.join(", "));
+        println!("Missing or invalid API keys: {}", missing.join(", "));
         println!();
         println!("You can set them as environment variables:");
         for key in &missing {
@@ -69,7 +77,7 @@ fn ask_questions(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
         println!();
 
         // Ask if user wants to enter them now
-        if prompt(input, "Would you like to enter them now? (y/n): ")?.to_lowercase() == "y" {
+        if is_yes(&prompt(input, "Would you like to enter them now? (y/n): ")?) {
             prompt_for_api_keys(config, input, &missing)?;
         }
     }
@@ -77,7 +85,7 @@ fn ask_questions(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
     // Prompt for default location with format guidance
     println!();
     println!("Enter your default location for weather.");
-    println!("  Format: City, State (e.g., New York, NY or London, UK)");
+    println!("  Format: City, State or City, Country (e.g., New York, NY or Toronto, Canada)");
     let location = prompt(
         input,
         &format!("  Location [{}]: ", config.general.default_location),
@@ -89,8 +97,9 @@ fn ask_questions(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
 
     // Watchlist configuration
     println!();
-    println!("Configure your default stock watchlist.");
-    println!("  Available: SPY, QQQ, DIA, AAPL, GOOGL, MSFT, AMZN, TSLA, META, NVDA");
+    println!("Configure your starting stock watchlist.");
+    println!("  Used only if you have no watchlist yet; later, press 's' in the app to edit it.");
+    println!("  Any Tiingo ticker works. Common ones: SPY, QQQ, DIA, AAPL, GOOGL, MSFT, AMZN");
     println!("  Enter comma-separated symbols (e.g., SPY,AAPL,MSFT)");
     let watchlist = prompt(
         input,
@@ -116,7 +125,7 @@ fn ask_questions(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
         &format!("Enable vim-style keybindings? (y/n) [{current}]: "),
     )?;
     if !answer.is_empty() {
-        config.general.vim_mode = answer.to_lowercase() == "y";
+        config.general.vim_mode = is_yes(&answer);
     }
 
     Ok(())
@@ -133,7 +142,13 @@ fn prompt_for_api_keys(
     println!();
 
     for key in missing {
-        let value = prompt(input, &format!("Enter {}: ", key))?;
+        let value = loop {
+            let value = prompt(input, &format!("Enter {} (Enter to skip): ", key))?;
+            if value.is_empty() || ApiKey::parse(&value).is_some() {
+                break value;
+            }
+            println!("  A key has only letters, digits, '-' and '_'. Leave out any quotes.");
+        };
 
         if !value.is_empty() {
             match *key {
@@ -195,7 +210,8 @@ mod tests {
     }
 
     fn answer(config: &mut Config, lines: &[&str]) {
-        ask_questions(config, &mut lines.join("\n").as_bytes()).unwrap();
+        let input = lines.join("\n") + "\n";
+        ask_questions(config, &mut input.as_bytes()).unwrap();
     }
 
     #[test]
@@ -204,7 +220,15 @@ mod tests {
         config.env_apis.news_api_key = Some("env".to_string());
         answer(
             &mut config,
-            &["y", "weather", "tiingo", "Boston MA", "spy aapl, msft", "y"],
+            &[
+                "Yes",
+                "weather",
+                "\"quoted\"",
+                "tiingo",
+                "Boston MA",
+                "spy aapl, msft",
+                "yes",
+            ],
         );
 
         assert_eq!(config.apis.news_api_key, None);
@@ -226,5 +250,13 @@ mod tests {
         assert_eq!(config.general.default_location, "Paris, France");
         assert_eq!(config.general.default_watchlist, ["SPY", "QQQ", "DIA"]);
         assert_eq!(config.missing_api_keys().len(), 3);
+    }
+
+    #[test]
+    fn end_of_input_cancels_setup() {
+        for input in ["", "n\n", "n\nBoston, MA\n"] {
+            let mut config = Config::default();
+            assert!(ask_questions(&mut config, &mut input.as_bytes()).is_err());
+        }
     }
 }

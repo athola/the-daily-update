@@ -12,7 +12,6 @@ pub fn create_test_news_item(headline: &str) -> NewsItem {
     NewsItem {
         headline: headline.to_string(),
         source: Some("Test Source".to_string()),
-        description: Some("Test description".to_string()),
         url: Some("https://example.com".to_string()),
         location: None,
         published_at: Utc::now(),

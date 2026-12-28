@@ -4,8 +4,10 @@ use chrono::{DateTime, Duration, Utc};
 
 /// Format relative time for display
 pub(crate) fn format_relative_time(dt: DateTime<Utc>) -> String {
-    let diff = Utc::now() - dt;
+    format_age(Utc::now() - dt)
+}
 
+fn format_age(diff: Duration) -> String {
     if diff < Duration::minutes(1) {
         "just now".to_string()
     } else if diff < Duration::hours(1) {
@@ -35,7 +37,7 @@ mod tests {
             (Duration::days(30), "30d ago"),
         ];
         for (age, expected) in cases {
-            assert_eq!(format_relative_time(Utc::now() - age), expected);
+            assert_eq!(format_age(age), expected);
         }
     }
 }
