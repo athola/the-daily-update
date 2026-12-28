@@ -1,6 +1,7 @@
 //! The Daily Update - Terminal news aggregator
 
 mod keys;
+mod logging;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,6 +37,11 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    // The interface covers anything printed, so problems go to a file as well
+    if let Err(e) = Config::log_path().and_then(|path| logging::start(&path)) {
+        eprintln!("Warning: no log will be kept: {e:#}");
+    }
+
     // Load or create configuration
     let first_run = !Config::config_path()?.exists();
     let mut config = Config::load()?;
@@ -68,7 +74,7 @@ async fn run() -> Result<()> {
 
     // Prune stale data on startup
     if let Err(e) = db.prune_news_older_than_days(app::NEWS_HISTORY_DAYS) {
-        eprintln!("Warning: failed to prune old data: {}", e);
+        log::warn!("Old news not deleted: {e}");
     }
 
     // Create application state
@@ -99,6 +105,7 @@ fn watch_for_panics() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         PANICKED.store(true, Ordering::Relaxed);
+        log::error!("{info}");
         report(info);
     }));
 }

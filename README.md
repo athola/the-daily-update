@@ -93,7 +93,8 @@ only you can read it. Keys from environment variables are never written to disk.
 reserved and has no effect yet.
 
 Cached data is stored in `~/.local/share/daily-update/data.db` (on Linux;
-other platforms use their standard data directory).
+other platforms use their standard data directory). Problems are logged beside it
+in `daily-update.log`, without API keys.
 
 ## Usage
 

@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,14 +47,22 @@ impl Home {
     }
 
     fn has_config(&self) -> bool {
-        // The location differs between systems
-        fn contains_config(dir: PathBuf) -> bool {
-            fs::read_dir(dir).unwrap().any(|entry| {
+        self.read("config.toml").is_some()
+    }
+
+    /// Read a file by name, wherever it is: the directories differ between systems
+    fn read(&self, name: &str) -> Option<String> {
+        fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+            fs::read_dir(dir).unwrap().find_map(|entry| {
                 let path = entry.unwrap().path();
-                path.ends_with("config.toml") || (path.is_dir() && contains_config(path))
+                if path.is_dir() {
+                    find(&path, name)
+                } else {
+                    path.ends_with(name).then_some(path)
+                }
             })
         }
-        contains_config(self.0.clone())
+        find(&self.0, name).map(|path| fs::read_to_string(path).unwrap())
     }
 }
 
@@ -208,6 +216,8 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     session.wait_for("STOCKS");
     assert!(home.has_config());
     session.wait_for("⚠");
+    let log = home.read("daily-update.log").expect("a log file");
+    assert!(log.contains("News fetch: Could not connect"), "{log}");
     session.type_text("q");
     assert!(session.wait_for_exit().success());
     session.wait_for(LEAVE_ALTERNATE_SCREEN);

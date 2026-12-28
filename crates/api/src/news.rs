@@ -105,6 +105,9 @@ fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<NewsIt
         .filter_map(|article| to_news_item(article, fetched_at))
         .take(limit)
         .collect();
+    if news.len() < received.min(limit) {
+        log::warn!("Skipped articles without a usable title or date");
+    }
     if news.is_empty() && received > 0 {
         return Err(NewsApiError::NoUsableHeadlines(received));
     }

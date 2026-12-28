@@ -40,6 +40,7 @@ dependencies = [
  "config",
  "data",
  "futures",
+ "log",
  "reqwest",
  "serde",
  "serde_json",
@@ -56,6 +57,7 @@ dependencies = [
  "config",
  "data",
  "fetch",
+ "log",
  "tokio",
 ]
 
@@ -211,6 +213,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
+ "log",
  "serde",
  "toml",
 ]
@@ -318,9 +321,11 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "app",
+ "chrono",
  "config",
  "crossterm",
  "data",
+ "log",
  "ratatui",
  "rustix",
  "tokio",
@@ -522,6 +527,7 @@ dependencies = [
  "api",
  "config",
  "data",
+ "log",
  "tokio",
 ]
 

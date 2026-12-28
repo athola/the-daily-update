@@ -270,7 +270,10 @@ impl WeatherClient {
         };
         match fetch_json(self.alerts_request(point)).await {
             Ok(alerts) => most_severe(alerts).map_or(AlertCheck::NoAlert, AlertCheck::Active),
-            Err(_) => AlertCheck::Failed,
+            Err(e) => {
+                log::warn!("Weather alert check: {e}");
+                AlertCheck::Failed
+            }
         }
     }
 }

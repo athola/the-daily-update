@@ -1,7 +1,6 @@
 //! Application state
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 
@@ -11,7 +10,10 @@ use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use config::settings::{default_watchlist, Config};
 use data::db::Database;
 use data::models::{AvailableStock, NewsItem, StockData, WeatherData};
-use fetch::background::{BackgroundFetcher, FetchSource, FetchUpdate, SharedDatabase};
+use fetch::background::{
+    BackgroundFetcher, FetchRequest, FetchSource, FetchUpdate, SharedDatabase,
+};
+use tokio::task::JoinHandle;
 
 const MAX_NEWS_ITEMS: usize = 10;
 const FETCH_CHANNEL_CAPACITY: usize = 32;
@@ -19,6 +21,10 @@ const FETCH_CHANNEL_CAPACITY: usize = 32;
 pub const NEWS_HISTORY_DAYS: u32 = 7;
 /// Each fetch asks for only 10 headlines, but a past day collects them from many fetches
 const MAX_PAST_NEWS_ITEMS: usize = 50;
+
+/// Starts a fetch in the background
+type StartFetch =
+    Box<dyn Fn(FetchRequest, SharedDatabase, mpsc::Sender<FetchUpdate>) -> JoinHandle<()>>;
 
 /// Application state
 pub struct App {
@@ -65,9 +71,11 @@ pub struct App {
     /// Channel receiver for fetch updates
     fetch_rx: Option<mpsc::Receiver<FetchUpdate>>,
     /// Handle to current background fetch task
-    fetch_handle: Option<tokio::task::JoinHandle<()>>,
+    fetch_handle: Option<JoinHandle<()>>,
     /// Shared across fetches so API clients keep their connections and name cache
     fetcher: Arc<BackgroundFetcher>,
+    /// Runs requests on `fetcher`; tests replace it to see what is asked for
+    start: StartFetch,
     /// Symbols to fetch once the current fetch completes
     pending_symbols: Vec<String>,
     /// Selected date for news filtering (None = today)
@@ -139,14 +147,14 @@ impl App {
             Ok((symbols, dismissed)) if symbols.is_empty() && dismissed.is_empty() => {
                 let defaults = configured_watchlist(&config);
                 if let Err(e) = db.set_watchlist(&defaults) {
-                    errors.watchlist = Some(format!("Watchlist not saved: {}", e));
+                    errors.watchlist = Some(logged(format!("Watchlist not saved: {}", e)));
                 }
                 (defaults, dismissed)
             }
             Ok(stored) => stored,
             // Show the defaults, but leave the stored list alone
             Err(e) => {
-                errors.watchlist = Some(format!("Watchlist not loaded: {}", e));
+                errors.watchlist = Some(logged(format!("Watchlist not loaded: {}", e)));
                 (configured_watchlist(&config), Vec::new())
             }
         };
@@ -157,6 +165,13 @@ impl App {
         );
 
         let fetcher = Arc::new(BackgroundFetcher::new(&config, &stocks));
+        let start: StartFetch = {
+            let fetcher = Arc::clone(&fetcher);
+            Box::new(move |request, db, tx| {
+                let fetcher = Arc::clone(&fetcher);
+                tokio::spawn(async move { fetcher.run(request, db, tx).await })
+            })
+        };
 
         Self {
             running: true,
@@ -182,6 +197,7 @@ impl App {
             fetch_rx: None,
             fetch_handle: None,
             fetcher,
+            start,
             pending_symbols: Vec::new(),
             selected_date: None,
             today: || Local::now().date_naive(),
@@ -213,31 +229,15 @@ impl App {
         self.story_weather.clear();
         self.story_lookup = None;
 
-        let watchlist = self.watchlist.clone();
-        self.spawn_fetch(|fetcher, db, tx| async move {
-            fetcher.fetch_all(db, watchlist, tx).await;
-        });
+        self.spawn_fetch(FetchRequest::All(self.watchlist.clone()));
     }
 
-    /// Fetch stock data for additional symbols (non-blocking).
-    /// Replaces the fetch channel, so call only when no fetch is running.
-    fn fetch_additional_stocks(&mut self, symbols: Vec<String>) {
-        self.spawn_fetch(|fetcher, db, tx| async move {
-            fetcher.fetch_stocks_only(symbols, db, tx).await;
-        });
-    }
-
-    fn spawn_fetch<F>(
-        &mut self,
-        fetch: impl FnOnce(Arc<BackgroundFetcher>, SharedDatabase, mpsc::Sender<FetchUpdate>) -> F,
-    ) where
-        F: Future<Output = ()> + Send + 'static,
-    {
+    /// Replaces the fetch channel, so call only when no fetch is running
+    fn spawn_fetch(&mut self, request: FetchRequest) {
         let (tx, rx) = mpsc::channel(FETCH_CHANNEL_CAPACITY);
-        let fetch = fetch(Arc::clone(&self.fetcher), Arc::clone(&self.db), tx);
         self.fetching = true;
         self.fetch_rx = Some(rx);
-        self.fetch_handle = Some(tokio::spawn(fetch));
+        self.fetch_handle = Some((self.start)(request, Arc::clone(&self.db), tx));
     }
 
     /// Process any pending fetch updates
@@ -298,7 +298,7 @@ impl App {
                 // cancelled the fetch's weather and stock updates
                 let symbols = std::mem::take(&mut self.pending_symbols);
                 if !symbols.is_empty() {
-                    self.fetch_additional_stocks(symbols);
+                    self.spawn_fetch(FetchRequest::Stocks(symbols));
                 }
             }
         }
@@ -319,6 +319,9 @@ impl App {
         if let Some((location, mut result)) = self.story_lookup.take() {
             match result.try_recv() {
                 Ok(weather) => {
+                    if let Err(e) = &weather {
+                        log::warn!("Weather for {location}: {e}");
+                    }
                     self.story_weather.insert(location, weather);
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
@@ -551,7 +554,7 @@ impl App {
             Ok(news) => self.news = news,
             Err(e) => {
                 self.news = Vec::new();
-                self.errors.past_news = Some(format!("News not loaded: {}", e));
+                self.errors.past_news = Some(logged(format!("News not loaded: {}", e)));
             }
         }
     }
@@ -575,7 +578,8 @@ impl App {
             }
             let saved = self.db().add_to_watchlist(&symbol);
             if let Err(e) = saved {
-                self.errors.watchlist = Some(format!("{} not added to watchlist: {}", symbol, e));
+                self.errors.watchlist =
+                    Some(logged(format!("{} not added to watchlist: {}", symbol, e)));
                 break;
             }
             self.errors.watchlist = None;
@@ -588,6 +592,12 @@ impl App {
     }
 }
 
+/// Log a problem that is about to be shown
+fn logged(message: String) -> String {
+    log::warn!("{message}");
+    message
+}
+
 /// Use saved data, or start without it and say why
 fn or_report<T: Default, E: std::fmt::Display>(
     saved: Result<T, E>,
@@ -595,7 +605,7 @@ fn or_report<T: Default, E: std::fmt::Display>(
     what: &str,
 ) -> T {
     saved.unwrap_or_else(|e| {
-        *error = Some(format!("{what} not loaded: {e}"));
+        *error = Some(logged(format!("{what} not loaded: {e}")));
         T::default()
     })
 }
@@ -687,6 +697,8 @@ mod tests {
     use data::test_helpers::{
         create_test_news_item, create_test_stock_data, create_test_weather_data,
     };
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn app_with_db(db: Database) -> App {
         App::new(Config::default(), db)
@@ -1028,6 +1040,44 @@ mod tests {
         assert_eq!(app.errors.weather.as_deref(), Some("w"));
         assert_eq!(app.errors.stocks.as_deref(), Some("s"));
         assert!(!app.fetching);
+    }
+
+    /// Record the requests the app makes instead of carrying them out
+    fn record_requests(app: &mut App) -> Rc<RefCell<Vec<FetchRequest>>> {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&requests);
+        app.start = Box::new(move |request, _, _| {
+            recorded.borrow_mut().push(request);
+            tokio::spawn(std::future::ready(()))
+        });
+        requests
+    }
+
+    #[tokio::test]
+    async fn only_newly_mentioned_stocks_are_fetched_after_a_refresh() {
+        let mut app = make_test_app();
+        let requests = record_requests(&mut app);
+        let symbols = |symbols: &[&str]| symbols.iter().map(|s| s.to_string()).collect();
+
+        app.start_fetch();
+        let all = FetchRequest::All(symbols(&["SPY", "QQQ", "DIA"]));
+        assert_eq!(requests.take(), [all]);
+
+        let headlines = news(&["Tesla opens factory", "Nvidia rallies"]);
+        deliver(
+            &mut app,
+            vec![FetchUpdate::NewsUpdated(headlines), FetchUpdate::Complete],
+        );
+        let added = FetchRequest::Stocks(symbols(&["TSLA", "NVDA"]));
+        assert_eq!(requests.take(), [added]);
+
+        // Neither is new the next time
+        let headlines = news(&["Tesla opens factory"]);
+        deliver(
+            &mut app,
+            vec![FetchUpdate::NewsUpdated(headlines), FetchUpdate::Complete],
+        );
+        assert!(requests.take().is_empty());
     }
 
     #[tokio::test]

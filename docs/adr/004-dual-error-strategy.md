@@ -15,6 +15,9 @@ adding context matters more than matching on variants.
   with `.context()`.
 - **fetch, app**: Turn failures into per-panel messages (`FetchUpdate::Error`,
   `PanelErrors`). Nothing may print while the TUI owns the terminal.
+- **Log file**: Problems also go through the `log` crate to `daily-update.log`, including
+  those with no place on screen, such as a failed company name lookup. Only this project's
+  crates are logged: HTTP libraries log URLs, which can contain an API key.
 
 ## Consequences
 ### Positive

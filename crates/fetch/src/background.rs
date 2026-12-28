@@ -35,6 +35,15 @@ pub enum FetchUpdate {
     Complete,
 }
 
+/// What to fetch
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchRequest {
+    /// News, weather and the stocks of this watchlist
+    All(Vec<String>),
+    /// Only these stocks, to add to the ones on screen
+    Stocks(Vec<String>),
+}
+
 /// Source of a fetch error
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchSource {
@@ -82,8 +91,21 @@ fn create_client<C>(
 }
 
 impl<N: NewsProvider, W: WeatherProvider, S: StocksProvider> BackgroundFetcher<N, W, S> {
+    /// Carry out a request, sending updates through the channel
+    pub async fn run(
+        &self,
+        request: FetchRequest,
+        db: SharedDatabase,
+        tx: mpsc::Sender<FetchUpdate>,
+    ) {
+        match request {
+            FetchRequest::All(watchlist) => self.fetch_all(db, watchlist, tx).await,
+            FetchRequest::Stocks(symbols) => self.fetch_stocks_only(symbols, db, tx).await,
+        }
+    }
+
     /// Fetch everything concurrently, sending updates through the channel
-    pub async fn fetch_all(
+    async fn fetch_all(
         &self,
         db: SharedDatabase,
         watchlist: Vec<String>,
@@ -99,7 +121,7 @@ impl<N: NewsProvider, W: WeatherProvider, S: StocksProvider> BackgroundFetcher<N
 
     /// Fetch stocks only for specific symbols (used after auto-populate adds new stocks)
     /// Sends `StocksAdded` instead of `StocksUpdated` so the UI merges rather than replaces.
-    pub async fn fetch_stocks_only(
+    async fn fetch_stocks_only(
         &self,
         symbols: Vec<String>,
         db: SharedDatabase,
@@ -241,6 +263,7 @@ async fn write_db<E: Display>(
 }
 
 async fn send_error(tx: &mpsc::Sender<FetchUpdate>, source: FetchSource, message: String) {
+    log::warn!("{source:?} fetch: {message}");
     let _ = tx.send(FetchUpdate::Error(source, message)).await;
 }
 

@@ -129,6 +129,11 @@ impl Config {
         Ok(dirs.data_dir().join("data.db"))
     }
 
+    /// Get the log file path, creating its directory
+    pub fn log_path() -> Result<PathBuf> {
+        Ok(Self::database_path()?.with_file_name("daily-update.log"))
+    }
+
     /// Load the config file and the API keys in environment variables.
     /// A missing file means defaults; a malformed one is an error.
     pub fn load() -> Result<Self> {
@@ -249,7 +254,10 @@ fn restrict_to_owner(path: &Path) {
         if let Ok(metadata) = fs::metadata(path) {
             let mode = metadata.permissions().mode();
             if mode & 0o077 != 0 {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700));
+                let private = fs::Permissions::from_mode(mode & 0o700);
+                if let Err(e) = fs::set_permissions(path, private) {
+                    log::warn!("The config file can be read by other users: {e}");
+                }
             }
         }
     }

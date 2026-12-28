@@ -7,6 +7,7 @@
 - Company names for any stock, looked up from Tiingo
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations
+- A log file, `daily-update.log`, beside the database
 - The weather in the selected headline's city, in the expanded weather widget
 
 ### Changed

@@ -114,6 +114,9 @@ impl StocksClient {
         }
 
         let meta: Result<TiingoMetaResponse, _> = fetch_json(self.name_request(symbol)).await;
+        if let Err(e) = &meta {
+            log::warn!("Company name of {symbol}: {e}");
+        }
         let name = name_or_symbol(meta.ok(), symbol);
         self.names().insert(symbol.to_string(), name.clone());
         name

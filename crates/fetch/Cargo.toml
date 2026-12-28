@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+log = { workspace = true }
 data = { workspace = true }
 api = { workspace = true }
 config = { workspace = true }

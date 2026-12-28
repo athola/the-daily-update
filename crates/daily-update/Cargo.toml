@@ -11,11 +11,13 @@ name = "daily-update"
 path = "src/main.rs"
 
 [dependencies]
+log = { workspace = true }
 app = { workspace = true }
 config = { workspace = true }
 data = { workspace = true }
 ui = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
 tokio = { workspace = true }
