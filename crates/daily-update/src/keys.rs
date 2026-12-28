@@ -111,6 +111,20 @@ mod tests {
     }
 
     #[test]
+    fn r_does_not_restart_a_running_refresh() {
+        let mut app = test_app();
+        app.fetching = true;
+        // Starting a fetch would panic here, because there is no async runtime
+        press(&mut app, KeyCode::Char('r'));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        app.fetching = false;
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.fetching);
+    }
+
+    #[test]
     fn letters_filter_the_stock_browser_even_in_vim_mode() {
         let mut app = test_app();
         app.config.general.vim_mode = true;

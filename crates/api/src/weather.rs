@@ -69,6 +69,8 @@ struct WeatherWind {
 pub struct WeatherClient {
     api_key: ApiKey,
     client: Client,
+    weather_url: String,
+    alerts_url: String,
 }
 
 /// Normalize location string for OpenWeatherMap API
@@ -156,12 +158,14 @@ impl WeatherClient {
         Ok(Self {
             api_key,
             client: http_client()?,
+            weather_url: WEATHER_API_BASE_URL.to_string(),
+            alerts_url: NWS_API_BASE.to_string(),
         })
     }
 
     fn weather_request(&self, location: &str) -> RequestBuilder {
         self.client
-            .get(format!("{}/weather", WEATHER_API_BASE_URL))
+            .get(format!("{}/weather", self.weather_url))
             .query(&[
                 ("q", normalize_location(location).as_str()),
                 ("units", "imperial"),
@@ -173,7 +177,7 @@ impl WeatherClient {
         self.client
             .get(format!(
                 "{}/alerts/active?point={:.4},{:.4}",
-                NWS_API_BASE, point.lat, point.lon
+                self.alerts_url, point.lat, point.lon
             ))
             .header("Accept", "application/geo+json")
             .timeout(ALERT_TIMEOUT)
@@ -243,6 +247,8 @@ fn to_weather_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::tests::serve;
+    use crate::WeatherProvider;
 
     #[test]
     fn us_states_are_sent_with_the_country() {
@@ -346,6 +352,40 @@ mod tests {
         let failed = to_weather_data(weather_response(""), Err(HttpError::TooLarge));
         assert!(failed.alert_title.is_none() && failed.alerts_unavailable);
         assert_eq!(failed.temperature, Some(72.5));
+    }
+
+    /// Fetch weather from local servers that stand in for both providers
+    async fn fetch_from_servers(sys: &str, alerts_status: &str, alerts: &str) -> WeatherData {
+        let weather = format!(
+            r#"{{"main": {{"temp": 72.5, "humidity": 65}}, "weather": [{{"main": "Clear"}}],
+                 "name": "Austin", "coord": {{"lat": 30.3, "lon": -97.7}}{sys}}}"#
+        );
+        let client = WeatherClient {
+            api_key: "KEY".parse().unwrap(),
+            client: Client::builder().no_proxy().build().unwrap(),
+            weather_url: serve("200 OK", "", &weather),
+            alerts_url: serve(alerts_status, "", alerts),
+        };
+        client.fetch_weather("Austin, TX").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn us_weather_includes_active_alerts() {
+        let alerts = r#"{"features": [{"properties": {"event": "Flood Warning"}}]}"#;
+        // Without a country the place may be in the US, so alerts are still checked
+        for sys in [r#", "sys": {"country": "US"}"#, r#", "sys": {}"#, ""] {
+            let data = fetch_from_servers(sys, "200 OK", alerts).await;
+            assert_eq!(data.alert_title.as_deref(), Some("Flood Warning"), "{sys}");
+            assert!(!data.alerts_unavailable);
+        }
+    }
+
+    #[tokio::test]
+    async fn weather_survives_a_failed_alert_check() {
+        let sys = r#", "sys": {"country": "US"}"#;
+        let data = fetch_from_servers(sys, "500 Internal Server Error", "").await;
+        assert_eq!(data.temperature, Some(72.5));
+        assert!(data.alerts_unavailable);
     }
 
     #[tokio::test]

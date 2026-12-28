@@ -426,6 +426,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn data_that_cannot_be_saved_is_shown_with_an_error() {
+        let db = database();
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE news; DROP TABLE weather; DROP TABLE stocks")
+            .unwrap();
+        let fetcher = fetcher(|| Fake {
+            news: vec![news_at(None)],
+            ..Fake::default()
+        });
+        let updates = fetch_all(&fetcher, &db, &["SPY"]).await;
+
+        for source in [FetchSource::News, FetchSource::Weather, FetchSource::Stocks] {
+            let data = updates.iter().position(|update| match update {
+                FetchUpdate::NewsUpdated(_) => source == FetchSource::News,
+                FetchUpdate::WeatherUpdated(..) => source == FetchSource::Weather,
+                FetchUpdate::StocksUpdated(_) => source == FetchSource::Stocks,
+                _ => false,
+            });
+            let error = updates.iter().position(|update| {
+                matches!(update, FetchUpdate::Error(s, message)
+                    if *s == source && message.starts_with("Not saved: "))
+            });
+            // Data clears its panel's error, so the error has to come second
+            assert!(data.is_some() && error > data, "{source:?}: {updates:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn unusable_api_keys_are_reported_to_their_panels() {
         let mut config = Config::default();
         config.apis.news_api_key = Some("\"quoted\"".to_string());
@@ -441,7 +470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_writes_are_reported_and_survive_a_poisoned_lock() {
+    async fn write_db_returns_errors_and_survives_a_poisoned_lock() {
         let db = database();
         let poisoner = Arc::clone(&db);
         let _ = std::thread::spawn(move || {

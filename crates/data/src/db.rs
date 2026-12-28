@@ -26,6 +26,12 @@ impl Database {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    /// Run raw SQL, so tests can damage the database and check how failures are handled
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        Ok(self.conn.execute_batch(sql)?)
+    }
+
     fn from_connection(conn: Connection) -> Result<Self> {
         let db = Self { conn };
         db.initialize_schema()?;

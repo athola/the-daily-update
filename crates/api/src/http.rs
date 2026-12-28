@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use data::models::clean_text;
-use reqwest::{redirect, Client, RequestBuilder, StatusCode};
+use reqwest::{redirect, Client, ClientBuilder, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -39,15 +39,18 @@ impl From<reqwest::Error> for HttpError {
     }
 }
 
-/// HTTP client configuration shared by all providers
+/// HTTP client shared by all providers
 pub(crate) fn http_client() -> Result<Client, HttpError> {
-    Ok(Client::builder()
+    Ok(client_builder().build()?)
+}
+
+fn client_builder() -> ClientBuilder {
+    Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
         .https_only(true)
         .referer(false)
         .redirect(same_host_redirects())
-        .build()?)
 }
 
 /// API keys travel in custom headers and query strings, which reqwest would pass on
@@ -104,17 +107,18 @@ fn error_message(body: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    /// Serve one canned response on localhost and return its URL
-    fn serve(response: String) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/data?appid=SECRET",
-            listener.local_addr().unwrap()
+    /// Serve one canned response on localhost and return the server's base URL
+    pub(crate) fn serve(status: &str, headers: &str, body: &str) -> String {
+        let response = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.read(&mut [0; 4096]);
@@ -124,10 +128,7 @@ mod tests {
     }
 
     async fn fetch(status: &str, body: &str) -> Result<Vec<i32>, HttpError> {
-        let url = serve(format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ));
+        let url = serve(status, "", body);
         let client = Client::builder().no_proxy().build().unwrap();
         fetch_json(client.get(url)).await
     }
@@ -185,16 +186,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plain_http_is_refused() {
+        let request = http_client().unwrap().get("http://127.0.0.1:1/");
+        // Refused before connecting, unlike a request to a closed port
+        assert!(request.send().await.unwrap_err().is_builder());
+    }
+
+    #[tokio::test]
     async fn redirects_to_another_host_are_not_followed() {
-        let target = serve("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]".to_string());
+        let target = serve("200 OK", "", "[]");
         // Same server, different host name
         let target = target.replace("127.0.0.1", "localhost");
-        let url = serve(format!(
-            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
-        ));
-        let client = Client::builder()
+        let url = serve("302 Found", &format!("Location: {target}\r\n"), "");
+        // The real settings, except that the test servers do not use HTTPS
+        let client = client_builder()
+            .https_only(false)
             .no_proxy()
-            .redirect(same_host_redirects())
             .build()
             .unwrap();
         let result: Result<Vec<i32>, _> = fetch_json(client.get(url)).await;

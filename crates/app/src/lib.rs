@@ -457,8 +457,8 @@ impl App {
 
         self.selected_date = Some(date);
         let stored = self.db().get_news_between(
-            start_of_day(date),
-            start_of_day(date + Days::new(1)),
+            start_of_day(date, &Local),
+            start_of_day(date + Days::new(1), &Local),
             MAX_PAST_NEWS_ITEMS,
         );
         match stored {
@@ -505,12 +505,11 @@ fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
-/// The moment a date begins in the local time zone
-fn start_of_day(date: NaiveDate) -> DateTime<Utc> {
+/// The moment a date begins in a time zone
+fn start_of_day(date: NaiveDate, zone: &impl TimeZone) -> DateTime<Utc> {
     let midnight = date.and_time(NaiveTime::MIN);
     // Where a clock change skips midnight, UTC midnight is close enough
-    Local
-        .from_local_datetime(&midnight)
+    zone.from_local_datetime(&midnight)
         .earliest()
         .map_or_else(|| midnight.and_utc(), |start| start.to_utc())
 }
@@ -729,10 +728,23 @@ mod tests {
     }
 
     #[test]
+    fn days_begin_at_midnight_in_the_given_zone() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        for (offset_hours, expected) in [
+            (-6, "2026-01-15T06:00:00+00:00"),
+            (0, "2026-01-15T00:00:00+00:00"),
+            (9, "2026-01-14T15:00:00+00:00"),
+        ] {
+            let zone = chrono::FixedOffset::east_opt(offset_hours * 3600).unwrap();
+            assert_eq!(start_of_day(date, &zone).to_rfc3339(), expected);
+        }
+    }
+
+    #[test]
     fn past_days_show_stored_news_without_fetching() {
         let db = Database::in_memory().unwrap();
         let yesterday = NewsItem {
-            published_at: start_of_day(today()) - chrono::Duration::hours(1),
+            published_at: start_of_day(today(), &Local) - chrono::Duration::hours(1),
             url: None,
             ..create_test_news_item("Yesterday")
         };
@@ -924,6 +936,54 @@ mod tests {
     }
 
     // === Watchlist ===
+
+    #[test]
+    fn a_watchlist_that_fails_to_load_is_not_overwritten() {
+        let db = Database::in_memory().unwrap();
+        for symbol in ["NFLX", "TSLA"] {
+            db.add_to_watchlist(symbol).unwrap();
+        }
+        // A symbol stored as binary cannot be read as text
+        db.execute_batch("UPDATE watchlist SET symbol = x'FF' WHERE symbol = 'TSLA'")
+            .unwrap();
+
+        let app = app_with_db(db);
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
+        let error = app.errors.stocks.as_deref().unwrap();
+        assert!(error.starts_with("Watchlist not loaded"), "{error}");
+
+        let db = app.db.lock().unwrap();
+        db.execute_batch("UPDATE watchlist SET symbol = 'TSLA' WHERE symbol = x'FF'")
+            .unwrap();
+        assert_eq!(db.get_watchlist().unwrap(), ["NFLX", "TSLA"]);
+    }
+
+    // Starting a fetch would panic here, because there is no async runtime
+    #[test]
+    fn a_failed_save_keeps_the_stock_browser_open_and_the_watchlist_unchanged() {
+        let mut app = make_test_app();
+        app.db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON watchlist
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        app.open_stock_browser();
+        app.stock_browser_toggle();
+        app.save_stock_browser();
+
+        assert!(app.stock_browser_open);
+        let error = app.stock_browser.error.as_deref().unwrap();
+        assert!(error.contains("disk full"), "{error}");
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
+        assert_eq!(
+            app.db.lock().unwrap().get_watchlist().unwrap(),
+            app.watchlist
+        );
+        assert!(!app.fetching);
+    }
 
     #[tokio::test]
     async fn an_emptied_watchlist_stays_empty_after_restart() {
