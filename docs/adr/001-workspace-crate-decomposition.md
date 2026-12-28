@@ -14,7 +14,7 @@ acyclic graph:
 
 - **config** (leaf) -- settings, setup wizard, environment handling
 - **data** (leaf) -- SQLite schema and persistence types
-- **api** (depends on data) -- provider traits and concrete API clients
+- **api** (depends on config, data) -- provider traits and concrete API clients
 - **fetch** (depends on api, data, config) -- background orchestration of API calls
 - **app** (depends on fetch, api, data, config) -- application state machine
 - **ui** (depends on app, data) -- Ratatui-based TUI rendering
@@ -28,7 +28,7 @@ acyclic graph:
 - Leaf crates (config, data) can be tested in isolation
 
 ### Negative
-- Seven `Cargo.toml` files to maintain; dependency version bumps touch multiple files
+- Seven `Cargo.toml` files to maintain, although versions are set once in the root manifest
 - New contributors must understand the crate graph before making cross-cutting changes
 
 ### Neutral

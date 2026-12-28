@@ -4,14 +4,13 @@
 Accepted
 
 ## Context
-Leaf crates expose public APIs where callers benefit from typed, matchable errors.
-Orchestration crates mostly propagate errors upward and present them to the user,
-where ergonomic error chaining matters more than exhaustive matching.
+Callers of the API clients act on the kind of failure: a rejected key needs different
+advice from a timeout. Elsewhere errors are mostly passed up and shown to the user, where
+adding context matters more than matching on variants.
 
 ## Decision
-- **API crate**: Use `thiserror` to define domain-specific error enums (e.g.,
-  `NewsApiError`, `StocksApiError`, `WeatherApiError`) so callers can pattern-match.
-  They share an `HttpError` for transport failures.
+- **api**: Use `thiserror`. All clients return `HttpError` for transport failures and
+  unexpected responses; `NewsApiError` adds the failures only NewsAPI has.
 - **data, config, daily-update**: Use `anyhow::Result` for ergonomic error propagation
   with `.context()`.
 - **fetch, app**: Turn failures into per-panel messages (`FetchUpdate::Error`,
@@ -25,7 +24,7 @@ where ergonomic error chaining matters more than exhaustive matching.
 
 ### Negative
 - Two error libraries in the dependency tree; contributors must know which to use where
-- Crossing the boundary (thiserror -> anyhow) is seamless, but the reverse requires
+- Crossing the boundary (thiserror -> anyhow) is automatic, but the reverse requires
   downcasting
 
 ### Neutral

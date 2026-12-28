@@ -17,7 +17,8 @@ calls `try_recv` on each tick to process any available messages without blocking
 - TUI rendering never blocks on network I/O
 - Clean producer/consumer separation between fetch logic and state management
 - Natural backpressure: bounded channel capacity prevents unbounded memory growth
-- Multiple fetches can run concurrently without additional synchronization
+- The requests within a refresh run concurrently without extra synchronization. Only one
+  refresh runs at a time; saving the watchlist replaces the running one
 
 ### Negative
 - Adds indirection; data flows through a channel rather than being returned directly

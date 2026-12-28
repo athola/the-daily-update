@@ -17,9 +17,10 @@ Cargo workspace of 7 crates for modular compilation.
 - **Stock watchlist** with configurable default symbols and a modal
   browser for adding/removing tickers; companies named in headlines are
   added automatically unless you removed them
-- **Weather widget** (collapsible) with temperature, conditions, and
-  the most severe active NWS alert for US locations; follows the lead
-  story's city when it names one
+- **Weather widget** (collapsible) for your default location, with
+  temperature, conditions, and the most severe active NWS alert for US
+  locations; expanded, it also shows the weather in the selected
+  headline's city when it names one
 - **Offline capable** shows cached data when network unavailable
 - **Graceful degradation** each panel handles errors independently
 
@@ -31,7 +32,7 @@ Cargo workspace of 7 crates for modular compilation.
 - API keys from:
   - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day)
   - [OpenWeatherMap](https://openweathermap.org/api) (free tier: 60 requests/minute)
-  - [Tiingo](https://www.tiingo.com/) (free tier: 500 requests/hour)
+  - [Tiingo](https://www.tiingo.com/) (free tier: 50 requests/hour, 1,000/day)
 
 ### Build from Source
 
@@ -59,11 +60,15 @@ Add these to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) for persistence.
 
 ### First Run
 
-On first launch, the app will:
-1. Check for API keys in environment variables
-2. Prompt for any missing keys
-3. Ask for your default location, watchlist, and key bindings
-4. Display security best practices
+On first launch, and whenever an API key is missing or malformed, the app
+runs a setup wizard that will:
+1. Check for API keys in environment variables and the config file
+2. Offer to ask for the missing ones
+3. Ask for your default location, starting watchlist, and key bindings
+
+The starting watchlist is used only until you have a saved one. After that,
+edit it in the stock browser (`s`). The wizard and the config file accept any
+Tiingo ticker; the browser lists your own stocks and 10 common ones.
 
 ### Config File
 
@@ -80,11 +85,15 @@ vim_mode = false
 theme = "dark"
 ```
 
-Keys you type into the setup prompt are saved in this file, readable only by
-you. Keys from environment variables are never written to disk. `theme` is
+Unknown settings are ignored, with a warning at startup. If the setup wizard
+rewrites the file, the old one is kept beside it as `config.toml.bak`.
+
+Keys you type into the setup prompt are saved in this file. On Linux and macOS
+only you can read it. Keys from environment variables are never written to disk. `theme` is
 reserved and has no effect yet.
 
-Cached data is stored in `~/.local/share/daily-update/data.db`.
+Cached data is stored in `~/.local/share/daily-update/data.db` (on Linux;
+other platforms use their standard data directory).
 
 ## Usage
 
@@ -196,7 +205,8 @@ Install pre-commit hooks to run validation before each commit:
 pre-commit install
 ```
 
-The hooks run rustfmt, clippy, and tests automatically.
+The hooks check formatting and run clippy and the tests when a commit changes Rust
+code or Cargo files. The same checks run on every pull request.
 
 ## License
 

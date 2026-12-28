@@ -1,7 +1,7 @@
 # ADR-006: Concurrent API Fetching with tokio::join!
 
 ## Status
-Accepted
+Accepted (amended: weather and stocks no longer wait for news)
 
 ## Context
 The application fetches data from three API sources (news, weather, stocks). Calling
@@ -9,28 +9,19 @@ them sequentially serializes network latency, resulting in a total wait time equ
 the sum of all three round trips.
 
 ## Decision
-Fetch news first, as it may influence weather location selection. Then fetch weather
-and stocks concurrently using `tokio::join!`. Only weather depends on the news result;
-stocks waits as well to keep the flow simple:
+Fetch all three concurrently using `tokio::join!`. None needs another's result: weather is
+for the user's default location, and stocks for the watchlist.
 
-```
-news  ---|
-         +---> weather ---|
-                          +---> done
-         +---> stocks  ---|
-```
+Two kinds of request follow later, each on its own: a stock newly named in a headline, and
+the weather in the selected headline's city once the expanded weather widget shows it.
+
+An earlier version fetched news first, because the lead story chose the weather location.
 
 ## Consequences
 ### Positive
-- Total fetch latency is reduced to `latency(news) + max(latency(weather), latency(stocks))`
-  instead of the sum of all three
+- Total fetch latency is that of the slowest source instead of the sum of all three
+- One slow or failing source does not delay the others
 - `tokio::join!` is straightforward and does not require manual task management
 
 ### Negative
-- News must complete before weather and stocks begin, creating a sequential dependency
-- If one concurrent branch fails, the other still runs to completion (wasted work in
-  some failure scenarios)
-
-### Neutral
-- Weather waiting for news is a domain requirement; stocks waiting is not, and could be
-  lifted if latency matters
+- A stock first named in today's headlines appears a moment after the rest
