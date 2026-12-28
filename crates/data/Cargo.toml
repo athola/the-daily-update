@@ -4,6 +4,7 @@ description = "Data layer: database operations, models, and caching"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [features]
 test-helpers = []

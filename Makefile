@@ -34,7 +34,7 @@ check: ## Run cargo check for fast compilation validation
 	cargo check --workspace
 
 lint: ## Run clippy for linting with all warnings as errors
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 run: ## Run the application
 	cargo run --package daily-update
@@ -44,7 +44,7 @@ run: ## Run the application
 test: test-unit test-integration ## Run all tests (unit and integration)
 
 test-unit: ## Run unit tests only (all workspace members)
-	cargo test --workspace --lib
+	cargo test --workspace --lib --bins
 
 test-integration: ## Run integration tests only
 	cargo test --workspace --test '*'
@@ -66,8 +66,8 @@ build: ## Build the project in debug mode
 release: ## Build the project in release mode
 	cargo build --workspace --release
 
-install: release ## Install the release binary via cargo
-	cargo install --path crates/daily-update
+install: ## Install the release binary via cargo
+	cargo install --locked --path crates/daily-update
 
 clean: ## Clean build artifacts
 	cargo clean
@@ -81,7 +81,7 @@ all: ## Run full quality pipeline (format, lint, test, build)
 	$(MAKE) build
 
 ci: fmt-check lint test build ## Full CI pipeline (non-mutating format check)
-	@echo "$(GREEN)CI checks passed!$(RESET)"
+	@printf "$(GREEN)CI checks passed!$(RESET)\n"
 
-precommit: lint test ## Run pre-commit checks (lint and test)
-	@echo "$(GREEN)Pre-commit checks passed!$(RESET)"
+precommit: fmt-check lint test ## Run the same checks as the pre-commit hooks
+	@printf "$(GREEN)Pre-commit checks passed!$(RESET)\n"

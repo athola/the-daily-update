@@ -1,0 +1,3 @@
+# Make `cargo update` prefer versions that support the workspace's rust-version
+[resolver]
+incompatible-rust-versions = "fallback"

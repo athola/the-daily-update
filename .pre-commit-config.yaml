@@ -27,7 +27,7 @@ repos:
       - id: test-unit
         name: unit-tests
         description: Run unit tests
-        entry: cargo test --workspace --lib
+        entry: cargo test --workspace --lib --bins
         language: system
         types: [rust]
         pass_filenames: false
