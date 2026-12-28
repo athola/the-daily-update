@@ -9,7 +9,7 @@
 # Default target
 .DEFAULT_GOAL := help
 
-# Colors for output (if terminal supports it)
+# Colors for output (always emitted)
 CYAN := \033[36m
 GREEN := \033[32m
 YELLOW := \033[33m

@@ -21,6 +21,10 @@ crossterm = "0.28"
 tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "signal"] }
 
 # Database
+# Known risk, accepted for now: RUSTSEC-2026-0459. The bundled SQLite can return
+# uninitialized memory when it opens a crafted database together with its WAL file. The app
+# opens only its own database in the user's data directory. The fix needs a newer rusqlite,
+# which needs a newer Rust than the rust-version below.
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # HTTP client

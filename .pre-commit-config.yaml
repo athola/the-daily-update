@@ -10,10 +10,10 @@ repos:
     hooks:
       - id: rustfmt
         name: rustfmt
-        description: Format Rust code with rustfmt
+        description: Check formatting with rustfmt
         entry: cargo fmt --all -- --check
         language: system
-        types: [rust]
+        files: '(\.rs|Cargo\.(toml|lock))$'
         pass_filenames: false
 
       - id: clippy
@@ -21,7 +21,7 @@ repos:
         description: Lint Rust code with clippy
         entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
         language: system
-        types: [rust]
+        files: '(\.rs|Cargo\.(toml|lock))$'
         pass_filenames: false
 
       - id: test-unit
@@ -29,7 +29,7 @@ repos:
         description: Run unit tests
         entry: cargo test --workspace --lib --bins
         language: system
-        types: [rust]
+        files: '(\.rs|Cargo\.(toml|lock))$'
         pass_filenames: false
 
       - id: test-integration
@@ -37,7 +37,7 @@ repos:
         description: Run integration tests
         entry: cargo test --workspace --test '*'
         language: system
-        types: [rust]
+        files: '(\.rs|Cargo\.(toml|lock))$'
         pass_filenames: false
 
       - id: validate-makefile
