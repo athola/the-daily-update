@@ -19,6 +19,7 @@ Thumbs.db
 
 # Config (contains API keys)
 config.toml
+!/.cargo/config.toml
 .env
 .env.*
 

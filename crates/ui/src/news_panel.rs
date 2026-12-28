@@ -4,12 +4,13 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState},
+    widgets::{List, ListItem, ListState},
     Frame,
 };
 
+use super::layout::render_panel;
+use super::relative_time::format_relative_time;
 use app::{App, Panel};
-use data::cache::format_relative_time;
 
 /// Render the news panel
 pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -25,26 +26,19 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    if let Some(err) = &app.errors.news {
-        title_parts.push(Span::styled(
-            format!("⚠ {} ", err),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-
-    let block = Block::default()
-        .title(Line::from(title_parts))
-        .borders(Borders::ALL)
-        .border_style(if is_active {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
+    let content = render_panel(frame, area, title_parts, app.errors.news_panel(), is_active);
 
     // Build list items
     let items: Vec<ListItem> = if app.news.is_empty() {
+        let text = if app.errors.past_news.is_some() {
+            "  The headlines for this day could not be loaded."
+        } else if app.selected_date.is_some() {
+            "  No headlines were saved for this day."
+        } else {
+            "  No news available. Press 'r' to refresh."
+        };
         vec![ListItem::new(Line::from(vec![Span::styled(
-            "  No news available. Press 'r' to refresh.",
+            text,
             Style::default().fg(Color::DarkGray),
         )]))]
     } else {
@@ -70,7 +64,6 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let list = List::new(items)
-        .block(block)
         .highlight_style(
             Style::default()
                 .fg(Color::Black)
@@ -82,5 +75,5 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default();
     state.select(Some(app.news_selected));
 
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_stateful_widget(list, content, &mut state);
 }

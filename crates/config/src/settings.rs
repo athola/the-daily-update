@@ -1,56 +1,98 @@
 //! Application configuration
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::ApiKey;
+
+/// Every key the config file may contain, by section
+const KNOWN_KEYS: &[(&str, &[&str])] = &[
+    (
+        "general",
+        &["default_location", "vim_mode", "default_watchlist"],
+    ),
+    ("ui", &["theme"]),
+    (
+        "apis",
+        &["news_api_key", "weather_api_key", "tiingo_api_key"],
+    ),
+];
 
 /// Main configuration structure
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub general: GeneralConfig,
-    #[serde(default)]
     pub ui: UiConfig,
-    #[serde(default)]
+    /// Keys stored in the config file
     pub apis: ApiConfig,
+    /// Keys from environment variables. These are never written to disk.
+    #[serde(skip)]
+    pub env_apis: ApiConfig,
+    /// Names in the config file that mean nothing to this version. Saving drops them,
+    /// after copying the file to `config.toml.bak`.
+    #[serde(skip)]
+    pub unknown_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeneralConfig {
-    #[serde(default = "default_location")]
     pub default_location: String,
-    #[serde(default)]
     pub vim_mode: bool,
+    pub default_watchlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
-    #[serde(default = "default_theme")]
     pub theme: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// API keys as they were typed, which may be blank or malformed
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ApiConfig {
     pub news_api_key: Option<String>,
     pub weather_api_key: Option<String>,
     pub tiingo_api_key: Option<String>,
 }
 
-fn default_location() -> String {
-    "New York,US".to_string()
+impl fmt::Debug for ApiConfig {
+    /// Shows which keys are set, not their values
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |key: &Option<String>| key.as_ref().map(|_| "<redacted>");
+        f.debug_struct("ApiConfig")
+            .field("news_api_key", &redact(&self.news_api_key))
+            .field("weather_api_key", &redact(&self.weather_api_key))
+            .field("tiingo_api_key", &redact(&self.tiingo_api_key))
+            .finish()
+    }
 }
 
-fn default_theme() -> String {
-    "dark".to_string()
+/// The usable API keys
+#[derive(Debug, Clone)]
+pub struct ApiKeys {
+    pub news: Option<ApiKey>,
+    pub weather: Option<ApiKey>,
+    pub tiingo: Option<ApiKey>,
+}
+
+/// Watchlist used when none is configured
+pub fn default_watchlist() -> Vec<String> {
+    ["SPY", "QQQ", "DIA"].map(String::from).into()
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            default_location: default_location(),
+            default_location: "New York,US".to_string(),
             vim_mode: false,
+            default_watchlist: default_watchlist(),
         }
     }
 }
@@ -58,403 +100,429 @@ impl Default for GeneralConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            theme: default_theme(),
+            theme: "dark".to_string(),
         }
     }
 }
 
+fn project_dirs() -> Result<ProjectDirs> {
+    ProjectDirs::from("com", "dailyupdate", "daily-update")
+        .context("Could not find your home directory")
+}
+
+fn create_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("Failed to create directory {:?}", dir))
+}
+
 impl Config {
-    /// Get the config file path
+    /// Get the config file path, creating its directory
     pub fn config_path() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("com", "dailyupdate", "daily-update")
-            .context("Could not determine config directory")?;
-
-        let config_dir = proj_dirs.config_dir();
-        fs::create_dir_all(config_dir)?;
-
-        Ok(config_dir.join("config.toml"))
+        let dirs = project_dirs()?;
+        create_dir(dirs.config_dir())?;
+        Ok(dirs.config_dir().join("config.toml"))
     }
 
-    /// Get the data directory path
-    pub fn data_dir() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("com", "dailyupdate", "daily-update")
-            .context("Could not determine data directory")?;
-
-        let data_dir = proj_dirs.data_dir();
-        fs::create_dir_all(data_dir)?;
-
-        Ok(data_dir.to_path_buf())
-    }
-
-    /// Get the database path
+    /// Get the database path, creating its directory
     pub fn database_path() -> Result<PathBuf> {
-        Ok(Self::data_dir()?.join("data.db"))
+        let dirs = project_dirs()?;
+        create_dir(dirs.data_dir())?;
+        Ok(dirs.data_dir().join("data.db"))
     }
 
-    /// Load config from file, falling back to defaults
+    /// Get the log file path, creating its directory
+    pub fn log_path() -> Result<PathBuf> {
+        Ok(Self::database_path()?.with_file_name("daily-update.log"))
+    }
+
+    /// Load the config file and the API keys in environment variables.
+    /// A missing file means defaults; a malformed one is an error.
     pub fn load() -> Result<Self> {
-        let path = Self::config_path()?;
+        Self::load_from(&Self::config_path()?, |name| std::env::var(name).ok())
+    }
 
-        if path.exists() {
-            let content = fs::read_to_string(&path)
+    fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut config: Config = if path.exists() {
+            restrict_to_owner(path);
+            let content = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config from {:?}", path))?;
-            let mut config: Config =
-                toml::from_str(&content).with_context(|| "Failed to parse config file")?;
-
-            // Override with environment variables
-            config.load_env_vars();
-            Ok(config)
+            let parse_error = |e| parse_error(path, &content, &e);
+            let mut config: Config = toml::from_str(&content).map_err(parse_error)?;
+            config.unknown_keys = unknown_keys(&content.parse().map_err(parse_error)?);
+            config
         } else {
-            let mut config = Config::default();
-            config.load_env_vars();
-            Ok(config)
-        }
+            Config::default()
+        };
+
+        config.env_apis = ApiConfig {
+            news_api_key: env("NEWS_API_KEY"),
+            weather_api_key: env("WEATHER_API_KEY"),
+            tiingo_api_key: env("TIINGO_API_KEY"),
+        };
+        Ok(config)
     }
 
-    /// Load API keys from environment variables
-    fn load_env_vars(&mut self) {
-        if let Ok(key) = std::env::var("NEWS_API_KEY") {
-            self.apis.news_api_key = Some(key);
-        }
-        if let Ok(key) = std::env::var("WEATHER_API_KEY") {
-            self.apis.weather_api_key = Some(key);
-        }
-        if let Ok(key) = std::env::var("TIINGO_API_KEY") {
-            self.apis.tiingo_api_key = Some(key);
-        }
-    }
-
-    /// Save config to file
+    /// Save config to file, without the keys that came from the environment
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path()?;
+        self.save_to(&Self::config_path()?)
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
-        fs::write(&path, content)?;
-        Ok(())
+        if !self.unknown_keys.is_empty() {
+            let backup = path.with_extension("toml.bak");
+            fs::read_to_string(path)
+                .map_err(Into::into)
+                .and_then(|old| write_private(&backup, &old))
+                .with_context(|| format!("Failed to back up config to {:?}", backup))?;
+        }
+        // Follow a symlinked config instead of replacing the link
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        write_private(&path, &content)
+            .with_context(|| format!("Failed to save config to {:?}", path))
     }
 
-    /// Check if all required API keys are present
+    /// API keys to use: environment variables take precedence over the file, and
+    /// malformed keys are passed over
+    pub fn api_keys(&self) -> ApiKeys {
+        let pick = |env: &Option<String>, file: &Option<String>| {
+            [env, file]
+                .into_iter()
+                .flatten()
+                .find_map(|key| ApiKey::parse(key))
+        };
+        ApiKeys {
+            news: pick(&self.env_apis.news_api_key, &self.apis.news_api_key),
+            weather: pick(&self.env_apis.weather_api_key, &self.apis.weather_api_key),
+            tiingo: pick(&self.env_apis.tiingo_api_key, &self.apis.tiingo_api_key),
+        }
+    }
+
+    /// Check if every required API key is present and well formed
     pub fn has_api_keys(&self) -> bool {
-        self.apis.news_api_key.is_some()
-            && self.apis.weather_api_key.is_some()
-            && self.apis.tiingo_api_key.is_some()
+        self.missing_api_keys().is_empty()
     }
 
-    /// Get list of missing API keys
+    /// Get the environment variable names of missing, blank or malformed API keys
     pub fn missing_api_keys(&self) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        if self.apis.news_api_key.is_none() {
-            missing.push("NEWS_API_KEY");
-        }
-        if self.apis.weather_api_key.is_none() {
-            missing.push("WEATHER_API_KEY");
-        }
-        if self.apis.tiingo_api_key.is_none() {
-            missing.push("TIINGO_API_KEY");
-        }
-        missing
+        let keys = self.api_keys();
+        [
+            ("NEWS_API_KEY", keys.news),
+            ("WEATHER_API_KEY", keys.weather),
+            ("TIINGO_API_KEY", keys.tiingo),
+        ]
+        .into_iter()
+        .filter(|(_, key)| key.is_none())
+        .map(|(name, _)| name)
+        .collect()
     }
+}
+
+/// List names the config does not use. Only names: a misplaced value may be a key.
+fn unknown_keys(file: &toml::Table) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for (section, value) in file {
+        let known = KNOWN_KEYS.iter().find(|(name, _)| name == section);
+        match (known, value) {
+            (Some((_, keys)), toml::Value::Table(entries)) => unknown.extend(
+                entries
+                    .keys()
+                    .filter(|key| !keys.contains(&key.as_str()))
+                    .map(|key| format!("{section}.{key}")),
+            ),
+            _ => unknown.push(section.clone()),
+        }
+    }
+    unknown
+}
+
+/// Describe a parse error by line only: TOML errors quote the line, which may hold a key
+fn parse_error(path: &Path, content: &str, error: &toml::de::Error) -> anyhow::Error {
+    let line = error
+        .span()
+        .and_then(|span| content.get(..span.start))
+        .map_or(1, |before| before.matches('\n').count() + 1);
+    anyhow!("Failed to parse {:?}, line {}", path, line)
+}
+
+/// Tighten a config file written by hand or by an earlier version, as it may hold keys.
+/// Best effort: a file the user cannot change, such as a managed one, still loads.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(metadata) = fs::metadata(path) {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                let private = fs::Permissions::from_mode(mode & 0o700);
+                if let Err(e) = fs::set_permissions(path, private) {
+                    log::warn!("The config file can be read by other users: {e}");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Atomically write a file, readable only by its owner on Unix
+fn write_private(path: &Path, content: &str) -> Result<()> {
+    let temp = path.with_extension("toml.tmp");
+    // A leftover file could have wider permissions
+    let _ = fs::remove_file(&temp);
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = options.open(&temp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ============================================================
-    // Default Value Tests
-    // ============================================================
+    /// A directory for a test config, never the user's own, removed afterwards
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let name = format!("daily-update-{}-{name}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn given_default_config_then_has_expected_general_settings() {
-        let config = Config::default();
+    fn environment_keys_are_used_but_never_saved() {
+        let dir = TempDir::new("env");
+        let path = dir.config();
+        fs::write(
+            &path,
+            "[apis]\nnews_api_key = \"file-news\"\ntiingo_api_key = \"file-tiingo\"",
+        )
+        .unwrap();
+        let config = Config::load_from(&path, |name| match name {
+            "NEWS_API_KEY" => Some("env-news".to_string()),
+            "WEATHER_API_KEY" => Some("env-weather".to_string()),
+            _ => Some(" ".to_string()),
+        })
+        .unwrap();
+
+        let keys = config.api_keys();
+        assert_eq!(keys.news, ApiKey::parse("env-news"));
+        assert_eq!(keys.weather, ApiKey::parse("env-weather"));
+        assert_eq!(keys.tiingo, ApiKey::parse("file-tiingo"));
+
+        config.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("env-"), "{saved}");
+        assert!(saved.contains("file-news") && saved.contains("file-tiingo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_makes_the_file_private_and_keeps_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = TempDir::new("private");
+        let link = dir.config();
+        let target = link.with_file_name("dotfiles.toml");
+        fs::write(&target, "").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        Config::default().save_to(&link).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(fs::read_to_string(&target).unwrap().contains("[general]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_makes_an_existing_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("tighten");
+        let path = dir.config();
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        Config::load_from(&path, |_| None).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn keys_do_not_appear_in_errors_or_debug_output() {
+        let dir = TempDir::new("secret");
+        let path = dir.config();
+        fs::write(&path, "[apis]\nnews_api_key = \"SECRET").unwrap();
+        let error = Config::load_from(&path, |_| None).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(message.contains("line 2"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+
+        let mut config = Config::default();
+        config.apis.news_api_key = Some("SECRET".to_string());
+        config.env_apis.tiingo_api_key = Some("SECRET".to_string());
+        assert!(!format!("{config:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn empty_toml_uses_all_defaults() {
+        let config: Config = toml::from_str("").unwrap();
 
         assert_eq!(config.general.default_location, "New York,US");
+        assert_eq!(config.general.default_watchlist, ["SPY", "QQQ", "DIA"]);
         assert!(!config.general.vim_mode);
-    }
-
-    #[test]
-    fn given_default_config_then_has_expected_ui_settings() {
-        let config = Config::default();
-
         assert_eq!(config.ui.theme, "dark");
-    }
-
-    #[test]
-    fn given_default_config_then_has_no_api_keys() {
-        let config = Config::default();
-
         assert!(config.apis.news_api_key.is_none());
         assert!(config.apis.weather_api_key.is_none());
         assert!(config.apis.tiingo_api_key.is_none());
     }
 
     #[test]
-    fn given_default_general_config_then_has_expected_values() {
-        let general = GeneralConfig::default();
+    fn partial_section_keeps_defaults_for_missing_fields() {
+        let config: Config = toml::from_str("[general]\nvim_mode = true").unwrap();
 
-        assert_eq!(general.default_location, "New York,US");
-        assert!(!general.vim_mode);
+        assert!(config.general.vim_mode);
+        assert_eq!(config.general.default_location, "New York,US");
     }
 
     #[test]
-    fn given_default_ui_config_then_has_dark_theme() {
-        let ui = UiConfig::default();
+    fn config_round_trips_through_toml() {
+        let mut original = Config::default();
+        original.general.default_location = "Boston, MA".to_string();
+        original.general.default_watchlist = vec!["AAPL".to_string()];
+        original.general.vim_mode = true;
+        original.ui.theme = "solarized".to_string();
+        original.apis.news_api_key = Some("news".to_string());
 
-        assert_eq!(ui.theme, "dark");
+        let restored: Config = toml::from_str(&toml::to_string(&original).unwrap()).unwrap();
+
+        assert_eq!(restored.general.default_location, "Boston, MA");
+        assert_eq!(restored.general.default_watchlist, ["AAPL"]);
+        assert!(restored.general.vim_mode);
+        assert_eq!(restored.ui.theme, "solarized");
+        assert_eq!(restored.apis.news_api_key.as_deref(), Some("news"));
+        assert!(restored.apis.weather_api_key.is_none());
     }
 
     #[test]
-    fn given_default_api_config_then_all_keys_are_none() {
-        let api = ApiConfig::default();
+    fn missing_keys_shrink_as_keys_are_set() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.missing_api_keys(),
+            ["NEWS_API_KEY", "WEATHER_API_KEY", "TIINGO_API_KEY"]
+        );
 
-        assert!(api.news_api_key.is_none());
-        assert!(api.weather_api_key.is_none());
-        assert!(api.tiingo_api_key.is_none());
-    }
-
-    // ============================================================
-    // has_api_keys Tests
-    // ============================================================
-
-    #[test]
-    fn given_no_api_keys_when_has_api_keys_then_returns_false() {
-        let config = Config::default();
-
+        config.apis.news_api_key = Some("a".to_string());
+        config.apis.tiingo_api_key = Some("c".to_string());
+        assert_eq!(config.missing_api_keys(), ["WEATHER_API_KEY"]);
         assert!(!config.has_api_keys());
-    }
 
-    #[test]
-    fn given_partial_api_keys_when_has_api_keys_then_returns_false() {
-        let mut config = Config::default();
-        config.apis.news_api_key = Some("key1".to_string());
-
-        assert!(
-            !config.has_api_keys(),
-            "Should return false with only 1 key"
-        );
-
-        config.apis.weather_api_key = Some("key2".to_string());
-        assert!(
-            !config.has_api_keys(),
-            "Should return false with only 2 keys"
-        );
-    }
-
-    #[test]
-    fn given_all_api_keys_when_has_api_keys_then_returns_true() {
-        let mut config = Config::default();
-        config.apis.news_api_key = Some("news-key".to_string());
-        config.apis.weather_api_key = Some("weather-key".to_string());
-        config.apis.tiingo_api_key = Some("tiingo-key".to_string());
-
+        config.apis.weather_api_key = Some("b".to_string());
+        assert!(config.missing_api_keys().is_empty());
         assert!(config.has_api_keys());
     }
 
     #[test]
-    fn given_empty_string_api_keys_when_has_api_keys_then_returns_true() {
-        // Note: Empty strings are still considered "present" - may want to change this behavior
+    fn blank_and_malformed_keys_count_as_missing() {
         let mut config = Config::default();
         config.apis.news_api_key = Some(String::new());
-        config.apis.weather_api_key = Some(String::new());
-        config.apis.tiingo_api_key = Some(String::new());
+        config.apis.weather_api_key = Some("  ".to_string());
+        config.apis.tiingo_api_key = Some("\"quoted\"".to_string());
+        assert_eq!(config.missing_api_keys().len(), 3);
 
-        assert!(config.has_api_keys(), "Empty strings count as present");
-    }
-
-    // ============================================================
-    // missing_api_keys Tests
-    // ============================================================
-
-    #[test]
-    fn given_no_api_keys_when_missing_api_keys_then_returns_all_three() {
-        let config = Config::default();
-        let missing = config.missing_api_keys();
-
-        assert_eq!(missing.len(), 3);
-        assert!(missing.contains(&"NEWS_API_KEY"));
-        assert!(missing.contains(&"WEATHER_API_KEY"));
-        assert!(missing.contains(&"TIINGO_API_KEY"));
+        // A malformed environment key does not hide a good one in the file
+        config.apis.tiingo_api_key = Some("good".to_string());
+        config.env_apis.tiingo_api_key = Some("\"quoted\"".to_string());
+        assert_eq!(config.api_keys().tiingo, ApiKey::parse("good"));
     }
 
     #[test]
-    fn given_one_api_key_when_missing_api_keys_then_returns_two() {
-        let mut config = Config::default();
-        config.apis.news_api_key = Some("key".to_string());
-
-        let missing = config.missing_api_keys();
-
-        assert_eq!(missing.len(), 2);
-        assert!(!missing.contains(&"NEWS_API_KEY"));
-        assert!(missing.contains(&"WEATHER_API_KEY"));
-        assert!(missing.contains(&"TIINGO_API_KEY"));
-    }
-
-    #[test]
-    fn given_two_api_keys_when_missing_api_keys_then_returns_one() {
-        let mut config = Config::default();
-        config.apis.news_api_key = Some("key1".to_string());
-        config.apis.weather_api_key = Some("key2".to_string());
-
-        let missing = config.missing_api_keys();
-
-        assert_eq!(missing.len(), 1);
-        assert!(missing.contains(&"TIINGO_API_KEY"));
-    }
-
-    #[test]
-    fn given_all_api_keys_when_missing_api_keys_then_returns_empty() {
-        let mut config = Config::default();
-        config.apis.news_api_key = Some("key1".to_string());
-        config.apis.weather_api_key = Some("key2".to_string());
-        config.apis.tiingo_api_key = Some("key3".to_string());
-
-        let missing = config.missing_api_keys();
-
-        assert!(missing.is_empty());
-    }
-
-    // ============================================================
-    // TOML Serialization Tests
-    // ============================================================
-
-    #[test]
-    fn given_default_config_when_serialized_then_valid_toml() {
-        let config = Config::default();
-
-        let toml_str = toml::to_string(&config).expect("Serialization should succeed");
-
-        assert!(toml_str.contains("default_location"));
-        assert!(toml_str.contains("New York,US"));
-        assert!(toml_str.contains("vim_mode"));
-        assert!(toml_str.contains("theme"));
-    }
-
-    #[test]
-    fn given_config_with_api_keys_when_serialized_then_keys_included() {
-        let mut config = Config::default();
-        config.apis.news_api_key = Some("my-news-key".to_string());
-        config.apis.weather_api_key = Some("my-weather-key".to_string());
-
-        let toml_str = toml::to_string(&config).expect("Serialization should succeed");
-
-        assert!(toml_str.contains("my-news-key"));
-        assert!(toml_str.contains("my-weather-key"));
-    }
-
-    #[test]
-    fn given_toml_string_when_deserialized_then_config_is_correct() {
-        let toml_str = r#"
-            [general]
-            default_location = "San Francisco, CA"
-            vim_mode = true
-
-            [ui]
-            theme = "light"
-
-            [apis]
-            news_api_key = "test-news-key"
-        "#;
-
-        let config: Config = toml::from_str(toml_str).expect("Deserialization should succeed");
-
-        assert_eq!(config.general.default_location, "San Francisco, CA");
+    fn unknown_keys_are_named_without_their_values() {
+        let dir = TempDir::new("unknown");
+        let path = dir.config();
+        fs::write(
+            &path,
+            "news_api_key = \"SECRET\"\nui = {}\n[general]\nvim = true\nvim_mode = true",
+        )
+        .unwrap();
+        let config = Config::load_from(&path, |_| None).unwrap();
         assert!(config.general.vim_mode);
-        assert_eq!(config.ui.theme, "light");
-        assert_eq!(config.apis.news_api_key, Some("test-news-key".to_string()));
-        assert!(config.apis.weather_api_key.is_none());
+        assert_eq!(config.unknown_keys, ["general.vim", "news_api_key"]);
+
+        // Saving drops them, so the file as it was is kept
+        config.save_to(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("SECRET"));
+        let backup = dir.0.join("config.toml.bak");
+        assert!(fs::read_to_string(&backup).unwrap().contains("SECRET"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A later save has nothing to keep, and must not replace the backup
+        let config = Config::load_from(&path, |_| None).unwrap();
+        config.save_to(&path).unwrap();
+        assert!(fs::read_to_string(&backup).unwrap().contains("SECRET"));
     }
 
     #[test]
-    fn given_partial_toml_when_deserialized_then_uses_defaults() {
-        let toml_str = r#"
-            [general]
-            vim_mode = true
-        "#;
-
-        let config: Config = toml::from_str(toml_str).expect("Deserialization should succeed");
-
-        // Specified value
-        assert!(config.general.vim_mode);
-
-        // Default values for unspecified fields
-        assert_eq!(config.general.default_location, "New York,US");
-        assert_eq!(config.ui.theme, "dark");
-    }
-
-    #[test]
-    fn given_empty_toml_when_deserialized_then_uses_all_defaults() {
-        let toml_str = "";
-
-        let config: Config = toml::from_str(toml_str).expect("Deserialization should succeed");
-
-        assert_eq!(config.general.default_location, "New York,US");
-        assert!(!config.general.vim_mode);
-        assert_eq!(config.ui.theme, "dark");
-        assert!(config.apis.news_api_key.is_none());
-    }
-
-    #[test]
-    fn given_config_when_serialized_and_deserialized_then_roundtrip_succeeds() {
-        let mut original = Config::default();
-        original.general.default_location = "Boston, MA".to_string();
-        original.general.vim_mode = true;
-        original.ui.theme = "solarized".to_string();
-        original.apis.news_api_key = Some("roundtrip-key".to_string());
-
-        let toml_str = toml::to_string(&original).expect("Serialization should succeed");
-        let restored: Config = toml::from_str(&toml_str).expect("Deserialization should succeed");
-
-        assert_eq!(
-            restored.general.default_location,
-            original.general.default_location
-        );
-        assert_eq!(restored.general.vim_mode, original.general.vim_mode);
-        assert_eq!(restored.ui.theme, original.ui.theme);
-        assert_eq!(restored.apis.news_api_key, original.apis.news_api_key);
-    }
-
-    // ============================================================
-    // Clone Tests
-    // ============================================================
-
-    #[test]
-    fn given_config_when_cloned_then_is_equal() {
+    fn every_saved_key_is_known() {
         let mut config = Config::default();
-        config.general.vim_mode = true;
-        config.apis.news_api_key = Some("clone-test".to_string());
-
-        let cloned = config.clone();
-
-        assert_eq!(cloned.general.vim_mode, config.general.vim_mode);
-        assert_eq!(
-            cloned.general.default_location,
-            config.general.default_location
-        );
-        assert_eq!(cloned.apis.news_api_key, config.apis.news_api_key);
-    }
-
-    // ============================================================
-    // Path Tests (basic validation only - can't test actual paths)
-    // ============================================================
-
-    #[test]
-    fn given_database_path_when_called_then_ends_with_data_db() {
-        // Note: This test may fail in some environments where ProjectDirs can't determine paths
-        if let Ok(path) = Config::database_path() {
-            assert!(
-                path.to_string_lossy().ends_with("data.db"),
-                "Database path should end with data.db"
-            );
+        for key in [
+            &mut config.apis.news_api_key,
+            &mut config.apis.weather_api_key,
+            &mut config.apis.tiingo_api_key,
+        ] {
+            *key = Some("key".to_string());
+        }
+        let saved: toml::Table = toml::to_string(&config).unwrap().parse().unwrap();
+        assert!(unknown_keys(&saved).is_empty());
+        for (section, keys) in KNOWN_KEYS {
+            assert_eq!(saved[*section].as_table().unwrap().len(), keys.len());
         }
     }
 
     #[test]
-    fn given_config_path_when_called_then_ends_with_config_toml() {
-        // Note: This test may fail in some environments where ProjectDirs can't determine paths
-        if let Ok(path) = Config::config_path() {
-            assert!(
-                path.to_string_lossy().ends_with("config.toml"),
-                "Config path should end with config.toml"
-            );
-        }
+    fn a_leftover_temporary_file_does_not_stop_a_save() {
+        let dir = TempDir::new("leftover");
+        let path = dir.config();
+        fs::write(path.with_extension("toml.tmp"), "partial").unwrap();
+        Config::default().save_to(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("[general]"));
+    }
+
+    #[test]
+    fn directory_errors_name_the_path() {
+        let dir = TempDir::new("blocked");
+        let file = dir.0.join("file");
+        fs::write(&file, "").unwrap();
+        let error = create_dir(&file.join("sub")).unwrap_err();
+        assert!(error.to_string().contains("sub"), "{error}");
     }
 }

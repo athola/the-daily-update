@@ -4,13 +4,13 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
 use app::App;
 
-use super::layout::centered_rect;
+use super::layout::{centered_rect, render_panel};
 
 /// Render the stock browser modal
 pub fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
@@ -20,16 +20,9 @@ pub fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
     // Clear the background
     frame.render_widget(Clear, modal_area);
 
-    // Main modal block
-    let block = Block::default()
-        .title(" Add to Watchlist ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
-
-    frame.render_widget(block.clone(), modal_area);
-
-    // Get inner area for content
-    let inner = block.inner(modal_area);
+    let title = vec![Span::raw(" Edit Watchlist ")];
+    let error = app.stock_browser.error.as_deref();
+    let inner = render_panel(frame, modal_area, title, error, true);
 
     // Split into sections: filter input (top), list (middle), help (bottom)
     let chunks = Layout::default()
@@ -90,8 +83,7 @@ fn render_stock_list(frame: &mut Frame, app: &App, area: Rect) {
 
     let items: Vec<ListItem> = filtered_stocks
         .iter()
-        .enumerate()
-        .map(|(i, stock)| {
+        .map(|stock| {
             // Determine checkbox and colors
             let (checkbox, checkbox_color) = if stock.in_watchlist {
                 ("[x]", Color::Green)
@@ -111,28 +103,25 @@ fn render_stock_list(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled(&stock.name, Style::default().fg(Color::White)),
             ]);
 
-            let mut item = ListItem::new(line);
-
-            // Highlight selected item
-            if i == app.stock_browser.selected {
-                item = item.style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                );
-            }
-
-            item
+            ListItem::new(line)
         })
         .collect();
 
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        );
 
-    frame.render_widget(list, area);
+    // The state scrolls the list to keep the selection visible
+    let mut state = ListState::default().with_selected(Some(app.stock_browser.selected));
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 /// Render help text
@@ -148,7 +137,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Span::raw(" Cancel"),
     ]);
 
-    let help = Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray));
+    let help = Paragraph::new(help_text)
+        .style(Style::default().fg(Color::DarkGray))
+        .wrap(Wrap { trim: true });
 
     frame.render_widget(help, area);
 }

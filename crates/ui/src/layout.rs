@@ -1,8 +1,10 @@
 //! Main layout composition
 
-use chrono::Utc;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
 
@@ -49,20 +51,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 
 /// Render the status bar
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    use ratatui::style::{Color, Style};
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::Paragraph;
-
     let mut spans = vec![];
-
-    // Offline indicator
-    if app.offline {
-        spans.push(Span::styled(
-            " OFFLINE ",
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        ));
-        spans.push(Span::raw(" "));
-    }
 
     // Fetching indicator
     if app.fetching {
@@ -74,12 +63,9 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Date selector
-    let today = Utc::now().date_naive();
-    let effective_date = app.selected_date.unwrap_or(today);
-    let date_display = if effective_date == today {
-        "Today".to_string()
-    } else {
-        effective_date.format("%a %b %d").to_string()
+    let date_display = match app.selected_date {
+        None => "Today".to_string(),
+        Some(date) => date.format("%a %b %d").to_string(),
     };
 
     spans.push(Span::styled("◀ ", Style::default().fg(Color::DarkGray)));
@@ -103,23 +89,61 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(status, area);
 }
 
-/// Calculate the area for a centered modal
-pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
+/// Draw a bordered panel, highlighted when active, and return the area left for content.
+///
+/// A short error goes in the title. A longer one is wrapped at the top of the panel, as
+/// the title would cut it off.
+pub(crate) fn render_panel(
+    frame: &mut Frame,
+    area: Rect,
+    title: Vec<Span>,
+    error: Option<&str>,
+    is_active: bool,
+) -> Rect {
+    let warning = Style::default().fg(Color::Yellow);
+    let border = if is_active {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
 
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+    let mut title = Line::from(title);
+    let error = error.map(|error| Line::styled(format!("⚠ {error} "), warning));
+    let fits = |error: &Line| title.width() + error.width() + 2 <= area.width as usize;
+    let mut wrapped = None;
+    match error {
+        Some(error) if fits(&error) => {
+            title.extend(error.spans.into_iter().map(|s| s.style(warning)))
+        }
+        error => wrapped = error,
+    }
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(error) = wrapped else {
+        return inner;
+    };
+    // One spare line, because wrapping at words can need it. Half stays for content.
+    let lines = error.width().div_ceil(inner.width.max(1) as usize) + 1;
+    let height = (lines as u16).min(inner.height.div_ceil(2));
+    let [error_area, content] =
+        Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(error).wrap(Wrap { trim: true }), error_area);
+    content
+}
+
+/// Calculate the area for a centered modal
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let centered = |percent: u16| {
+        let margin = Constraint::Percentage((100 - percent) / 2);
+        [margin, Constraint::Percentage(percent), margin]
+    };
+    let [_, row, _] = Layout::vertical(centered(percent_y)).areas(area);
+    let [_, modal, _] = Layout::horizontal(centered(percent_x)).areas(row);
+    modal
 }

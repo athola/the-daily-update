@@ -1,17 +1,15 @@
 [package]
 name = "data"
-description = "Data layer: database operations, models, and caching"
+description = "Data layer: models and the SQLite database"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+
+[features]
+test-helpers = []
 
 [dependencies]
 rusqlite = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 chrono = { workspace = true }
-thiserror = { workspace = true }
 anyhow = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }

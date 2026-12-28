@@ -1,0 +1,474 @@
+//! UI rendering tests for The Daily Update TUI.
+//!
+//! Uses Ratatui's TestBackend to verify that all panels render correctly
+//! without needing a real terminal.
+
+use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
+
+use app::{App, Panel};
+use config::settings::Config;
+use data::db::Database;
+use data::models::{NewsItem, StockData, WeatherData};
+use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
+
+// ── Test Helpers ──
+
+fn draw(app: &App, width: u16, height: u16) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| ui::layout::render(f, app)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn render_sized(app: &App, width: u16, height: u16) -> String {
+    draw(app, width, height)
+        .content()
+        .chunks(width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
+fn render(app: &App) -> String {
+    render_sized(app, 120, 40)
+}
+
+#[track_caller]
+fn assert_shows(output: &str, expected: &[&str]) {
+    for text in expected {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+fn empty_app() -> App {
+    App::new(Config::default(), Database::in_memory().unwrap())
+}
+
+fn news(headline: &str, source: &str) -> NewsItem {
+    NewsItem {
+        source: Some(source.to_string()),
+        ..create_test_news_item(headline)
+    }
+}
+
+fn stock(symbol: &str, price: f64, change: f64) -> StockData {
+    StockData {
+        price: Some(price),
+        change_percent: Some(change),
+        ..create_test_stock_data(symbol)
+    }
+}
+
+fn weather(location: &str, condition: &str) -> WeatherData {
+    WeatherData {
+        condition: Some(condition.to_string()),
+        ..create_test_weather_data(location)
+    }
+}
+
+fn app_with_data() -> App {
+    let mut app = empty_app();
+    app.news = vec![
+        news("Tech stocks rally on earnings", "Reuters"),
+        news("Fed holds rates steady", "AP"),
+    ];
+    app.stocks = vec![stock("SPY", 450.25, 1.5), stock("AAPL", 175.50, -0.75)];
+    app.weather = Some(weather("New York", "Clear"));
+    app
+}
+
+// ── Dashboard ──
+
+#[test]
+fn dashboard_shows_all_panels() {
+    let output = render(&app_with_data());
+    assert_shows(
+        &output,
+        &[
+            "NEWS",
+            "Tech stocks rally on earnings",
+            "(Reuters, just now)",
+            "Fed holds rates steady",
+            "STOCKS",
+            "SPY",
+            "450.25",
+            "+1.50% ▲",
+            "AAPL",
+            "175.50",
+            "-0.75% ▼",
+            "New York",
+            "Today",
+        ],
+    );
+    for hidden in ["Help - The Daily Update", "Edit Watchlist", "Refreshing"] {
+        assert!(!output.contains(hidden), "{hidden:?} should be hidden");
+    }
+}
+
+#[test]
+fn empty_dashboard_shows_placeholders() {
+    assert_shows(
+        &render(&empty_app()),
+        &[
+            "No news available",
+            "┌ STOCKS ",
+            "No stock prices yet",
+            "Weather unavailable",
+        ],
+    );
+}
+
+#[test]
+fn renders_at_small_and_large_sizes() {
+    let mut app = app_with_data();
+    assert_shows(&render_sized(&app, 40, 15), &["NEWS"]);
+    assert_shows(&render_sized(&app, 200, 60), &["NEWS", "STOCKS"]);
+
+    app.weather_expanded = true;
+    app.help_open = true;
+    assert_shows(&render_sized(&app, 200, 60), &["Help - The Daily Update"]);
+}
+
+#[test]
+fn fetch_state_and_errors_are_shown() {
+    let mut app = app_with_data();
+    app.fetching = true;
+    app.errors.news = Some("API rate limit exceeded".to_string());
+    app.errors.stocks = Some("Tiingo API error".to_string());
+    assert_shows(
+        &render(&app),
+        &[
+            "Refreshing...",
+            "⚠ API rate limit exceeded",
+            "⚠ Tiingo API error",
+        ],
+    );
+}
+
+#[test]
+fn active_panel_has_highlighted_border() {
+    let mut app = app_with_data();
+    let border_colors = |app: &App| {
+        let buffer = draw(app, 120, 40);
+        let stocks_top = (1..40).find(|&y| buffer[(0, y)].symbol() == "┌").unwrap();
+        (buffer[(0, 0)].fg, buffer[(0, stocks_top)].fg)
+    };
+
+    assert_eq!(app.active_panel, Panel::News);
+    assert_eq!(border_colors(&app), (Color::Cyan, Color::DarkGray));
+    app.next_panel();
+    assert_eq!(border_colors(&app), (Color::DarkGray, Color::Cyan));
+}
+
+// ── Status Bar ──
+
+#[test]
+fn status_bar_shows_selected_date() {
+    let mut app = empty_app();
+    let date = app.effective_date() - chrono::Duration::days(2);
+    app.selected_date = Some(date);
+    let output = render(&app);
+    assert_shows(&output, &[&date.format("%a %b %d").to_string()]);
+    assert!(!output.contains("Today"));
+}
+
+#[test]
+fn status_bar_and_help_follow_vim_mode() {
+    let mut app = empty_app();
+    assert_shows(&render(&app), &["[←/→] Date  [↑/↓] Nav"]);
+    app.help_open = true;
+    assert_shows(&render(&app), &["↑ / ↓", "← / →"]);
+
+    app.config.general.vim_mode = true;
+    assert_shows(&render(&app), &["j / k", "h / l"]);
+    app.help_open = false;
+    assert_shows(&render(&app), &["[h/l] Date  [j/k] Nav"]);
+}
+
+// ── Weather Widget ──
+
+#[test]
+fn collapsed_weather_shows_summary_and_alert_marker() {
+    let mut app = empty_app();
+    app.weather = Some(weather("Miami", "Clear sky"));
+    let output = render(&app);
+    assert_shows(&output, &["☀", "Miami", "72°F"]);
+    assert!(!output.contains("⚠"));
+
+    app.weather.as_mut().unwrap().alert_title = Some("Tornado Warning".to_string());
+    assert_shows(&render(&app), &["⚠"]);
+}
+
+#[test]
+fn expanded_weather_shows_details_and_alert() {
+    let mut app = empty_app();
+    app.weather = Some(WeatherData {
+        humidity: None,
+        alert_title: Some("Hurricane Warning".to_string()),
+        alert_description: Some("Major hurricane approaching".to_string()),
+        alert_severity: Some("Extreme".to_string()),
+        ..weather("Miami", "Stormy")
+    });
+    app.weather_expanded = true;
+    assert_shows(
+        &render(&app),
+        &[
+            "WEATHER",
+            "Miami - Stormy",
+            "Temperature: 72°F",
+            "Humidity: N/A",
+            "Wind: 10.0 mph",
+            "⚠ ALERT (Extreme): Hurricane Warning",
+            "Major hurricane approaching",
+        ],
+    );
+}
+
+// ── Modals ──
+
+#[test]
+fn help_overlay_lists_every_section() {
+    let mut app = empty_app();
+    app.help_open = true;
+    assert_shows(
+        &render(&app),
+        &[
+            "Help - The Daily Update",
+            "Navigation",
+            "Switch panels",
+            "Date Navigation",
+            "Jump to today",
+            "Actions",
+            "Refresh all data",
+            "Toggle weather panel",
+            "Open stock browser",
+            "Quit application",
+            "Press any key to close",
+        ],
+    );
+}
+
+#[test]
+fn stock_browser_shows_list_filter_and_help() {
+    let mut app = empty_app();
+    app.open_stock_browser();
+    // Wide enough that the help text isn't truncated by the 50%-width modal
+    assert_shows(
+        &render_sized(&app, 160, 40),
+        &[
+            "Edit Watchlist",
+            "Type to filter...",
+            "[x] SPY",
+            "[ ] AAPL",
+            "Navigate",
+            "Toggle",
+            "Save",
+            "Cancel",
+        ],
+    );
+
+    app.stock_browser.filter = "zzz".to_string();
+    assert_shows(&render(&app), &["zzz", "No stocks match your filter"]);
+}
+
+// ── Regressions ──
+
+#[test]
+fn every_state_renders_at_every_small_size() {
+    let mut app = app_with_data();
+    app.open_stock_browser();
+    let error = Some("An error too long for the title of a small panel".to_string());
+    app.errors.news = error.clone();
+    app.errors.stocks = error.clone();
+    app.errors.weather = error.clone();
+    app.stock_browser.error = error;
+    for (expanded, browser, help) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        app.weather_expanded = expanded;
+        app.stock_browser_open = browser;
+        app.help_open = help;
+        // Every height up to where all parts fit, at widths around each layout limit
+        for width in [1, 2, 3, 4, 5, 6, 12, 25, 30] {
+            for height in 1..=20 {
+                draw(&app, width, height);
+            }
+        }
+    }
+}
+
+#[test]
+fn stock_browser_scrolls_to_the_selection() {
+    let mut app = empty_app();
+    app.open_stock_browser();
+    app.stock_browser_prev();
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &["NVDA", "Toggle", "Save", "Cancel"],
+    );
+}
+
+#[test]
+fn help_fits_a_standard_terminal() {
+    let mut app = empty_app();
+    app.help_open = true;
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &[
+            "Quit application",
+            "Show this help",
+            "Press any key to close",
+        ],
+    );
+}
+
+#[test]
+fn weather_errors_are_shown() {
+    let mut app = empty_app();
+    app.errors.weather = Some("HTTP 401".to_string());
+    assert_shows(&render(&app), &["[w] error"]);
+    app.weather_expanded = true;
+    assert_shows(&render(&app), &["⚠ HTTP 401"]);
+}
+
+#[test]
+fn collapsed_weather_fits_long_city_names() {
+    let mut app = empty_app();
+    app.weather = Some(WeatherData {
+        alert_title: Some("Flood Warning".to_string()),
+        ..weather("San Francisco", "Clear")
+    });
+    assert_shows(&render(&app), &["San Francisco 72°F", "⚠"]);
+}
+
+#[test]
+fn stocks_beyond_the_visible_cards_are_counted() {
+    let mut app = empty_app();
+    app.stocks = (0..8).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
+    assert_shows(&render(&app), &["+2 more"]);
+}
+
+#[test]
+fn stock_cards_show_the_company_name() {
+    let mut app = empty_app();
+    app.stocks = vec![stock("SPY", 1.0, 0.0)];
+    assert_shows(&render(&app), &["SPY Inc."]);
+}
+
+#[test]
+fn a_failed_alert_check_is_visible() {
+    let mut app = empty_app();
+    app.weather = Some(WeatherData {
+        alerts_unavailable: true,
+        ..weather("Miami", "Clear")
+    });
+    assert_shows(&render(&app), &["alerts?"]);
+    app.weather_expanded = true;
+    assert_shows(&render(&app), &["Alerts unavailable"]);
+}
+
+#[test]
+fn empty_states_explain_themselves() {
+    let mut app = empty_app();
+    app.watchlist.clear();
+    app.date_prev();
+    assert_shows(
+        &render(&app),
+        &[
+            "No headlines were saved for this day",
+            "No stocks in watchlist",
+        ],
+    );
+}
+
+#[test]
+fn failed_watchlist_save_is_shown_in_the_browser() {
+    let mut app = empty_app();
+    app.open_stock_browser();
+    app.stock_browser.error = Some("Not saved: disk full".to_string());
+    assert_shows(&render(&app), &["⚠ Not saved: disk full"]);
+}
+
+#[test]
+fn long_errors_are_wrapped_inside_the_panel() {
+    let mut app = app_with_data();
+    let error = "Not saved: the first part is long enough to fill the title, and this is the end";
+    app.errors.news = Some(error.to_string());
+    app.open_stock_browser();
+    app.stock_browser.error = Some(error.to_string());
+
+    let output = render_sized(&app, 70, 40);
+    assert_eq!(output.matches("this is the end").count(), 2, "{output}");
+    assert_shows(&output, &["Tech stocks rally", "[x] SPY"]);
+}
+
+#[test]
+fn a_day_that_failed_to_load_is_not_called_empty() {
+    let mut app = empty_app();
+    app.date_prev();
+    app.errors.past_news = Some("News not loaded: disk error".to_string());
+    let output = render(&app);
+    assert_shows(&output, &["⚠ News not loaded", "could not be loaded"]);
+    assert!(!output.contains("No headlines were saved"));
+}
+
+#[test]
+fn the_selected_storys_weather_is_a_line_in_the_expanded_view() {
+    let mut app = app_with_data();
+    app.news[0].location = Some("Boston, MA".to_string());
+    assert!(!render(&app).contains("Story:"), "collapsed");
+
+    app.weather_expanded = true;
+    assert_shows(&render(&app), &["New York", "Story: Boston, MA loading"]);
+
+    app.set_story_weather("Boston, MA", Ok(weather("Boston", "Rain")));
+    assert_shows(&render(&app), &["New York", "Story: Boston, MA 72°F, Rain"]);
+    assert!(!render(&app).contains("alerts?"));
+
+    let unchecked = WeatherData {
+        alerts_unavailable: true,
+        ..weather("Boston", "Rain")
+    };
+    app.set_story_weather("Boston, MA", Ok(unchecked));
+    assert_shows(&render(&app), &["Story: Boston, MA 72°F, Rain  alerts?"]);
+
+    app.set_story_weather("Boston, MA", Err("Could not connect".to_string()));
+    assert_shows(
+        &render(&app),
+        &["Boston, MA unavailable: Could not connect"],
+    );
+
+    app.news_next();
+    assert!(!render(&app).contains("Story:"), "no city");
+}
+
+#[test]
+fn selections_and_price_changes_are_coloured() {
+    let mut app = app_with_data();
+    app.news_next();
+    let row_of = |buffer: &Buffer, text: &str| {
+        (0..40)
+            .find(|&y| {
+                let row: String = (0..120).map(|x| buffer[(x, y)].symbol()).collect();
+                row.contains(text)
+            })
+            .unwrap_or_else(|| panic!("missing {text}"))
+    };
+    let colour_of = |buffer: &Buffer, symbol: &str| {
+        let cell = buffer.content().iter().find(|cell| cell.symbol() == symbol);
+        cell.unwrap().fg
+    };
+
+    let buffer = draw(&app, 120, 40);
+    assert_eq!(buffer[(10, row_of(&buffer, "Fed holds"))].bg, Color::Cyan);
+    assert_ne!(buffer[(10, row_of(&buffer, "Tech stocks"))].bg, Color::Cyan);
+    assert_eq!(colour_of(&buffer, "▲"), Color::Green);
+    assert_eq!(colour_of(&buffer, "▼"), Color::Red);
+
+    app.open_stock_browser();
+    app.stock_browser_next();
+    let buffer = draw(&app, 120, 40);
+    assert_eq!(buffer[(40, row_of(&buffer, "[x] QQQ"))].bg, Color::DarkGray);
+    assert_ne!(buffer[(40, row_of(&buffer, "[x] SPY"))].bg, Color::DarkGray);
+}

@@ -1,140 +1,103 @@
 //! Company name to stock ticker mapping
 //!
 //! Provides a static mapping of well-known company names to their stock symbols.
-//! Uses case-insensitive matching with word boundary detection.
+//! Symbols found here join the user's watchlist, so false matches matter. A name must
+//! be written with a capital letter, names that are also ordinary words ("target",
+//! "visa") are listed only in a form that is clearly the company, and `NOT_COMPANIES`
+//! lists phrases in which the rest mean something else.
 
-use once_cell::sync::Lazy;
-use std::collections::HashMap;
+use crate::text_match::{find_name, without_phrases};
 
 /// Static mapping of company names/keywords to stock symbols
-static COMPANY_TICKERS: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
-    let mut m = HashMap::new();
-
+const COMPANY_TICKERS: &[(&str, &str)] = &[
     // Major tech companies
-    m.insert("apple", "AAPL");
-    m.insert("iphone", "AAPL");
-    m.insert("ipad", "AAPL");
-    m.insert("mac", "AAPL");
-    m.insert("google", "GOOGL");
-    m.insert("alphabet", "GOOGL");
-    m.insert("microsoft", "MSFT");
-    m.insert("windows", "MSFT");
-    m.insert("azure", "MSFT");
-    m.insert("amazon", "AMZN");
-    m.insert("aws", "AMZN");
-    m.insert("meta", "META");
-    m.insert("facebook", "META");
-    m.insert("instagram", "META");
-    m.insert("nvidia", "NVDA");
-    m.insert("tesla", "TSLA");
-    m.insert("netflix", "NFLX");
-
+    ("apple", "AAPL"),
+    ("iphone", "AAPL"),
+    ("ipad", "AAPL"),
+    ("macbook", "AAPL"),
+    ("imac", "AAPL"),
+    ("google", "GOOGL"),
+    ("alphabet", "GOOGL"),
+    ("microsoft", "MSFT"),
+    ("windows 11", "MSFT"),
+    ("azure", "MSFT"),
+    ("amazon", "AMZN"),
+    ("aws", "AMZN"),
+    ("meta", "META"),
+    ("facebook", "META"),
+    ("instagram", "META"),
+    ("nvidia", "NVDA"),
+    ("tesla", "TSLA"),
+    ("netflix", "NFLX"),
     // Financial
-    m.insert("jpmorgan", "JPM");
-    m.insert("jp morgan", "JPM");
-    m.insert("goldman", "GS");
-    m.insert("goldman sachs", "GS");
-    m.insert("bank of america", "BAC");
-    m.insert("wells fargo", "WFC");
-    m.insert("visa", "V");
-    m.insert("mastercard", "MA");
-    m.insert("paypal", "PYPL");
-
+    ("jpmorgan", "JPM"),
+    ("jp morgan", "JPM"),
+    ("goldman", "GS"),
+    ("goldman sachs", "GS"),
+    ("bank of america", "BAC"),
+    ("wells fargo", "WFC"),
+    ("visa inc", "V"),
+    ("mastercard", "MA"),
+    ("paypal", "PYPL"),
     // Retail & Consumer
-    m.insert("walmart", "WMT");
-    m.insert("target", "TGT");
-    m.insert("costco", "COST");
-    m.insert("home depot", "HD");
-    m.insert("starbucks", "SBUX");
-    m.insert("mcdonald", "MCD");
-    m.insert("coca-cola", "KO");
-    m.insert("coca cola", "KO");
-    m.insert("pepsi", "PEP");
-    m.insert("nike", "NKE");
-    m.insert("disney", "DIS");
-
+    ("walmart", "WMT"),
+    ("target corp", "TGT"),
+    ("target stores", "TGT"),
+    ("costco", "COST"),
+    ("home depot", "HD"),
+    ("starbucks", "SBUX"),
+    ("mcdonald", "MCD"),
+    ("coca-cola", "KO"),
+    ("coca cola", "KO"),
+    ("pepsi", "PEP"),
+    ("nike", "NKE"),
+    ("disney", "DIS"),
     // Healthcare
-    m.insert("pfizer", "PFE");
-    m.insert("johnson & johnson", "JNJ");
-    m.insert("unitedhealth", "UNH");
-    m.insert("moderna", "MRNA");
-
+    ("pfizer", "PFE"),
+    ("johnson & johnson", "JNJ"),
+    ("unitedhealth", "UNH"),
+    ("moderna", "MRNA"),
     // Other major companies
-    m.insert("boeing", "BA");
-    m.insert("exxon", "XOM");
-    m.insert("chevron", "CVX");
-    m.insert("intel", "INTC");
-    m.insert("amd", "AMD");
-    m.insert("salesforce", "CRM");
-    m.insert("oracle", "ORCL");
-    m.insert("ibm", "IBM");
-    m.insert("cisco", "CSCO");
-    m.insert("uber", "UBER");
-    m.insert("airbnb", "ABNB");
-    m.insert("spotify", "SPOT");
-    m.insert("zoom", "ZM");
+    ("boeing", "BA"),
+    ("exxon", "XOM"),
+    ("chevron", "CVX"),
+    ("intel", "INTC"),
+    ("amd", "AMD"),
+    ("salesforce", "CRM"),
+    ("oracle", "ORCL"),
+    ("ibm", "IBM"),
+    ("cisco", "CSCO"),
+    ("uber", "UBER"),
+    ("airbnb", "ABNB"),
+    ("spotify", "SPOT"),
+    ("zoom video", "ZM"),
+    ("zoom communications", "ZM"),
+];
 
-    m
-});
+/// Phrases in which a company name means something else
+const NOT_COMPANIES: &[&str] = &[
+    "amazon basin",
+    "amazon rainforest",
+    "amazon river",
+    "apple pie",
+    "big apple",
+    "intel officials",
+    "meta-analyses",
+    "meta-analysis",
+];
 
-/// Default symbol when no companies are detected
-pub const DEFAULT_SYMBOL: &str = "SPY";
-
-/// Extract stock symbols from a headline
-///
-/// Returns a list of unique symbols found in the headline.
-/// Returns vec!["SPY"] if no companies are detected.
+/// Extract the unique stock symbols of companies named in a headline
 pub fn extract_symbols(headline: &str) -> Vec<String> {
-    let headline_lower = headline.to_lowercase();
+    let headline = without_phrases(headline, NOT_COMPANIES);
     let mut symbols: Vec<String> = Vec::new();
 
-    for (keyword, symbol) in COMPANY_TICKERS.iter() {
-        // Check for word boundary match to avoid partial matches
-        // e.g., "application" shouldn't match "apple"
-        if contains_word(&headline_lower, keyword) {
-            let sym = symbol.to_string();
-            if !symbols.contains(&sym) {
-                symbols.push(sym);
-            }
+    for (name, symbol) in COMPANY_TICKERS {
+        if find_name(&headline, name).is_some() && !symbols.iter().any(|s| s == symbol) {
+            symbols.push(symbol.to_string());
         }
     }
 
-    if symbols.is_empty() {
-        vec![DEFAULT_SYMBOL.to_string()]
-    } else {
-        symbols
-    }
-}
-
-/// Check if text contains a word (with word boundaries)
-fn contains_word(text: &str, word: &str) -> bool {
-    // Simple word boundary check using character inspection
-    if let Some(byte_pos) = text.find(word) {
-        // Convert byte position to character index for proper Unicode handling
-        let char_pos = text[..byte_pos].chars().count();
-
-        // Check character before the match
-        let before_ok = char_pos == 0
-            || !text
-                .chars()
-                .nth(char_pos - 1)
-                .unwrap_or(' ')
-                .is_alphanumeric();
-
-        // Check character after the match
-        let word_char_len = word.chars().count();
-        let after_char_pos = char_pos + word_char_len;
-        let after_ok = after_char_pos >= text.chars().count()
-            || !text
-                .chars()
-                .nth(after_char_pos)
-                .unwrap_or(' ')
-                .is_alphanumeric();
-
-        before_ok && after_ok
-    } else {
-        false
-    }
+    symbols
 }
 
 #[cfg(test)]
@@ -155,22 +118,15 @@ mod tests {
     }
 
     #[test]
-    fn given_headline_with_no_companies_when_extracted_then_returns_spy() {
+    fn given_headline_with_no_companies_when_extracted_then_returns_empty() {
         let symbols = extract_symbols("Stock market sees mixed trading");
-        assert_eq!(symbols, vec!["SPY".to_string()]);
+        assert!(symbols.is_empty());
     }
 
     #[test]
     fn given_headline_with_product_name_when_extracted_then_returns_parent_company() {
         let symbols = extract_symbols("iPhone sales break records");
         assert!(symbols.contains(&"AAPL".to_string()));
-    }
-
-    #[test]
-    fn given_headline_with_partial_match_when_extracted_then_no_false_positive() {
-        // "application" contains "apple" but shouldn't match
-        let symbols = extract_symbols("Mobile application downloads surge");
-        assert_eq!(symbols, vec!["SPY".to_string()]);
     }
 
     #[test]
@@ -189,5 +145,42 @@ mod tests {
     fn given_headline_with_unicode_when_extracted_then_matches() {
         let symbols = extract_symbols("café Apple reports earnings");
         assert!(symbols.contains(&"AAPL".to_string()));
+    }
+
+    #[test]
+    fn ordinary_words_are_not_companies() {
+        for headline in [
+            "Police target suspect in robbery",
+            "Police Target Suspect in Robbery",
+            "Congress debates H-1B visa rules",
+            "Trump Administration Tightens Visa Rules",
+            "Senior intel officials brief lawmakers",
+            "A meta-analysis of sleep studies",
+            "New Meta-Analysis Questions Sleep Advice",
+            "The best mac and cheese in town",
+            "The Best Mac and Cheese in Town",
+            "Storm shatters windows downtown",
+            "Fires spread in the Amazon rainforest",
+            "Apple pie wins the county fair",
+            "Schools return to zoom classes",
+            "PineApple growers report a record harvest",
+        ] {
+            assert!(extract_symbols(headline).is_empty(), "{headline}");
+        }
+    }
+
+    #[test]
+    fn qualified_names_still_match() {
+        for (headline, symbol) in [
+            ("Target Corp. beats estimates", "TGT"),
+            ("Visa Inc. raises outlook", "V"),
+            ("Intel unveils new chips", "INTC"),
+            ("Meta unveils new glasses", "META"),
+            ("New MacBook goes on sale", "AAPL"),
+            ("Amazon expands same-day delivery", "AMZN"),
+            ("McDonald's brings back a favourite", "MCD"),
+        ] {
+            assert_eq!(extract_symbols(headline), [symbol], "{headline}");
+        }
     }
 }

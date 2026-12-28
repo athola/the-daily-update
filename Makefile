@@ -3,12 +3,13 @@
 # Rust TUI application for news, weather, and stock aggregation
 # Uses Cargo workspace for modular compilation
 
-.PHONY: help lint test test-unit test-integration build clean check fmt all run info
+.PHONY: help lint test test-unit test-integration test-verbose test-crate \
+        build release clean check fmt fmt-check run all precommit ci install
 
 # Default target
 .DEFAULT_GOAL := help
 
-# Colors for output (if terminal supports it)
+# Colors for output (always emitted)
 CYAN := \033[36m
 GREEN := \033[32m
 YELLOW := \033[33m
@@ -26,6 +27,9 @@ help: ## Display this help message
 fmt: ## Format code using rustfmt (all workspace members)
 	cargo fmt --all
 
+fmt-check: ## Check formatting without applying changes (for CI)
+	cargo fmt --all -- --check
+
 check: ## Run cargo check for fast compilation validation
 	cargo check --workspace
 
@@ -40,15 +44,18 @@ run: ## Run the application
 test: test-unit test-integration ## Run all tests (unit and integration)
 
 test-unit: ## Run unit tests only (all workspace members)
-	cargo test --workspace --lib
+	cargo test --workspace --lib --bins
 
 test-integration: ## Run integration tests only
-	cargo test --package daily-update --test '*'
+	cargo test --workspace --test '*'
 
 test-verbose: ## Run all tests with verbose output
 	cargo test --workspace -- --nocapture
 
 test-crate: ## Run tests for a specific crate (usage: make test-crate CRATE=data)
+ifndef CRATE
+	$(error CRATE is required. Usage: make test-crate CRATE=<crate-name>)
+endif
 	cargo test --package $(CRATE)
 
 ##@ Build
@@ -59,35 +66,22 @@ build: ## Build the project in debug mode
 release: ## Build the project in release mode
 	cargo build --workspace --release
 
+install: ## Install the release binary via cargo
+	cargo install --locked --path crates/daily-update
+
 clean: ## Clean build artifacts
 	cargo clean
 
-##@ Demo & Features
-
-info: ## Show feature keybindings for demos
-	@echo "$(CYAN)The Daily Update - Feature Demo$(RESET)"
-	@echo ""
-	@echo "$(YELLOW)Date Navigation:$(RESET)"
-	@echo "  $(GREEN)←/→$(RESET) or $(GREEN)h/l$(RESET)  Navigate dates (past 7 days)"
-	@echo "  $(GREEN)d$(RESET)            Jump to today"
-	@echo ""
-	@echo "$(YELLOW)Navigation:$(RESET)"
-	@echo "  $(GREEN)↑/↓$(RESET) or $(GREEN)j/k$(RESET)  Navigate news headlines"
-	@echo "  $(GREEN)Tab$(RESET)          Switch panels"
-	@echo ""
-	@echo "$(YELLOW)Actions:$(RESET)"
-	@echo "  $(GREEN)r$(RESET)            Refresh data"
-	@echo "  $(GREEN)w$(RESET)            Toggle weather"
-	@echo "  $(GREEN)s$(RESET)            Stock browser"
-	@echo "  $(GREEN)?$(RESET)            Help overlay"
-	@echo "  $(GREEN)q$(RESET)            Quit"
-
 ##@ Quality Assurance
 
-all: fmt lint test build ## Run full quality pipeline (format, lint, test, build)
+all: ## Run full quality pipeline (format, lint, test, build)
+	$(MAKE) fmt
+	$(MAKE) lint
+	$(MAKE) test
+	$(MAKE) build
 
-precommit: lint test ## Run pre-commit checks (lint and test)
-	@echo "$(GREEN)Pre-commit checks passed!$(RESET)"
+ci: fmt-check lint test build ## Full CI pipeline (non-mutating format check)
+	@printf "$(GREEN)CI checks passed!$(RESET)\n"
 
-validate-makefile: ## Validate Makefile syntax
-	@make -n help > /dev/null 2>&1 && echo "$(GREEN)Makefile syntax is valid$(RESET)" || (echo "$(YELLOW)Makefile syntax error$(RESET)" && exit 1)
+precommit: fmt-check lint test ## Run the same checks as the pre-commit hooks
+	@printf "$(GREEN)Pre-commit checks passed!$(RESET)\n"

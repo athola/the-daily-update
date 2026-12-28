@@ -1,35 +1,67 @@
 //! The Daily Update - Terminal news aggregator
 
-use std::io;
+mod keys;
+mod logging;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use anyhow::{bail, Context, Result};
+use crossterm::event::{self, Event};
+use ratatui::DefaultTerminal;
 
 use app::App;
 use config::settings::Config;
-use config::setup::{display_banner, needs_setup, run_setup_wizard};
+use config::setup::{display_banner, run_setup_wizard};
 use data::db::Database;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Load or create configuration
-    let mut config = Config::load()?;
+/// Set when any thread panics. The panic hook gives the terminal back, so the interface
+/// must not go on drawing.
+static PANICKED: AtomicBool = AtomicBool::new(false);
 
-    // Run first-time setup if needed
-    if needs_setup(&config) {
+/// How long a normal exit may take after a request to stop
+#[cfg(unix)]
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Failed to start the async runtime")?;
+    let result = runtime.block_on(run());
+
+    // Dropping the runtime would wait for blocking work such as a stalled DNS lookup
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> Result<()> {
+    // The interface covers anything printed, so problems go to a file as well
+    if let Err(e) = Config::log_path().and_then(|path| logging::start(&path)) {
+        eprintln!("Warning: no log will be kept: {e:#}");
+    }
+
+    // Load or create configuration
+    let first_run = !Config::config_path()?.exists();
+    let mut config = Config::load()?;
+    if !config.unknown_keys.is_empty() {
+        eprintln!(
+            "Warning: the config file has unknown settings, which are ignored: {}\n\
+             If setup runs, it leaves them out and keeps the old file as config.toml.bak",
+            config.unknown_keys.join(", ")
+        );
+    }
+
+    // Run setup on first launch, and whenever a key is missing or malformed
+    if first_run || !config.has_api_keys() {
         display_banner();
         run_setup_wizard(&mut config)?;
     }
 
     // Check if we have API keys after setup
     if !config.has_api_keys() {
-        eprintln!("Error: Missing API keys. Please set environment variables:");
+        eprintln!("Error: Missing or invalid API keys. Please set environment variables:");
         for key in config.missing_api_keys() {
             eprintln!("  export {}=\"your-key\"", key);
         }
@@ -40,123 +72,112 @@ async fn main() -> Result<()> {
     let db_path = Config::database_path()?;
     let db = Database::open(&db_path)?;
 
+    // Prune stale data on startup
+    if let Err(e) = db.prune_news_older_than_days(app::NEWS_HISTORY_DAYS) {
+        log::warn!("Old news not deleted: {e}");
+    }
+
     // Create application state
     let mut app = App::new(config, db);
 
     // Start initial background fetch
     app.start_fetch();
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    // `try_init` also makes panics restore the terminal before printing
+    match ratatui::try_init() {
+        Ok(mut terminal) => {
+            watch_for_panics();
+            let result = run_app(&mut terminal, &mut app).await;
+            if ratatui::try_restore().is_err() {
+                // The terminal is gone. Dropping `terminal` would print to it and panic.
+                std::process::exit(1);
+            }
+            result
+        }
+        Err(e) => {
+            let _ = ratatui::try_restore();
+            Err(e).context("Failed to set up the terminal")
+        }
+    }
+}
 
-    // Run the main loop
-    let result = run_app(&mut terminal, &mut app).await;
+fn watch_for_panics() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANICKED.store(true, Ordering::Relaxed);
+        log::error!("{info}");
+        report(info);
+    }));
+}
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let terminated = Terminated::watch();
 
-    if let Err(e) = result {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
+    while app.is_running() {
+        // Process any pending fetch updates
+        app.process_fetch_updates();
+
+        // Draw UI
+        terminal.draw(|frame| ui::layout::render(frame, app))?;
+
+        // Handle input with timeout for async updates
+        if event::poll(Duration::from_millis(100))? {
+            if let Event::Key(key) = event::read()? {
+                keys::handle_key(app, key);
+            }
+        }
+
+        if PANICKED.load(Ordering::Relaxed) {
+            bail!("Stopped because a background task crashed");
+        }
+        // Leave normally when asked to stop, so the terminal is restored
+        if terminated.is_requested() {
+            app.quit();
+        }
     }
 
     Ok(())
 }
 
-async fn run_app<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<()> {
-    loop {
-        // Process any pending fetch updates
-        app.process_fetch_updates();
+/// Notices when the process is asked to stop or its terminal closes
+struct Terminated(Arc<AtomicBool>);
 
-        // Draw UI
-        terminal.draw(|frame| {
-            ui::layout::render(frame, app);
-        })?;
+impl Terminated {
+    #[cfg(unix)]
+    fn watch() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
 
-        // Handle input with timeout for async updates
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                // Handle help overlay (close on any key)
-                if app.help_open {
-                    app.close_help();
-                    continue;
-                }
-
-                // Handle stock browser modal inputs first
-                if app.stock_browser_open {
-                    match key.code {
-                        KeyCode::Esc => app.close_stock_browser(),
-                        KeyCode::Enter => app.save_stock_browser(),
-                        KeyCode::Up => app.stock_browser_prev(),
-                        KeyCode::Down => app.stock_browser_next(),
-                        KeyCode::Char(' ') => app.stock_browser_toggle(),
-                        KeyCode::Char('j') if app.config.general.vim_mode => {
-                            app.stock_browser_next()
-                        }
-                        KeyCode::Char('k') if app.config.general.vim_mode => {
-                            app.stock_browser_prev()
-                        }
-                        KeyCode::Backspace => {
-                            app.stock_browser.filter.pop();
-                            app.stock_browser.selected = 0;
-                        }
-                        KeyCode::Char(c) if c.is_alphanumeric() => {
-                            app.stock_browser.filter.push(c);
-                            app.stock_browser.selected = 0;
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                // Global keybindings
-                match key.code {
-                    KeyCode::Char('q') => app.quit(),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.quit()
-                    }
-                    KeyCode::Char('r') => app.start_fetch(),
-                    KeyCode::Char('w') => app.toggle_weather(),
-                    KeyCode::Char('s') => app.open_stock_browser(),
-                    KeyCode::Char('?') => app.toggle_help(),
-                    KeyCode::Tab => app.next_panel(),
-                    KeyCode::BackTab => app.next_panel(), // Same as Tab for now
-
-                    // Date navigation
-                    KeyCode::Left => app.date_prev(),
-                    KeyCode::Right => app.date_next(),
-                    KeyCode::Char('h') if app.config.general.vim_mode => app.date_prev(),
-                    KeyCode::Char('l') if app.config.general.vim_mode => app.date_next(),
-                    KeyCode::Char('d') => app.date_today(),
-
-                    // Navigation
-                    KeyCode::Up => app.news_prev(),
-                    KeyCode::Down => app.news_next(),
-                    KeyCode::Char('j') if app.config.general.vim_mode => app.news_next(),
-                    KeyCode::Char('k') if app.config.general.vim_mode => app.news_prev(),
-
-                    _ => {}
-                }
+        let requested = Arc::new(AtomicBool::new(false));
+        // Registered here, so no signal is missed once the interface is on screen
+        let (Ok(mut terminate), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return Self(requested);
+        };
+        let request = Arc::clone(&requested);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
             }
-        }
+            request.store(true, Ordering::Relaxed);
 
-        if !app.running {
-            break;
-        }
+            // Once the terminal is gone, `event::poll` never returns and the main loop
+            // cannot leave by itself
+            tokio::time::sleep(EXIT_GRACE).await;
+            let _ = ratatui::try_restore();
+            std::process::exit(1);
+        });
+        Self(requested)
     }
 
-    Ok(())
+    #[cfg(not(unix))]
+    fn watch() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn is_requested(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }

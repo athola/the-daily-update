@@ -4,13 +4,19 @@ description = "External API clients for news, weather, and stocks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
+log = { workspace = true }
 chrono = { workspace = true }
+config = { workspace = true }
 data = { workspace = true }
-once_cell = "1.21.3"
+futures = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+data = { path = "../data", features = ["test-helpers"] }
 tokio = { workspace = true }

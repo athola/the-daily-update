@@ -1,0 +1,44 @@
+# Changelog
+
+## 0.1.1 - Unreleased
+
+### Added
+
+- Company names for any stock, looked up from Tiingo
+- A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
+- The most severe active National Weather Service alert for US locations
+- A log file, `daily-update.log`, beside the database
+- The weather in the selected headline's city, in the expanded weather widget
+
+### Changed
+
+- Building needs Rust 1.89 or later, for a SQLite version without a known vulnerability
+- The weather widget always shows your default location. It used to follow the lead story.
+- Places are found with OpenWeatherMap's Geocoding API instead of its deprecated city lookup
+- News, weather and stocks are fetched at the same time
+- Past days show the headlines saved while the app was running
+- The setup wizard also runs when an API key is malformed. Closing its input cancels it
+  without saving.
+- Databases from 0.1.0 are upgraded when they are opened. No action is needed.
+- On Linux and macOS, only the owner can read the config file. The permissions of an
+  existing file are tightened when the app starts.
+- Unknown settings in the config file are named at startup. If setup rewrites the file, the
+  old one is kept as `config.toml.bak`.
+- API keys set in the environment are never written to the config file
+
+### Fixed
+
+- A stock named in a headline no longer replaces the rest of the watchlist
+- Saving the stock browser no longer deletes stocks that it does not list
+- Stocks you remove are no longer added back by headlines
+- Old news is deleted at startup
+- API keys no longer appear in error messages, and are not sent on when a request is
+  redirected to another host
+- Errors appear in their panels instead of being printed over the interface
+- The app no longer crashes in short terminals, and restores the terminal when it crashes
+  or is told to stop
+- Closing the terminal window ends the app
+
+## 0.1.0
+
+First version: news, weather and stocks in the terminal, with a local cache.

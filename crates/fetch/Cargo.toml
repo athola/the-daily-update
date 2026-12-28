@@ -4,11 +4,14 @@ description = "Background data fetching and refresh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
+log = { workspace = true }
 data = { workspace = true }
 api = { workspace = true }
 config = { workspace = true }
 tokio = { workspace = true }
-anyhow = { workspace = true }
-chrono = { workspace = true }
+
+[dev-dependencies]
+data = { path = "../data", features = ["test-helpers"] }

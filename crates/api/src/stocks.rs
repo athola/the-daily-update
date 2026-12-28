@@ -1,26 +1,36 @@
 //! Tiingo API client for stock data
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
 use chrono::Utc;
-use data::models::StockData;
-use reqwest::Client;
+use config::ApiKey;
+use data::models::{clean_text, StockData};
+use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
-use thiserror::Error;
 
-use crate::ApiKey;
+use crate::http::{fetch_json, http_client, HttpError};
 
-const TIINGO_API_BASE: &str = "https://api.tiingo.com/iex";
+const TIINGO_IEX_BASE: &str = "https://api.tiingo.com/iex";
+const TIINGO_META_BASE: &str = "https://api.tiingo.com/tiingo/daily";
 
-#[derive(Debug, Error)]
-pub enum StocksApiError {
-    #[error("HTTP request failed: {0}")]
-    RequestFailed(#[from] reqwest::Error),
+/// Prices are ready before names are looked up, so names get little time
+const NAME_TIMEOUT: Duration = Duration::from_secs(5);
 
-    #[error("Failed to parse response: {0}")]
-    ParseError(String),
-
-    #[error("API error: {0}")]
-    ApiError(String),
-}
+/// Popular stocks offered in the stock browser
+pub const POPULAR_STOCKS: &[(&str, &str)] = &[
+    ("SPY", "S&P 500 ETF"),
+    ("QQQ", "NASDAQ ETF"),
+    ("DIA", "Dow Jones ETF"),
+    ("AAPL", "Apple Inc."),
+    ("GOOGL", "Alphabet Inc."),
+    ("MSFT", "Microsoft Corp."),
+    ("AMZN", "Amazon.com"),
+    ("TSLA", "Tesla Inc."),
+    ("META", "Meta Platforms"),
+    ("NVDA", "NVIDIA Corp."),
+];
 
 /// Tiingo IEX response
 #[derive(Debug, Deserialize)]
@@ -32,139 +42,235 @@ struct TiingoResponse {
     prev_close: Option<f64>,
 }
 
-/// Stock name mappings for common symbols
-fn get_stock_name(symbol: &str) -> String {
-    match symbol.to_uppercase().as_str() {
-        "SPY" => "S&P 500 ETF".to_string(),
-        "QQQ" => "NASDAQ ETF".to_string(),
-        "DIA" => "Dow Jones ETF".to_string(),
-        "AAPL" => "Apple Inc.".to_string(),
-        "GOOGL" | "GOOG" => "Alphabet Inc.".to_string(),
-        "MSFT" => "Microsoft Corp.".to_string(),
-        "AMZN" => "Amazon.com".to_string(),
-        "TSLA" => "Tesla Inc.".to_string(),
-        "META" => "Meta Platforms".to_string(),
-        "NVDA" => "NVIDIA Corp.".to_string(),
-        _ => symbol.to_uppercase(),
-    }
+/// Tiingo daily meta response (for company name)
+#[derive(Debug, Deserialize)]
+struct TiingoMetaResponse {
+    name: Option<String>,
 }
 
 /// Tiingo API client
 pub struct StocksClient {
     api_key: ApiKey,
     client: Client,
+    quotes_url: String,
+    names_url: String,
+    name_cache: Mutex<HashMap<String, String>>,
 }
 
 impl StocksClient {
     /// Create a new Tiingo client
-    pub fn new(api_key: ApiKey) -> Self {
-        Self {
+    pub fn new(api_key: ApiKey) -> Result<Self, HttpError> {
+        Ok(Self {
             api_key,
-            client: Client::new(),
+            client: http_client()?,
+            quotes_url: TIINGO_IEX_BASE.to_string(),
+            names_url: TIINGO_META_BASE.to_string(),
+            name_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Use names saved by an earlier session instead of looking them up again
+    pub fn remember_names(&self, stocks: &[StockData]) {
+        let mut names = self.names();
+        for stock in stocks {
+            if let Some(name) = stock.company_name() {
+                names.insert(stock.symbol.clone(), name.to_string());
+            }
         }
     }
 
-    /// Create a StocksClient from a raw string (for backwards compatibility)
-    pub fn from_string(api_key: String) -> Self {
-        Self::new(ApiKey::from_trusted(api_key))
+    /// The name found for a symbol so far, or the symbol itself if its lookup failed
+    pub fn known_name(&self, symbol: &str) -> Option<String> {
+        self.names().get(symbol).cloned()
     }
 
-    /// Fetch stock data for multiple symbols
-    pub async fn fetch_stocks(&self, symbols: &[String]) -> Result<Vec<StockData>, StocksApiError> {
+    fn names(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.name_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn request(&self, url: String) -> RequestBuilder {
+        self.client
+            .get(url)
+            .header("Authorization", format!("Token {}", self.api_key.as_str()))
+    }
+
+    fn quotes_request(&self, symbols: &[String]) -> RequestBuilder {
+        self.request(self.quotes_url.clone())
+            .query(&[("tickers", symbols.join(","))])
+    }
+
+    fn name_request(&self, symbol: &str) -> RequestBuilder {
+        self.request(format!("{}/{}", self.names_url, symbol.to_lowercase()))
+            .timeout(NAME_TIMEOUT)
+    }
+
+    /// Resolve the company name for a symbol: cache, then API, then the symbol itself.
+    /// A failed lookup is cached too, so it is not repeated on every refresh.
+    async fn resolve_name(&self, symbol: &str) -> String {
+        if let Some(name) = self.known_name(symbol) {
+            return name;
+        }
+
+        let meta: Result<TiingoMetaResponse, _> = fetch_json(self.name_request(symbol)).await;
+        if let Err(e) = &meta {
+            log::warn!("Company name of {symbol}: {e}");
+        }
+        let name = name_or_symbol(meta.ok(), symbol);
+        self.names().insert(symbol.to_string(), name.clone());
+        name
+    }
+}
+
+impl crate::StocksProvider for StocksClient {
+    async fn fetch_stocks(&self, symbols: &[String]) -> Result<Vec<StockData>, HttpError> {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
 
-        let tickers = symbols.join(",");
-        let url = format!(
-            "{}?tickers={}&token={}",
-            TIINGO_API_BASE,
-            tickers,
-            self.api_key.as_str()
-        );
+        let quotes: Vec<TiingoResponse> = fetch_json(self.quotes_request(symbols)).await?;
+        let mut stocks: Vec<StockData> = quotes.into_iter().map(to_stock_data).collect();
 
-        let response = self.client.get(&url).send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(StocksApiError::ApiError(format!(
-                "Tiingo error: {} - {}",
-                status, body
-            )));
+        // Look names up together: one request per symbol in turn would be slow
+        let names =
+            futures::future::join_all(stocks.iter().map(|s| self.resolve_name(&s.symbol))).await;
+        for (stock, name) in stocks.iter_mut().zip(names) {
+            stock.name = Some(name);
         }
-
-        let body: Vec<TiingoResponse> = response
-            .json()
-            .await
-            .map_err(|e| StocksApiError::ParseError(e.to_string()))?;
-
-        let now = Utc::now();
-        let stocks: Vec<StockData> = body
-            .into_iter()
-            .map(|item| {
-                let change_percent = match (item.last_price, item.prev_close) {
-                    (Some(last), Some(prev)) if prev > 0.0 => Some(((last - prev) / prev) * 100.0),
-                    _ => None,
-                };
-
-                StockData {
-                    id: None,
-                    symbol: item.ticker.to_uppercase(),
-                    name: Some(get_stock_name(&item.ticker)),
-                    price: item.last_price,
-                    change_percent,
-                    fetched_at: now,
-                }
-            })
-            .collect();
-
         Ok(stocks)
     }
+}
 
-    /// Fetch data for a single stock
-    pub async fn fetch_stock(&self, symbol: &str) -> Result<Option<StockData>, StocksApiError> {
-        let stocks = self.fetch_stocks(&[symbol.to_string()]).await?;
-        Ok(stocks.into_iter().next())
+fn to_stock_data(quote: TiingoResponse) -> StockData {
+    let change_percent = match (quote.last_price, quote.prev_close) {
+        (Some(last), Some(prev)) if prev > 0.0 => Some(((last - prev) / prev) * 100.0),
+        _ => None,
+    };
+    StockData {
+        symbol: clean_text(&quote.ticker.to_uppercase()),
+        name: None,
+        price: quote.last_price,
+        change_percent,
+        fetched_at: Utc::now(),
     }
+}
 
-    /// Get default watchlist symbols
-    pub fn default_watchlist() -> Vec<String> {
-        vec!["SPY".to_string(), "QQQ".to_string(), "DIA".to_string()]
-    }
-
-    /// Get available stocks for the browser
-    pub fn available_stocks() -> Vec<(String, String)> {
-        vec![
-            ("SPY".to_string(), "S&P 500 ETF".to_string()),
-            ("QQQ".to_string(), "NASDAQ ETF".to_string()),
-            ("DIA".to_string(), "Dow Jones ETF".to_string()),
-            ("AAPL".to_string(), "Apple Inc.".to_string()),
-            ("GOOGL".to_string(), "Alphabet Inc.".to_string()),
-            ("MSFT".to_string(), "Microsoft Corp.".to_string()),
-            ("AMZN".to_string(), "Amazon.com".to_string()),
-            ("TSLA".to_string(), "Tesla Inc.".to_string()),
-            ("META".to_string(), "Meta Platforms".to_string()),
-            ("NVDA".to_string(), "NVIDIA Corp.".to_string()),
-        ]
-    }
+fn name_or_symbol(meta: Option<TiingoMetaResponse>, symbol: &str) -> String {
+    meta.and_then(|meta| meta.name)
+        .map(|name| clean_text(&name))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| symbol.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::tests::{serve, serve_each, test_client};
+    use crate::StocksProvider;
+    use data::test_helpers::create_test_stock_data;
 
-    #[test]
-    fn test_stock_name_mapping() {
-        assert_eq!(get_stock_name("SPY"), "S&P 500 ETF");
-        assert_eq!(get_stock_name("aapl"), "Apple Inc.");
-        assert_eq!(get_stock_name("UNKNOWN"), "UNKNOWN");
+    fn client() -> StocksClient {
+        StocksClient::new(ApiKey::parse("KEY").unwrap()).unwrap()
     }
 
     #[test]
-    fn test_default_watchlist() {
-        let watchlist = StocksClient::default_watchlist();
-        assert!(watchlist.contains(&"SPY".to_string()));
-        assert_eq!(watchlist.len(), 3);
+    fn requests_use_the_expected_urls_and_header() {
+        let client = client();
+        let symbols = ["SPY", "BRK-B"].map(String::from);
+        for (request, url) in [
+            (
+                client.quotes_request(&symbols),
+                "https://api.tiingo.com/iex?tickers=SPY%2CBRK-B",
+            ),
+            (
+                client.name_request("SPY"),
+                "https://api.tiingo.com/tiingo/daily/spy",
+            ),
+        ] {
+            let request = request.build().unwrap();
+            assert_eq!(request.url().as_str(), url);
+            assert_eq!(request.headers()["Authorization"], "Token KEY");
+        }
+    }
+
+    #[tokio::test]
+    async fn quotes_get_names_and_a_failed_lookup_is_not_repeated() {
+        let quotes = r#"[{"ticker": "SPY", "tngoLast": 1.0}]"#;
+        for (status, body, name) in [
+            ("200 OK", r#"{"name": "SPDR"}"#, "SPDR"),
+            ("404 Not Found", "", "SPY"),
+        ] {
+            let (names_url, lookups) = serve_each(&[(status, "", body), (status, "", body)]);
+            let client = StocksClient {
+                client: test_client(),
+                quotes_url: serve_each(&[("200 OK", "", quotes), ("200 OK", "", quotes)]).0,
+                names_url,
+                ..client()
+            };
+            for _ in 0..2 {
+                let stocks = client.fetch_stocks(&["SPY".to_string()]).await.unwrap();
+                assert_eq!(stocks[0].name.as_deref(), Some(name));
+            }
+            assert_eq!(lookups.try_iter().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_symbols_need_no_request() {
+        let client = StocksClient {
+            client: test_client(),
+            quotes_url: serve("500 Internal Server Error", "", ""),
+            ..client()
+        };
+        assert!(client.fetch_stocks(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remembered_names_need_no_request() {
+        let client = client();
+        client.remember_names(&[
+            create_test_stock_data("AAPL"),
+            StockData {
+                name: Some("QQQ".to_string()),
+                ..create_test_stock_data("QQQ")
+            },
+        ]);
+        assert_eq!(client.resolve_name("AAPL").await, "AAPL Inc.");
+        // A fallback to the symbol is not a real name, so it is looked up again
+        assert_eq!(client.known_name("QQQ"), None);
+    }
+
+    #[test]
+    fn missing_names_fall_back_to_the_symbol() {
+        let meta = |name: Option<&str>| {
+            Some(TiingoMetaResponse {
+                name: name.map(str::to_string),
+            })
+        };
+        assert_eq!(name_or_symbol(meta(Some("Apple Inc")), "AAPL"), "Apple Inc");
+        for missing in [None, meta(None), meta(Some("")), meta(Some("  "))] {
+            assert_eq!(name_or_symbol(missing, "AAPL"), "AAPL");
+        }
+    }
+
+    #[test]
+    fn quotes_are_converted() {
+        let change = |json: &str| {
+            let stock = to_stock_data(serde_json::from_str(json).unwrap());
+            assert_eq!(stock.symbol, "SPY");
+            stock.change_percent
+        };
+        assert_eq!(
+            change(r#"{"ticker": "spy", "tngoLast": 110.0, "prevClose": 100.0}"#),
+            Some(10.0)
+        );
+        for json in [
+            r#"{"ticker": "SPY", "tngoLast": 110.0, "prevClose": 0.0}"#,
+            r#"{"ticker": "SPY", "tngoLast": null, "prevClose": 100.0}"#,
+            r#"{"ticker": "SPY"}"#,
+        ] {
+            assert_eq!(change(json), None);
+        }
     }
 }

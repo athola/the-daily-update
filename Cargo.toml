@@ -13,31 +13,33 @@ members = [
 # Shared dependencies across workspace
 [workspace.dependencies]
 # TUI
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 
-# Async runtime (minimal features needed: runtime, macros for #[tokio::main], sync for mpsc)
-tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync"] }
+# Async runtime (minimal features needed: runtime, macros for select!/join!, sync for mpsc,
+# signal for a clean exit on SIGTERM)
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "signal"] }
 
 # Database
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 # HTTP client
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "system-proxy"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 
+# Async utilities
+futures = "0.3"
+
 # Utilities
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 directories = "5.0"
 thiserror = "2.0"
+log = { version = "0.4", features = ["std"] }
 anyhow = "1.0"
-
-# Dev dependencies
-tempfile = "3.14"
 
 # Internal crates
 app = { path = "crates/app" }
@@ -48,6 +50,7 @@ config = { path = "crates/config" }
 fetch = { path = "crates/fetch" }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
+rust-version = "1.89"

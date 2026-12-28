@@ -1,16 +1,19 @@
 //! Stocks watchlist panel
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
 
+use super::layout::render_panel;
+use super::relative_time::format_relative_time;
 use app::{App, Panel};
-use data::cache::format_relative_time;
 use data::models::StockData;
+
+const MAX_STOCK_CARDS: usize = 6;
 
 /// Render the stocks panel
 pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -29,49 +32,39 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    if let Some(err) = &app.errors.stocks {
+    let hidden = app.stocks.len().saturating_sub(MAX_STOCK_CARDS);
+    if hidden > 0 {
         title_parts.push(Span::styled(
-            format!("⚠ {} ", err),
-            Style::default().fg(Color::Yellow),
+            format!("+{} more ", hidden),
+            Style::default().fg(Color::DarkGray),
         ));
     }
 
-    let block = Block::default()
-        .title(Line::from(title_parts))
-        .borders(Borders::ALL)
-        .border_style(if is_active {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-
-    frame.render_widget(block, area);
-
-    // Inner area for stock cards
-    let inner = Block::default().inner(area);
+    let inner = render_panel(
+        frame,
+        area,
+        title_parts,
+        app.errors.stocks_panel(),
+        is_active,
+    );
 
     if app.stocks.is_empty() {
-        let msg = Paragraph::new("No stocks in watchlist. Press 's' to add some.")
-            .style(Style::default().fg(Color::DarkGray));
+        let text = if app.watchlist.is_empty() {
+            "No stocks in watchlist. Press 's' to add some."
+        } else {
+            "No stock prices yet. Press 'r' to refresh."
+        };
+        let msg = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
         frame.render_widget(msg, inner);
         return;
     }
 
-    // Calculate card layout - horizontal row of cards
-    let card_count = app.stocks.len().min(6); // Max 6 cards
-    let constraints: Vec<Constraint> = (0..card_count)
-        .map(|_| Constraint::Percentage((100 / card_count) as u16))
-        .collect();
-
-    let card_areas = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .margin(1)
-        .split(inner);
-
-    // Render each stock card
-    for (i, stock) in app.stocks.iter().take(6).enumerate() {
-        render_stock_card(frame, stock, card_areas[i]);
+    // A row of equally wide cards
+    let shown = app.stocks.len().min(MAX_STOCK_CARDS);
+    let widths = vec![Constraint::Ratio(1, shown as u32); shown];
+    let card_areas = Layout::horizontal(widths).split(inner);
+    for (stock, area) in app.stocks.iter().zip(card_areas.iter()) {
+        render_stock_card(frame, stock, *area);
     }
 }
 
@@ -97,13 +90,12 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    frame.render_widget(card.clone(), area);
-
     let inner = card.inner(area);
+    frame.render_widget(card, area);
 
     // Only render content if we have enough space
     if inner.height >= 2 {
-        let content = vec![
+        let mut content = vec![
             Line::from(vec![Span::styled(price, Style::default().fg(Color::White))]),
             Line::from(vec![
                 Span::styled(change_str, Style::default().fg(change_color)),
@@ -111,6 +103,10 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
                 Span::styled(arrow, Style::default().fg(change_color)),
             ]),
         ];
+
+        if let Some(name) = stock.company_name() {
+            content.push(Line::styled(name, Style::default().fg(Color::DarkGray)));
+        }
 
         let paragraph = Paragraph::new(content);
         frame.render_widget(paragraph, inner);
