@@ -1,15 +1,12 @@
 //! The Daily Update - Terminal news aggregator
 
-use std::io;
+mod keys;
+
 use std::time::Duration;
 
-use anyhow::Result;
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event};
+use ratatui::DefaultTerminal;
 
 use app::App;
 use config::settings::Config;
@@ -18,13 +15,25 @@ use data::db::Database;
 
 const NEWS_RETENTION_DAYS: u32 = 7;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Failed to start the async runtime")?;
+    let result = runtime.block_on(run());
+
+    // Dropping the runtime would wait for blocking work such as a stalled DNS lookup
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> Result<()> {
     // Load or create configuration
+    let first_run = !Config::config_path()?.exists();
     let mut config = Config::load()?;
 
     // Run first-time setup if needed
-    if !config.has_api_keys() {
+    if first_run || !config.has_api_keys() {
         display_banner();
         run_setup_wizard(&mut config)?;
     }
@@ -53,111 +62,61 @@ async fn main() -> Result<()> {
     // Start initial background fetch
     app.start_fetch();
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    // `try_init` also makes panics restore the terminal before printing
+    let result = match ratatui::try_init() {
+        Ok(mut terminal) => run_app(&mut terminal, &mut app).await,
+        Err(e) => Err(e).context("Failed to set up the terminal"),
+    };
+    ratatui::restore();
+    result
+}
 
-    // Run the main loop
-    let result = run_app(&mut terminal, &mut app).await;
+async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let mut terminated = std::pin::pin!(termination());
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    while app.is_running() {
+        // Process any pending fetch updates
+        app.process_fetch_updates();
 
-    if let Err(e) = result {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
+        // Draw UI
+        terminal.draw(|frame| ui::layout::render(frame, app))?;
+
+        // Handle input with timeout for async updates
+        if event::poll(Duration::from_millis(100))? {
+            if let Event::Key(key) = event::read()? {
+                keys::handle_key(app, key);
+            }
+        }
+
+        // Leave normally when asked to stop, so the terminal is restored
+        tokio::select! {
+            biased;
+            () = &mut terminated => app.quit(),
+            () = std::future::ready(()) => {}
+        }
     }
 
     Ok(())
 }
 
-async fn run_app<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<()> {
-    loop {
-        // Process any pending fetch updates
-        app.process_fetch_updates();
+/// Wait until the process is asked to stop or its terminal closes
+#[cfg(unix)]
+async fn termination() {
+    use tokio::signal::unix::{signal, SignalKind};
 
-        // Draw UI
-        terminal.draw(|frame| {
-            ui::layout::render(frame, app);
-        })?;
-
-        // Handle input with timeout for async updates
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                // Handle help overlay (close on any key)
-                if app.help_open {
-                    app.close_help();
-                    continue;
-                }
-
-                // Handle stock browser modal inputs first
-                if app.stock_browser_open {
-                    match key.code {
-                        KeyCode::Esc => app.close_stock_browser(),
-                        KeyCode::Enter => app.save_stock_browser(),
-                        KeyCode::Up => app.stock_browser_prev(),
-                        KeyCode::Down => app.stock_browser_next(),
-                        KeyCode::Char(' ') => app.stock_browser_toggle(),
-                        KeyCode::Char('j') if app.config.general.vim_mode => {
-                            app.stock_browser_next()
-                        }
-                        KeyCode::Char('k') if app.config.general.vim_mode => {
-                            app.stock_browser_prev()
-                        }
-                        KeyCode::Backspace => app.stock_browser_backspace(),
-                        KeyCode::Char(c) if c.is_alphanumeric() => app.stock_browser_type(c),
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                // Global keybindings
-                match key.code {
-                    KeyCode::Char('q') => app.quit(),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.quit()
-                    }
-                    KeyCode::Char('r') => app.start_fetch(),
-                    KeyCode::Char('w') => app.toggle_weather(),
-                    KeyCode::Char('s') => app.open_stock_browser(),
-                    KeyCode::Char('?') => app.toggle_help(),
-                    // Two panels, so forward and back are the same
-                    KeyCode::Tab | KeyCode::BackTab => app.next_panel(),
-
-                    // Date navigation
-                    KeyCode::Left => app.date_prev(),
-                    KeyCode::Right => app.date_next(),
-                    KeyCode::Char('h') if app.config.general.vim_mode => app.date_prev(),
-                    KeyCode::Char('l') if app.config.general.vim_mode => app.date_next(),
-                    KeyCode::Char('d') => app.date_today(),
-
-                    // Navigation
-                    KeyCode::Up => app.news_prev(),
-                    KeyCode::Down => app.news_next(),
-                    KeyCode::Char('j') if app.config.general.vim_mode => app.news_next(),
-                    KeyCode::Char('k') if app.config.general.vim_mode => app.news_prev(),
-
-                    _ => {}
-                }
-            }
-        }
-
-        if !app.is_running() {
-            break;
-        }
+    let (Ok(mut terminate), Ok(mut hangup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
     }
+}
 
-    Ok(())
+#[cfg(not(unix))]
+async fn termination() {
+    std::future::pending().await
 }

@@ -1,45 +1,28 @@
 //! External API clients
 
 pub mod company_mapping;
+pub mod http;
 pub mod location;
 pub mod news;
 pub mod stocks;
+mod text_match;
 pub mod weather;
 
-use std::time::Duration;
-
-use chrono::NaiveDate;
 use data::models::{NewsItem, StockData, WeatherData};
 use thiserror::Error;
 
-const USER_AGENT: &str = concat!(
-    "TheDailyUpdate/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/athola/the-daily-update)"
-);
-
-/// HTTP client configuration shared by all providers
-fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .build()
-}
-
 /// Trait for news data providers
-pub trait NewsProvider {
-    /// Fetch top headlines, optionally filtered by date
-    fn fetch_top_headlines_with_date(
+pub trait NewsProvider: Send + Sync {
+    /// Fetch today's top headlines
+    fn fetch_top_headlines(
         &self,
-        country: Option<&str>,
-        category: Option<&str>,
-        page_size: Option<u32>,
-        from_date: Option<NaiveDate>,
+        country: &str,
+        limit: usize,
     ) -> impl std::future::Future<Output = Result<Vec<NewsItem>, news::NewsApiError>> + Send;
 }
 
 /// Trait for weather data providers
-pub trait WeatherProvider {
+pub trait WeatherProvider: Send + Sync {
     /// Fetch current weather for a location
     fn fetch_weather(
         &self,
@@ -48,7 +31,7 @@ pub trait WeatherProvider {
 }
 
 /// Trait for stock data providers
-pub trait StocksProvider {
+pub trait StocksProvider: Send + Sync {
     /// Fetch stock data for multiple symbols
     fn fetch_stocks(
         &self,

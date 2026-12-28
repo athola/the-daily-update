@@ -13,17 +13,17 @@ Define async traits in the api crate:
 
 - `NewsProvider` -- fetches headline articles
 - `WeatherProvider` -- fetches current conditions and alerts
-- `StocksProvider` -- fetches quotes and metadata
+- `StocksProvider` -- fetches quotes, including company names
 
-Concrete clients implement these traits. `BackgroundFetcher` holds the concrete clients;
-its weather and stocks fetch tasks are generic over the traits.
+Concrete clients implement these traits. `BackgroundFetcher` is generic over them and
+defaults to the concrete clients.
 
 ## Consequences
 ### Positive
-- The generic fetch tasks can be tested with mock implementations
+- The whole fetch sequence is tested with fake providers
 - Satisfies the Dependency Inversion Principle; high-level modules depend on abstractions
-- Swapping a provider (e.g., replacing NewsAPI with a different source) requires only
-  a new trait implementation
+- Swapping a provider (e.g., replacing NewsAPI with a different source) requires
+  a new trait implementation and a changed default type in `BackgroundFetcher`
 
 ### Negative
 - Async traits need `impl Future` return types, adding some syntax overhead

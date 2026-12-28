@@ -12,13 +12,14 @@ Cargo workspace of 7 crates for modular compilation.
 
 - **Instant startup** with cached data from previous sessions
 - **Background refresh** fetches fresh data asynchronously on startup
-- **Date navigation** browse news from the past 7 days
+- **Date navigation** browse saved headlines from the past 7 days
 - **News headlines** from NewsAPI with source and relative timestamps
 - **Stock watchlist** with configurable default symbols and a modal
-  browser for adding/removing tickers; company names resolved via
-  the Tiingo meta API
+  browser for adding/removing tickers; companies named in headlines are
+  added automatically unless you removed them
 - **Weather widget** (collapsible) with temperature, conditions, and
-  NWS critical weather alerts for US locations
+  the most severe active NWS alert for US locations; follows the lead
+  story's city when it names one
 - **Offline capable** shows cached data when network unavailable
 - **Graceful degradation** each panel handles errors independently
 
@@ -61,12 +62,13 @@ Add these to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) for persistence.
 On first launch, the app will:
 1. Check for API keys in environment variables
 2. Prompt for any missing keys
-3. Ask for your default location (for weather)
+3. Ask for your default location, watchlist, and key bindings
 4. Display security best practices
 
 ### Config File
 
-Preferences are stored in `~/.config/daily-update/config.toml`:
+Preferences are stored in `~/.config/daily-update/config.toml` (on Linux;
+other platforms use their standard configuration directory):
 
 ```toml
 [general]
@@ -77,6 +79,10 @@ vim_mode = false
 [ui]
 theme = "dark"
 ```
+
+Keys you type into the setup prompt are saved in this file, readable only by
+you. Keys from environment variables are never written to disk. `theme` is
+reserved and has no effect yet.
 
 Cached data is stored in `~/.local/share/daily-update/data.db`.
 
@@ -97,14 +103,17 @@ daily-update
 
 | Key | Action |
 |-----|--------|
-| `Left/Right` | Navigate dates (past 7 days) |
+| `Left/Right` | Show headlines saved for the previous/next day (past 7 days) |
 | `d` | Jump to today |
+
+NewsAPI's headlines endpoint has no date filter, so past days show what the
+app saved while it was running.
 
 ### Navigation
 
 | Key | Action |
 |-----|--------|
-| `Up/Down` | Navigate within panel |
+| `Up/Down` | Select headline |
 | `Tab` | Switch to next panel |
 
 ### Actions
@@ -125,7 +134,7 @@ daily-update
 | `Space` | Toggle stock in watchlist |
 | `Enter` | Save changes |
 | `Esc` | Cancel without saving |
-| Type | Filter stocks by symbol |
+| Type | Filter stocks by symbol or name |
 
 ### Vim Mode (Optional)
 
@@ -133,7 +142,7 @@ Enable in config with `vim_mode = true`:
 
 | Key | Action |
 |-----|--------|
-| `j/k` | Navigate within panel |
+| `j/k` | Select headline |
 | `h/l` | Navigate dates |
 
 ## Architecture

@@ -8,6 +8,7 @@ use ratatui::{
     Frame,
 };
 
+use super::layout::panel_block;
 use super::relative_time::format_relative_time;
 use app::App;
 use data::models::WeatherSource;
@@ -23,63 +24,61 @@ pub fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
 
 /// Render collapsed weather widget (small floating box)
 fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
-    // Position in bottom-left, small size
-    let width = 22;
-    let height = 3;
-
-    let x = parent_area.x + 2;
-    let y = parent_area.y + parent_area.height.saturating_sub(height + 1);
-
-    let area = Rect::new(x, y, width.min(parent_area.width - 4), height);
-
-    // Clear the area behind the widget
-    frame.render_widget(Clear, area);
-
     let content = match &app.weather {
         Some(weather) => {
             let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
-
             let icon = get_weather_icon(weather.condition.as_deref());
+            let mut spans = Vec::new();
 
-            // Check for alerts
-            let alert_indicator = if weather.alert_title.is_some() {
-                Span::styled(" ⚠", Style::default().fg(Color::Yellow))
-            } else {
-                Span::raw("")
-            };
-
-            // Context indicator for news-based location
-            let context_indicator = if app.weather_source == WeatherSource::NewsContext {
-                Span::styled(" [news]", Style::default().fg(Color::Magenta))
-            } else {
-                Span::raw("")
-            };
-
-            vec![Line::from(vec![
+            // The alert comes first so a narrow terminal cannot cut it off
+            if weather.alert_title.is_some() {
+                spans.push(Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+            } else if weather.alerts_unavailable {
+                spans.push(Span::styled("alerts? ", Style::default().fg(Color::Yellow)));
+            }
+            spans.extend([
                 Span::raw(icon),
                 Span::raw(" "),
                 Span::styled(&weather.location, Style::default().fg(Color::White)),
                 Span::raw(" "),
                 Span::styled(temp, Style::default().fg(Color::Cyan)),
-                alert_indicator,
-                context_indicator,
-            ])]
+            ]);
+            // Context indicator for news-based location
+            if app.weather_source == WeatherSource::NewsContext {
+                spans.push(Span::styled(" [news]", Style::default().fg(Color::Magenta)));
+            }
+            Line::from(spans)
         }
-        None => {
-            vec![Line::from(vec![Span::styled(
-                "Weather unavailable",
-                Style::default().fg(Color::DarkGray),
-            )])]
-        }
+        None => Line::styled("Weather unavailable", Style::default().fg(Color::DarkGray)),
     };
+
+    let mut title = vec![Span::styled("[w]", Style::default().fg(Color::DarkGray))];
+    if app.errors.weather.is_some() {
+        title.push(Span::styled(
+            " update failed ",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+
+    // Position in bottom-left, as wide as the content needs
+    let width = (content.width() as u16).saturating_add(2).max(22);
+    let height = 3;
+    let area = Rect::new(
+        parent_area.x + 2,
+        parent_area.y + parent_area.height.saturating_sub(height + 1),
+        width.min(parent_area.width.saturating_sub(4)),
+        height,
+    )
+    .intersection(parent_area);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled("[w]", Style::default().fg(Color::DarkGray)));
+        .title(Line::from(title));
 
-    let widget = Paragraph::new(content).block(block);
-    frame.render_widget(widget, area);
+    // Clear the area behind the widget
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(content).block(block), area);
 }
 
 /// Render expanded weather panel (full width)
@@ -87,15 +86,13 @@ fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
     // Full width panel at bottom of parent area
     let height = 8;
     let y = parent_area.y + parent_area.height.saturating_sub(height);
-    let area = Rect::new(parent_area.x, y, parent_area.width, height);
+    let area = Rect::new(parent_area.x, y, parent_area.width, height).intersection(parent_area);
 
     // Clear the area
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
-        .title(Span::styled(" WEATHER ", Style::default().fg(Color::Cyan)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+    let title = vec![Span::styled(" WEATHER ", Style::default().fg(Color::Cyan))];
+    let block = panel_block(title, &app.errors.weather, true);
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -163,6 +160,12 @@ fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
                         Style::default().fg(Color::Yellow),
                     )]));
                 }
+            } else if weather.alerts_unavailable {
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    "Alerts unavailable: the National Weather Service could not be reached",
+                    Style::default().fg(Color::Yellow),
+                ));
             }
 
             let content = Paragraph::new(lines);

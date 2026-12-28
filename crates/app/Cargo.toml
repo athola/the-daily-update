@@ -1,6 +1,6 @@
 [package]
 name = "app"
-description = "Application state and main event loop"
+description = "Application state"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -19,7 +19,7 @@ fn cached_data_survives_restart_and_is_displayed() {
     // First session populates the cache
     {
         let db = Database::open(&path).unwrap();
-        db.replace_news(&[create_test_news_item("Cached headline")])
+        db.store_news(&[create_test_news_item("Cached headline")])
             .unwrap();
         db.upsert_weather(&create_test_weather_data(&config.general.default_location))
             .unwrap();

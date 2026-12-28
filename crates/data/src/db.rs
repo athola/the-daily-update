@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use std::path::Path;
 
-use super::models::{NewsItem, StockData, WeatherData};
+use super::models::{clean_text, NewsItem, StockData, WeatherData};
 
 /// Database wrapper
 pub struct Database {
@@ -75,11 +75,27 @@ impl Database {
                 display_order INTEGER DEFAULT 0
             );
 
+            -- Symbols the user removed, so headlines don't add them back
+            CREATE TABLE IF NOT EXISTS dismissed_symbols (
+                symbol TEXT PRIMARY KEY
+            );
+
             CREATE INDEX IF NOT EXISTS idx_news_published ON news(published_at);
             CREATE INDEX IF NOT EXISTS idx_weather_location ON weather(location);
             CREATE INDEX IF NOT EXISTS idx_stocks_symbol ON stocks(symbol);
             "#,
         )?;
+
+        // Databases created before the column existed keep their old table
+        let has_location: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('news') WHERE name = 'location')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_location {
+            self.conn
+                .execute("ALTER TABLE news ADD COLUMN location TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -103,21 +119,43 @@ impl Database {
         Ok(())
     }
 
-    /// Get recent news items
-    pub fn get_news(&self, limit: usize) -> Result<Vec<NewsItem>> {
-        let mut stmt = self.conn.prepare(
+    /// Get the most recently stored batch of headlines, in the order the API sent them
+    pub fn get_latest_news(&self, limit: usize) -> Result<Vec<NewsItem>> {
+        self.query_news(
+            "WHERE fetched_at = (SELECT fetched_at FROM news ORDER BY id DESC LIMIT 1)
+             ORDER BY id LIMIT ?1",
+            params![limit],
+        )
+    }
+
+    /// Get stored headlines published in `[from, until)`, newest first
+    pub fn get_news_between(
+        &self,
+        from: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<NewsItem>> {
+        self.query_news(
+            "WHERE published_at >= ?1 AND published_at < ?2
+             ORDER BY published_at DESC LIMIT ?3",
+            params![from.to_rfc3339(), until.to_rfc3339(), limit],
+        )
+    }
+
+    fn query_news(&self, clause: &str, params: impl rusqlite::Params) -> Result<Vec<NewsItem>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT headline, source, description, url, location, published_at, fetched_at
-             FROM news ORDER BY published_at DESC LIMIT ?1",
-        )?;
+             FROM news {clause}"
+        ))?;
 
         let items = stmt
-            .query_map([limit], |row| {
+            .query_map(params, |row| {
                 Ok(NewsItem {
-                    headline: row.get(0)?,
-                    source: row.get(1)?,
-                    description: row.get(2)?,
+                    headline: clean_text(&row.get::<_, String>(0)?),
+                    source: clean_column(row, 1)?,
+                    description: clean_column(row, 2)?,
                     url: row.get(3)?,
-                    location: row.get(4)?,
+                    location: clean_column(row, 4)?,
                     published_at: parse_datetime(row.get::<_, String>(5)?),
                     fetched_at: parse_datetime(row.get::<_, String>(6)?),
                 })
@@ -127,11 +165,15 @@ impl Database {
         Ok(items)
     }
 
-    /// Atomically replace all news items (clear + insert in a transaction)
-    pub fn replace_news(&self, items: &[NewsItem]) -> Result<()> {
+    /// Atomically store a batch of headlines, replacing earlier copies of the same stories.
+    /// Older stories are kept so past days can be browsed.
+    pub fn store_news(&self, items: &[NewsItem]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM news", [])?;
         for item in items {
+            tx.execute(
+                "DELETE FROM news WHERE url = ?1 OR (?1 IS NULL AND headline = ?2)",
+                params![item.url, item.headline],
+            )?;
             self.insert_news(item)?;
         }
         tx.commit()?;
@@ -184,14 +226,15 @@ impl Database {
         let mut rows = stmt.query([location])?;
         if let Some(row) = rows.next()? {
             Ok(Some(WeatherData {
-                location: row.get(0)?,
+                location: clean_text(&row.get::<_, String>(0)?),
                 temperature: row.get(1)?,
-                condition: row.get(2)?,
+                condition: clean_column(row, 2)?,
                 humidity: row.get(3)?,
                 wind_speed: row.get(4)?,
-                alert_title: row.get(5)?,
-                alert_description: row.get(6)?,
-                alert_severity: row.get(7)?,
+                alert_title: clean_column(row, 5)?,
+                alert_description: clean_column(row, 6)?,
+                alert_severity: clean_column(row, 7)?,
+                alerts_unavailable: false,
                 fetched_at: parse_datetime(row.get::<_, String>(8)?),
             }))
         } else {
@@ -233,7 +276,7 @@ impl Database {
             .query_map([], |row| {
                 Ok(StockData {
                     symbol: row.get(0)?,
-                    name: row.get(1)?,
+                    name: clean_column(row, 1)?,
                     price: row.get(2)?,
                     change_percent: row.get(3)?,
                     fetched_at: parse_datetime(row.get::<_, String>(4)?),
@@ -274,12 +317,41 @@ impl Database {
         Ok(())
     }
 
-    /// Remove symbol from watchlist
-    pub fn remove_from_watchlist(&self, symbol: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM watchlist WHERE symbol = ?1", [symbol])?;
+    /// Atomically replace the watchlist, remembering which symbols were removed
+    pub fn set_watchlist(&self, symbols: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO dismissed_symbols SELECT symbol FROM watchlist",
+            [],
+        )?;
+        tx.execute("DELETE FROM watchlist", [])?;
+        for symbol in symbols {
+            tx.execute("DELETE FROM dismissed_symbols WHERE symbol = ?1", [symbol])?;
+            self.add_to_watchlist(symbol)?;
+        }
+        tx.commit()?;
         Ok(())
     }
+
+    /// Get symbols the user removed from the watchlist
+    pub fn get_dismissed_symbols(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT symbol FROM dismissed_symbols ORDER BY symbol")?;
+
+        let symbols = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(symbols)
+    }
+}
+
+/// Read a nullable text column that came from a remote API
+fn clean_column(row: &rusqlite::Row, index: usize) -> rusqlite::Result<Option<String>> {
+    Ok(row
+        .get::<_, Option<String>>(index)?
+        .map(|text| clean_text(&text)))
 }
 
 /// Parse RFC3339 datetime string
@@ -289,10 +361,7 @@ impl Database {
 fn parse_datetime(s: String) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(&s)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|e| {
-            eprintln!("Warning: corrupted timestamp '{}': {} - using epoch", s, e);
-            DateTime::UNIX_EPOCH
-        })
+        .unwrap_or(DateTime::UNIX_EPOCH)
 }
 
 #[cfg(test)]
@@ -304,7 +373,7 @@ mod tests {
     use chrono::Duration;
 
     fn headlines(db: &Database) -> Vec<String> {
-        let news = db.get_news(10).unwrap();
+        let news = db.get_latest_news(10).unwrap();
         news.into_iter().map(|n| n.headline).collect()
     }
 
@@ -318,7 +387,7 @@ mod tests {
     #[test]
     fn new_database_is_empty() {
         let db = Database::in_memory().unwrap();
-        assert!(db.get_news(10).unwrap().is_empty());
+        assert!(db.get_latest_news(10).unwrap().is_empty());
         assert!(db.get_weather("New York").unwrap().is_none());
         assert!(db.get_watchlist().unwrap().is_empty());
         assert!(db.get_watchlist_stocks().unwrap().is_empty());
@@ -335,7 +404,7 @@ mod tests {
         };
         db.insert_news(&item).unwrap();
 
-        let stored = &db.get_news(1).unwrap()[0];
+        let stored = &db.get_latest_news(1).unwrap()[0];
         assert_eq!(stored.headline, item.headline);
         assert_eq!(stored.source, item.source);
         assert_eq!(stored.description, item.description);
@@ -357,39 +426,87 @@ mod tests {
         })
         .unwrap();
 
-        let stored = &db.get_news(1).unwrap()[0];
+        let stored = &db.get_latest_news(1).unwrap()[0];
         assert!(stored.source.is_none());
         assert!(stored.description.is_none());
         assert!(stored.url.is_none());
         assert!(stored.location.is_none());
     }
 
-    #[test]
-    fn news_is_newest_first_and_limited() {
-        let db = Database::in_memory().unwrap();
-        db.insert_news(&news_aged("old", Duration::hours(2)))
-            .unwrap();
-        db.insert_news(&news_aged("new", Duration::zero())).unwrap();
-        db.insert_news(&news_aged("middle", Duration::hours(1)))
-            .unwrap();
-
-        assert_eq!(headlines(&db), ["new", "middle", "old"]);
-        assert_eq!(db.get_news(2).unwrap().len(), 2);
+    /// A stored batch shares one fetch time, like a real API response
+    fn batch(items: &[(&str, Duration)]) -> Vec<NewsItem> {
+        let fetched_at = Utc::now();
+        items
+            .iter()
+            .map(|(headline, age)| NewsItem {
+                url: Some(format!("https://example.com/{headline}")),
+                fetched_at,
+                ..news_aged(headline, *age)
+            })
+            .collect()
     }
 
     #[test]
-    fn replace_news_swaps_items_and_leaves_other_tables() {
+    fn latest_news_is_the_last_batch_in_api_order() {
         let db = Database::in_memory().unwrap();
-        db.insert_news(&create_test_news_item("before")).unwrap();
+        db.store_news(&batch(&[("yesterday", Duration::days(1))]))
+            .unwrap();
+        db.store_news(&batch(&[
+            ("lead", Duration::hours(5)),
+            ("second", Duration::hours(1)),
+            ("third", Duration::hours(3)),
+        ]))
+        .unwrap();
+
+        assert_eq!(headlines(&db), ["lead", "second", "third"]);
+        assert_eq!(db.get_latest_news(2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn earlier_stories_stay_available_by_publication_time() {
+        let db = Database::in_memory().unwrap();
+        db.store_news(&batch(&[
+            ("old", Duration::hours(30)),
+            ("older", Duration::hours(40)),
+        ]))
+        .unwrap();
+        db.store_news(&batch(&[
+            ("new", Duration::hours(1)),
+            ("old", Duration::hours(30)),
+        ]))
+        .unwrap();
+
+        let now = Utc::now();
+        let day: Vec<_> = db
+            .get_news_between(now - Duration::hours(48), now - Duration::hours(24), 10)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.headline)
+            .collect();
+        // "old" was fetched twice but is stored once
+        assert_eq!(day, ["old", "older"]);
+    }
+
+    #[test]
+    fn storing_news_leaves_other_tables() {
+        let db = Database::in_memory().unwrap();
         db.upsert_weather(&create_test_weather_data("Boston"))
             .unwrap();
         db.add_to_watchlist("SPY").unwrap();
 
-        db.replace_news(&[create_test_news_item("after")]).unwrap();
+        db.store_news(&[create_test_news_item("after")]).unwrap();
 
-        assert_eq!(headlines(&db), ["after"]);
         assert!(db.get_weather("Boston").unwrap().is_some());
         assert_eq!(db.get_watchlist().unwrap(), ["SPY"]);
+    }
+
+    /// Rows stored by earlier versions were not cleaned on the way in
+    #[test]
+    fn stored_control_characters_are_removed_on_read() {
+        let db = Database::in_memory().unwrap();
+        db.insert_news(&create_test_news_item("a\u{1b}[2Jb"))
+            .unwrap();
+        assert_eq!(headlines(&db), ["a [2Jb"]);
     }
 
     #[test]
@@ -408,7 +525,7 @@ mod tests {
 
     /// Databases created by earlier versions still hold this table, referencing `news`
     #[test]
-    fn replace_news_works_with_legacy_mentions_table() {
+    fn store_news_works_with_legacy_mentions_table() {
         let db = Database::in_memory().unwrap();
         db.insert_news(&create_test_news_item("before")).unwrap();
         db.conn
@@ -424,8 +541,36 @@ mod tests {
             )
             .unwrap();
 
-        db.replace_news(&[create_test_news_item("after")]).unwrap();
+        db.store_news(&[create_test_news_item("after")]).unwrap();
         assert_eq!(headlines(&db), ["after"]);
+    }
+
+    /// Databases created before December 2025 have no `news.location` column
+    #[test]
+    fn news_table_without_location_is_upgraded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE news (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 headline TEXT NOT NULL,
+                 source TEXT,
+                 description TEXT,
+                 url TEXT,
+                 published_at TEXT NOT NULL,
+                 fetched_at TEXT DEFAULT CURRENT_TIMESTAMP
+             );",
+        )
+        .unwrap();
+        let db = Database::from_connection(conn).unwrap();
+        db.insert_news(&NewsItem {
+            location: Some("Miami, FL".to_string()),
+            ..create_test_news_item("story")
+        })
+        .unwrap();
+        assert_eq!(
+            db.get_latest_news(1).unwrap()[0].location.as_deref(),
+            Some("Miami, FL")
+        );
     }
 
     // === Weather ===
@@ -525,19 +670,48 @@ mod tests {
     }
 
     #[test]
-    fn watchlist_ignores_duplicates_and_readds_at_end() {
+    fn watchlist_ignores_duplicates() {
         let db = Database::in_memory().unwrap();
         for symbol in ["AAPL", "GOOGL", "MSFT", "AAPL"] {
             db.add_to_watchlist(symbol).unwrap();
         }
         assert_eq!(db.get_watchlist().unwrap(), ["AAPL", "GOOGL", "MSFT"]);
+    }
 
-        db.remove_from_watchlist("NOT_THERE").unwrap();
-        db.remove_from_watchlist("AAPL").unwrap();
-        assert_eq!(db.get_watchlist().unwrap(), ["GOOGL", "MSFT"]);
+    #[test]
+    fn set_watchlist_tracks_removed_symbols() {
+        let db = Database::in_memory().unwrap();
+        let set = |symbols: &[&str]| {
+            let symbols: Vec<_> = symbols.iter().map(|s| s.to_string()).collect();
+            db.set_watchlist(&symbols).unwrap();
+        };
+        set(&["AAPL", "MSFT"]);
+        assert!(db.get_dismissed_symbols().unwrap().is_empty());
 
+        set(&["TSLA", "MSFT"]);
+        assert_eq!(db.get_watchlist().unwrap(), ["TSLA", "MSFT"]);
+        assert_eq!(db.get_dismissed_symbols().unwrap(), ["AAPL"]);
+
+        set(&["AAPL"]);
+        assert_eq!(db.get_dismissed_symbols().unwrap(), ["MSFT", "TSLA"]);
+    }
+
+    #[test]
+    fn failed_watchlist_update_changes_nothing() {
+        let db = Database::in_memory().unwrap();
         db.add_to_watchlist("AAPL").unwrap();
-        assert_eq!(db.get_watchlist().unwrap(), ["GOOGL", "MSFT", "AAPL"]);
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE INSERT ON watchlist WHEN NEW.symbol = 'BAD'
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+
+        let result = db.set_watchlist(&["MSFT".to_string(), "BAD".to_string()]);
+
+        assert!(result.is_err());
+        assert_eq!(db.get_watchlist().unwrap(), ["AAPL"]);
+        assert!(db.get_dismissed_symbols().unwrap().is_empty());
     }
 
     #[test]

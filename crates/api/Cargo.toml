@@ -12,8 +12,9 @@ data = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+data = { path = "../data", features = ["test-helpers"] }
 tokio = { workspace = true }

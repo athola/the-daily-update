@@ -1,0 +1,203 @@
+//! HTTP plumbing shared by all providers
+
+use std::time::Duration;
+
+use data::models::clean_text;
+use reqwest::{redirect, Client, RequestBuilder, StatusCode};
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+
+const USER_AGENT: &str = concat!(
+    "TheDailyUpdate/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/athola/the-daily-update)"
+);
+
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_CHARS: usize = 200;
+
+/// Why a request failed. Messages are shown in the UI, so they never contain the
+/// URL: OpenWeatherMap takes the API key as a query parameter.
+#[derive(Debug, Error)]
+pub enum HttpError {
+    #[error("HTTP request failed: {0}")]
+    Request(#[source] reqwest::Error),
+
+    #[error("HTTP {status}: {message}")]
+    Status { status: StatusCode, message: String },
+
+    #[error("Response is too large")]
+    TooLarge,
+
+    #[error("Unexpected response: {0}")]
+    Decode(#[from] serde_json::Error),
+}
+
+impl From<reqwest::Error> for HttpError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Request(error.without_url())
+    }
+}
+
+/// HTTP client configuration shared by all providers
+pub(crate) fn http_client() -> Result<Client, HttpError> {
+    Ok(Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(30))
+        .https_only(true)
+        .referer(false)
+        .redirect(same_host_redirects())
+        .build()?)
+}
+
+/// API keys travel in custom headers and query strings, which reqwest would pass on
+/// to another host
+fn same_host_redirects() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        let original = attempt.previous().first().and_then(|url| url.host_str());
+        if original != attempt.url().host_str() || attempt.previous().len() > 5 {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// Send a request and decode its JSON body
+pub(crate) async fn fetch_json<T: DeserializeOwned>(
+    request: RequestBuilder,
+) -> Result<T, HttpError> {
+    let mut response = request.send().await?;
+    let status = response.status();
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(HttpError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    if !status.is_success() {
+        return Err(HttpError::Status {
+            status,
+            message: error_message(&body),
+        });
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// Extract a short message from an error body: the providers' JSON message field
+/// when present, else the start of the text
+fn error_message(body: &[u8]) -> String {
+    let json: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    let field = json.as_ref().and_then(|json| {
+        ["message", "detail"]
+            .iter()
+            .find_map(|key| json.get(key)?.as_str())
+    });
+    let text = match field {
+        Some(message) => clean_text(message),
+        None => clean_text(&String::from_utf8_lossy(body)),
+    };
+    text.chars().take(MAX_ERROR_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serve one canned response on localhost and return its URL
+    fn serve(response: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/data?appid=SECRET",
+            listener.local_addr().unwrap()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(response.as_bytes());
+        });
+        url
+    }
+
+    async fn fetch(status: &str, body: &str) -> Result<Vec<i32>, HttpError> {
+        let url = serve(format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let client = Client::builder().no_proxy().build().unwrap();
+        fetch_json(client.get(url)).await
+    }
+
+    #[tokio::test]
+    async fn success_is_decoded() {
+        assert_eq!(fetch("200 OK", "[1, 2]").await.unwrap(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn error_bodies_are_reduced_to_a_short_clean_message() {
+        let error = fetch(
+            "401 Unauthorized",
+            r#"{"cod":401,"message":"Bad\u001b[2J key"}"#,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "HTTP 401 Unauthorized: Bad [2J key");
+
+        let page = format!("<html>{}", "x".repeat(5000));
+        let error = fetch("502 Bad Gateway", &page).await.unwrap_err();
+        assert!(error.to_string().len() < 250);
+    }
+
+    #[tokio::test]
+    async fn oversized_and_malformed_bodies_are_errors() {
+        let big = " ".repeat(MAX_BODY_BYTES + 1);
+        assert!(matches!(
+            fetch("200 OK", &big).await,
+            Err(HttpError::TooLarge)
+        ));
+        assert!(matches!(
+            fetch("200 OK", "<html>").await,
+            Err(HttpError::Decode(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn request_errors_do_not_expose_the_api_key() {
+        // Nothing listens on port 1, so this is refused or times out locally
+        let error = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap()
+            .get("http://127.0.0.1:1/weather?appid=SECRET")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("SECRET"));
+
+        let error = HttpError::from(error);
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+        assert!(!format!("{error:?}").contains("SECRET"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn redirects_to_another_host_are_not_followed() {
+        let target = serve("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]".to_string());
+        // Same server, different host name
+        let target = target.replace("127.0.0.1", "localhost");
+        let url = serve(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(same_host_redirects())
+            .build()
+            .unwrap();
+        let result: Result<Vec<i32>, _> = fetch_json(client.get(url)).await;
+        assert!(matches!(result, Err(HttpError::Status { .. })));
+    }
+}

@@ -16,14 +16,15 @@ members = [
 ratatui = "0.29"
 crossterm = "0.28"
 
-# Async runtime (minimal features needed: runtime, macros for #[tokio::main], sync for mpsc)
-tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync"] }
+# Async runtime (minimal features needed: runtime, macros for select!/join!, sync for mpsc,
+# signal for a clean exit on SIGTERM)
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "signal"] }
 
 # Database
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # HTTP client
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "system-proxy"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -34,7 +35,7 @@ toml = "0.8"
 futures = "0.3"
 
 # Utilities
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 directories = "5.0"
 thiserror = "2.0"
 anyhow = "1.0"

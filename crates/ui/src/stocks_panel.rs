@@ -32,14 +32,26 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
+    let hidden = app.stocks.len().saturating_sub(MAX_STOCK_CARDS);
+    if hidden > 0 {
+        title_parts.push(Span::styled(
+            format!("+{} more ", hidden),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
     let block = panel_block(title_parts, &app.errors.stocks, is_active);
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if app.stocks.is_empty() {
-        let msg = Paragraph::new("No stocks in watchlist. Press 's' to add some.")
-            .style(Style::default().fg(Color::DarkGray));
+        let text = if app.watchlist.is_empty() {
+            "No stocks in watchlist. Press 's' to add some."
+        } else {
+            "No stock prices yet. Press 'r' to refresh."
+        };
+        let msg = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
         frame.render_widget(msg, inner);
         return;
     }
@@ -98,7 +110,7 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
 
     // Only render content if we have enough space
     if inner.height >= 2 {
-        let content = vec![
+        let mut content = vec![
             Line::from(vec![Span::styled(price, Style::default().fg(Color::White))]),
             Line::from(vec![
                 Span::styled(change_str, Style::default().fg(change_color)),
@@ -106,6 +118,10 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
                 Span::styled(arrow, Style::default().fg(change_color)),
             ]),
         ];
+
+        if let Some(name) = stock.name.as_ref().filter(|name| **name != stock.symbol) {
+            content.push(Line::styled(name, Style::default().fg(Color::DarkGray)));
+        }
 
         let paragraph = Paragraph::new(content);
         frame.render_widget(paragraph, inner);

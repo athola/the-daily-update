@@ -30,6 +30,7 @@ pub fn create_test_weather_data(location: &str) -> WeatherData {
         alert_title: None,
         alert_description: None,
         alert_severity: None,
+        alerts_unavailable: false,
         fetched_at: Utc::now(),
     }
 }

@@ -14,8 +14,8 @@ use super::layout::centered_rect;
 
 /// Render the help overlay
 pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
-    // Calculate modal area (60% width, 70% height)
-    let modal_area = centered_rect(60, 70, area);
+    // Calculate modal area (60% width, 80% height)
+    let modal_area = centered_rect(60, 80, area);
 
     // Clear the background
     frame.render_widget(Clear, modal_area);
@@ -43,7 +43,7 @@ pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
     let sections = [
         (
             "Navigation",
-            vec![(nav_keys, "Navigate up/down"), ("Tab", "Switch panels")],
+            vec![(nav_keys, "Select headline"), ("Tab", "Switch panels")],
         ),
         (
             "Date Navigation",
@@ -58,6 +58,7 @@ pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
                 ("r", "Refresh all data"),
                 ("w", "Toggle weather panel"),
                 ("s", "Open stock browser"),
+                ("?", "Show this help"),
                 ("q", "Quit application"),
             ],
         ),
@@ -69,7 +70,6 @@ pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
             title,
             Style::default().add_modifier(Modifier::BOLD),
         ));
-        lines.push(Line::default());
         for (key, desc) in keybinds {
             lines.push(Line::from(vec![
                 Span::styled(format!("{:12}", key), Style::default().fg(Color::Cyan)),

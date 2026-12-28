@@ -110,7 +110,7 @@ fn empty_dashboard_shows_placeholders() {
         &[
             "No news available",
             "┌ STOCKS ",
-            "No stocks in watchlist",
+            "No stock prices yet",
             "Weather unavailable",
         ],
     );
@@ -267,4 +267,121 @@ fn stock_browser_shows_list_filter_and_help() {
 
     app.stock_browser.filter = "zzz".to_string();
     assert_shows(&render(&app), &["zzz", "No stocks match your filter"]);
+}
+
+// ── Regressions ──
+
+#[test]
+fn every_state_renders_at_every_small_size() {
+    let mut app = app_with_data();
+    app.open_stock_browser();
+    app.stock_browser_open = false;
+    for (expanded, browser, help) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        app.weather_expanded = expanded;
+        app.stock_browser_open = browser;
+        app.help_open = help;
+        for width in 1..=30 {
+            for height in 1..=20 {
+                draw(&app, width, height);
+            }
+        }
+    }
+}
+
+#[test]
+fn stock_browser_scrolls_to_the_selection() {
+    let mut app = empty_app();
+    app.open_stock_browser();
+    app.stock_browser_prev();
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &["NVDA", "Toggle", "Save", "Cancel"],
+    );
+}
+
+#[test]
+fn help_fits_a_standard_terminal() {
+    let mut app = empty_app();
+    app.help_open = true;
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &[
+            "Quit application",
+            "Show this help",
+            "Press any key to close",
+        ],
+    );
+}
+
+#[test]
+fn weather_errors_are_shown() {
+    let mut app = empty_app();
+    app.errors.weather = Some("HTTP 401".to_string());
+    assert_shows(&render(&app), &["update failed"]);
+    app.weather_expanded = true;
+    assert_shows(&render(&app), &["⚠ HTTP 401"]);
+}
+
+#[test]
+fn collapsed_weather_fits_long_city_names() {
+    let mut app = empty_app();
+    app.weather = Some(WeatherData {
+        alert_title: Some("Flood Warning".to_string()),
+        ..weather("San Francisco", "Clear")
+    });
+    app.weather_source = WeatherSource::NewsContext;
+    assert_shows(&render(&app), &["San Francisco 72°F", "⚠", "[news]"]);
+}
+
+#[test]
+fn stocks_beyond_the_visible_cards_are_counted() {
+    let mut app = empty_app();
+    app.stocks = (0..8).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
+    assert_shows(&render(&app), &["+2 more"]);
+}
+
+#[test]
+fn stock_cards_show_the_company_name() {
+    let mut app = empty_app();
+    app.stocks = vec![stock("SPY", 1.0, 0.0)];
+    assert_shows(&render(&app), &["SPY Inc."]);
+}
+
+#[test]
+fn a_failed_alert_check_is_visible() {
+    let mut app = empty_app();
+    app.weather = Some(WeatherData {
+        alerts_unavailable: true,
+        ..weather("Miami", "Clear")
+    });
+    assert_shows(&render(&app), &["alerts?"]);
+    app.weather_expanded = true;
+    assert_shows(&render(&app), &["Alerts unavailable"]);
+}
+
+#[test]
+fn empty_states_explain_themselves() {
+    let mut app = empty_app();
+    app.watchlist.clear();
+    app.date_prev();
+    assert_shows(
+        &render(&app),
+        &[
+            "No headlines were saved for this day",
+            "No stocks in watchlist",
+        ],
+    );
+}
+
+#[test]
+fn failed_watchlist_save_is_shown_in_the_browser() {
+    let mut app = empty_app();
+    app.open_stock_browser();
+    app.stock_browser.error = Some("Not saved: disk full".to_string());
+    assert_shows(&render(&app), &["⚠ Not saved: disk full"]);
 }

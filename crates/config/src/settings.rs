@@ -1,10 +1,12 @@
 //! Application configuration
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Main configuration structure
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -13,8 +15,12 @@ pub struct Config {
     pub general: GeneralConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    /// Keys stored in the config file
     #[serde(default)]
     pub apis: ApiConfig,
+    /// Keys from environment variables. These are never written to disk.
+    #[serde(skip)]
+    pub env_apis: ApiConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,11 +39,23 @@ pub struct UiConfig {
     pub theme: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ApiConfig {
     pub news_api_key: Option<String>,
     pub weather_api_key: Option<String>,
     pub tiingo_api_key: Option<String>,
+}
+
+impl fmt::Debug for ApiConfig {
+    /// Shows which keys are set, not their values
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |key: &Option<String>| key.as_ref().map(|_| "<redacted>");
+        f.debug_struct("ApiConfig")
+            .field("news_api_key", &redact(&self.news_api_key))
+            .field("weather_api_key", &redact(&self.weather_api_key))
+            .field("tiingo_api_key", &redact(&self.tiingo_api_key))
+            .finish()
+    }
 }
 
 fn default_location() -> String {
@@ -101,40 +119,54 @@ impl Config {
 
     /// Load config from file, falling back to defaults
     pub fn load() -> Result<Self> {
-        let path = Self::config_path()?;
+        Self::load_from(&Self::config_path()?, |name| std::env::var(name).ok())
+    }
 
+    fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let mut config: Config = if path.exists() {
-            let content = fs::read_to_string(&path)
+            restrict_to_owner(path);
+            let content = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config from {:?}", path))?;
-            toml::from_str(&content).context("Failed to parse config file")?
+            toml::from_str(&content).map_err(|e| parse_error(path, &content, &e))?
         } else {
             Config::default()
         };
 
-        // Environment variables take precedence over the file
-        config.load_env_vars();
+        config.env_apis = ApiConfig {
+            news_api_key: env("NEWS_API_KEY"),
+            weather_api_key: env("WEATHER_API_KEY"),
+            tiingo_api_key: env("TIINGO_API_KEY"),
+        };
         Ok(config)
     }
 
-    /// Load API keys from environment variables
-    fn load_env_vars(&mut self) {
-        if let Ok(key) = std::env::var("NEWS_API_KEY") {
-            self.apis.news_api_key = Some(key);
-        }
-        if let Ok(key) = std::env::var("WEATHER_API_KEY") {
-            self.apis.weather_api_key = Some(key);
-        }
-        if let Ok(key) = std::env::var("TIINGO_API_KEY") {
-            self.apis.tiingo_api_key = Some(key);
-        }
+    /// Save config to file, without the keys that came from the environment
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::config_path()?)
     }
 
-    /// Save config to file
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_path()?;
+    fn save_to(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
-        fs::write(&path, content)?;
-        Ok(())
+        // Follow a symlinked config instead of replacing the link
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        write_private(&path, &content)
+            .with_context(|| format!("Failed to save config to {:?}", path))
+    }
+
+    /// API keys to use: environment variables take precedence over the file
+    pub fn api_keys(&self) -> ApiConfig {
+        let pick = |env: &Option<String>, file: &Option<String>| {
+            [env, file]
+                .into_iter()
+                .flatten()
+                .find(|key| !key.trim().is_empty())
+                .cloned()
+        };
+        ApiConfig {
+            news_api_key: pick(&self.env_apis.news_api_key, &self.apis.news_api_key),
+            weather_api_key: pick(&self.env_apis.weather_api_key, &self.apis.weather_api_key),
+            tiingo_api_key: pick(&self.env_apis.tiingo_api_key, &self.apis.tiingo_api_key),
+        }
     }
 
     /// Check if all required API keys are present and non-blank
@@ -144,21 +176,168 @@ impl Config {
 
     /// Get the environment variable names of missing or blank API keys
     pub fn missing_api_keys(&self) -> Vec<&'static str> {
+        let keys = self.api_keys();
         [
-            ("NEWS_API_KEY", &self.apis.news_api_key),
-            ("WEATHER_API_KEY", &self.apis.weather_api_key),
-            ("TIINGO_API_KEY", &self.apis.tiingo_api_key),
+            ("NEWS_API_KEY", keys.news_api_key),
+            ("WEATHER_API_KEY", keys.weather_api_key),
+            ("TIINGO_API_KEY", keys.tiingo_api_key),
         ]
         .into_iter()
-        .filter(|(_, key)| key.as_deref().is_none_or(|k| k.trim().is_empty()))
+        .filter(|(_, key)| key.is_none())
         .map(|(name, _)| name)
         .collect()
     }
 }
 
+/// Describe a parse error by line only: TOML errors quote the line, which may hold a key
+fn parse_error(path: &Path, content: &str, error: &toml::de::Error) -> anyhow::Error {
+    let line = error
+        .span()
+        .and_then(|span| content.get(..span.start))
+        .map_or(1, |before| before.matches('\n').count() + 1);
+    anyhow!("Failed to parse {:?}, line {}", path, line)
+}
+
+/// Tighten a config file written by hand or by an earlier version, as it may hold keys.
+/// Best effort: a file the user cannot change, such as a managed one, still loads.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(metadata) = fs::metadata(path) {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Atomically write a file only its owner can read
+fn write_private(path: &Path, content: &str) -> Result<()> {
+    let temp = path.with_extension("toml.tmp");
+    // A leftover file could have wider permissions
+    let _ = fs::remove_file(&temp);
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = options.open(&temp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory for a test config, never the user's own, removed afterwards
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let name = format!("daily-update-{}-{name}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn environment_keys_are_used_but_never_saved() {
+        let dir = TempDir::new("env");
+        let path = dir.config();
+        fs::write(
+            &path,
+            "[apis]\nnews_api_key = \"file-news\"\ntiingo_api_key = \"file-tiingo\"",
+        )
+        .unwrap();
+        let config = Config::load_from(&path, |name| match name {
+            "NEWS_API_KEY" => Some("env-news".to_string()),
+            "WEATHER_API_KEY" => Some("env-weather".to_string()),
+            _ => Some(" ".to_string()),
+        })
+        .unwrap();
+
+        let keys = config.api_keys();
+        assert_eq!(keys.news_api_key.as_deref(), Some("env-news"));
+        assert_eq!(keys.weather_api_key.as_deref(), Some("env-weather"));
+        assert_eq!(keys.tiingo_api_key.as_deref(), Some("file-tiingo"));
+
+        config.save_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("env-"), "{saved}");
+        assert!(saved.contains("file-news") && saved.contains("file-tiingo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_makes_the_file_private_and_keeps_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = TempDir::new("private");
+        let link = dir.config();
+        let target = link.with_file_name("dotfiles.toml");
+        fs::write(&target, "").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        Config::default().save_to(&link).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(fs::read_to_string(&target).unwrap().contains("[general]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_makes_an_existing_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("tighten");
+        let path = dir.config();
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        Config::load_from(&path, |_| None).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn keys_do_not_appear_in_errors_or_debug_output() {
+        let dir = TempDir::new("secret");
+        let path = dir.config();
+        fs::write(&path, "[apis]\nnews_api_key = \"SECRET").unwrap();
+        let error = Config::load_from(&path, |_| None).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(message.contains("line 2"), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+
+        let mut config = Config::default();
+        config.apis.news_api_key = Some("SECRET".to_string());
+        config.env_apis.tiingo_api_key = Some("SECRET".to_string());
+        assert!(!format!("{config:?}").contains("SECRET"));
+    }
 
     #[test]
     fn empty_toml_uses_all_defaults() {

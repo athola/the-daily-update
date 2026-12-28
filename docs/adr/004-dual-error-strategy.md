@@ -11,8 +11,11 @@ where ergonomic error chaining matters more than exhaustive matching.
 ## Decision
 - **API crate**: Use `thiserror` to define domain-specific error enums (e.g.,
   `NewsApiError`, `StocksApiError`, `WeatherApiError`) so callers can pattern-match.
-- **All other crates** (data, config, app, fetch, daily-update): Use `anyhow::Result`
-  for ergonomic error propagation with `.context()`.
+  They share an `HttpError` for transport failures.
+- **data, config, daily-update**: Use `anyhow::Result` for ergonomic error propagation
+  with `.context()`.
+- **fetch, app**: Turn failures into per-panel messages (`FetchUpdate::Error`,
+  `PanelErrors`). Nothing may print while the TUI owns the terminal.
 
 ## Consequences
 ### Positive

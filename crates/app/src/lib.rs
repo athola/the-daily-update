@@ -1,21 +1,22 @@
-//! Application state and main event loop
+//! Application state
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use api::company_mapping::extract_symbols;
 use api::stocks::StocksClient;
-use chrono::{Duration, NaiveDate};
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use config::settings::{default_watchlist, Config};
 use data::db::Database;
 use data::models::{AvailableStock, NewsItem, StockData, WeatherData, WeatherSource};
-use fetch::background::{BackgroundFetcher, FetchSource, FetchUpdate};
+use fetch::background::{weather_target, BackgroundFetcher, FetchSource, FetchUpdate};
 
 const MAX_NEWS_ITEMS: usize = 10;
 const FETCH_CHANNEL_CAPACITY: usize = 32;
 /// 6 days back from today = 7 total days including today
-const MAX_DATE_HISTORY_DAYS: i64 = 6;
+const MAX_DATE_HISTORY_DAYS: u64 = 6;
+/// The API returns 10 headlines at a time, but a past day collects them from many fetches
+const MAX_PAST_NEWS_ITEMS: usize = 50;
 
 /// Application state
 pub struct App {
@@ -25,8 +26,10 @@ pub struct App {
     pub config: Config,
     /// Database connection
     db: Arc<Mutex<Database>>,
-    /// Current news items
+    /// News items shown: the latest headlines, or those of `selected_date`
     pub news: Vec<NewsItem>,
+    /// Latest headlines, kept while a past day is shown
+    latest_news: Vec<NewsItem>,
     /// Current weather data
     pub weather: Option<WeatherData>,
     /// Source of current weather data (default location or news context)
@@ -35,6 +38,8 @@ pub struct App {
     pub stocks: Vec<StockData>,
     /// User's watchlist symbols
     pub watchlist: Vec<String>,
+    /// Symbols the user removed, which headlines must not add back
+    dismissed: Vec<String>,
     /// Selected news index
     pub news_selected: usize,
     /// Currently active panel
@@ -76,6 +81,8 @@ pub struct StockBrowserState {
     pub available: Vec<AvailableStock>,
     pub selected: usize,
     pub filter: String,
+    /// Why the last save failed
+    pub error: Option<String>,
 }
 
 /// Error messages per panel
@@ -89,67 +96,50 @@ pub struct PanelErrors {
 impl App {
     /// Create a new application with the given config and database
     pub fn new(config: Config, db: Database) -> Self {
-        let db = Arc::new(Mutex::new(db));
+        let news = db.get_latest_news(MAX_NEWS_ITEMS).unwrap_or_default();
+        let (weather, weather_source) = cached_weather(&db, &news, &config);
+        let dismissed = db.get_dismissed_symbols().unwrap_or_default();
 
-        // Load initial data from database
-        // Note: lock() can fail if the mutex is poisoned (another thread panicked)
-        // We recover gracefully by using defaults if this happens
-        let (news, weather, stocks, watchlist) = match db.lock() {
-            Ok(db) => {
-                let news = db.get_news(MAX_NEWS_ITEMS).unwrap_or_default();
-                let weather = db
-                    .get_weather(&config.general.default_location)
-                    .ok()
-                    .flatten();
-                let watchlist = db.get_watchlist().unwrap_or_default();
-                let stocks = db.get_watchlist_stocks().unwrap_or_default();
-                (news, weather, stocks, watchlist)
-            }
-            Err(_) => {
-                // Mutex poisoned - use defaults
-                eprintln!("Warning: Database mutex poisoned, using default data");
-                (Vec::new(), None, Vec::new(), Vec::new())
-            }
-        };
-
-        // Initialize watchlist with configured defaults if empty
-        let watchlist = if watchlist.is_empty() {
-            let defaults = if config.general.default_watchlist.is_empty() {
-                default_watchlist()
-            } else {
-                config.general.default_watchlist.clone()
-            };
-            if let Ok(db) = db.lock() {
-                for symbol in &defaults {
-                    if let Err(e) = db.add_to_watchlist(symbol) {
-                        eprintln!("Warning: failed to add {} to watchlist: {}", symbol, e);
-                    }
+        let mut errors = PanelErrors::default();
+        let watchlist = match db.get_watchlist() {
+            // Never set up. A list the user emptied has dismissed symbols instead.
+            Ok(symbols) if symbols.is_empty() && dismissed.is_empty() => {
+                let defaults = configured_watchlist(&config);
+                if let Err(e) = db.set_watchlist(&defaults) {
+                    errors.stocks = Some(format!("Watchlist not saved: {}", e));
                 }
+                defaults
             }
-            defaults
-        } else {
-            watchlist
+            Ok(symbols) => symbols,
+            // Show the defaults, but leave the stored list alone
+            Err(e) => {
+                errors.stocks = Some(format!("Watchlist not loaded: {}", e));
+                configured_watchlist(&config)
+            }
         };
+        let stocks = db.get_watchlist_stocks().unwrap_or_default();
 
-        let fetcher = Arc::new(BackgroundFetcher::new(config.clone()));
+        let fetcher = Arc::new(BackgroundFetcher::new(&config, &stocks));
 
         Self {
             running: true,
             config,
-            db,
+            db: Arc::new(Mutex::new(db)),
+            latest_news: news.clone(),
             news,
             weather,
-            weather_source: WeatherSource::Default,
+            weather_source,
             stocks,
             watchlist,
+            dismissed,
             news_selected: 0,
             active_panel: Panel::News,
             weather_expanded: false,
             stock_browser_open: false,
             help_open: false,
-            stock_browser: StockBrowserState::new(&[]),
+            stock_browser: StockBrowserState::new(&[], &[]),
             fetching: false,
-            errors: PanelErrors::default(),
+            errors,
             fetch_rx: None,
             fetch_handle: None,
             fetcher,
@@ -158,7 +148,20 @@ impl App {
         }
     }
 
-    /// Start background fetch
+    fn db(&self) -> MutexGuard<'_, Database> {
+        // Writes are transactions, so a panic elsewhere leaves the data intact
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Refresh, unless a refresh is already running. Holding the key down must not
+    /// use up the APIs' daily request limits.
+    pub fn refresh(&mut self) {
+        if !self.fetching {
+            self.start_fetch();
+        }
+    }
+
+    /// Start background fetch, replacing any fetch in progress
     pub fn start_fetch(&mut self) {
         // Abort any in-flight fetch task
         if let Some(handle) = self.fetch_handle.take() {
@@ -166,7 +169,6 @@ impl App {
         }
 
         self.fetching = true;
-        self.errors = PanelErrors::default();
         // The full fetch below covers the whole watchlist
         self.pending_symbols.clear();
 
@@ -176,10 +178,9 @@ impl App {
         let fetcher = Arc::clone(&self.fetcher);
         let db = Arc::clone(&self.db);
         let watchlist = self.watchlist.clone();
-        let from_date = self.selected_date;
 
         self.fetch_handle = Some(tokio::spawn(async move {
-            fetcher.fetch_all(db, watchlist, from_date, tx).await;
+            fetcher.fetch_all(db, watchlist, tx).await;
         }));
     }
 
@@ -202,62 +203,73 @@ impl App {
 
     /// Process any pending fetch updates
     pub fn process_fetch_updates(&mut self) {
-        let mut should_complete = false;
+        let mut completed = false;
         let mut news_updated = false;
+        let mut stocks_updated = false;
 
-        if let Some(rx) = &mut self.fetch_rx {
-            while let Ok(update) = rx.try_recv() {
-                match update {
-                    FetchUpdate::NewsUpdated(items) => {
-                        self.news = items;
-                        self.news_selected =
-                            self.news_selected.min(self.news.len().saturating_sub(1));
-                        self.errors.news = None;
-                        news_updated = true;
+        while let Some(rx) = &mut self.fetch_rx {
+            let update = match rx.try_recv() {
+                Ok(update) => update,
+                Err(TryRecvError::Empty) => break,
+                // The task ended without completing, so nothing more will arrive
+                Err(TryRecvError::Disconnected) => FetchUpdate::Complete,
+            };
+            match update {
+                FetchUpdate::NewsUpdated(items) => {
+                    self.latest_news = items;
+                    self.errors.news = None;
+                    news_updated = true;
+                }
+                FetchUpdate::WeatherUpdated(data, source) => {
+                    self.weather = Some(data);
+                    self.weather_source = source;
+                    self.errors.weather = None;
+                }
+                FetchUpdate::StocksUpdated(stocks) => {
+                    self.stocks = stocks;
+                    self.errors.stocks = None;
+                    stocks_updated = true;
+                }
+                FetchUpdate::StocksAdded(new_stocks) => {
+                    for stock in new_stocks {
+                        self.stocks.retain(|s| s.symbol != stock.symbol);
+                        self.stocks.push(stock);
                     }
-                    FetchUpdate::WeatherUpdated(data, source) => {
-                        self.weather = Some(data);
-                        self.weather_source = source;
-                        self.errors.weather = None;
-                    }
-                    FetchUpdate::StocksUpdated(stocks) => {
-                        self.stocks = stocks;
-                        self.errors.stocks = None;
-                    }
-                    FetchUpdate::StocksAdded(new_stocks) => {
-                        for stock in new_stocks {
-                            if let Some(existing) =
-                                self.stocks.iter_mut().find(|s| s.symbol == stock.symbol)
-                            {
-                                *existing = stock;
-                            } else {
-                                self.stocks.push(stock);
-                            }
-                        }
-                        self.errors.stocks = None;
-                    }
-                    FetchUpdate::Error(source, message) => match source {
-                        FetchSource::News => self.errors.news = Some(message),
-                        FetchSource::Weather => self.errors.weather = Some(message),
-                        FetchSource::Stocks => self.errors.stocks = Some(message),
-                    },
-                    FetchUpdate::Complete => {
-                        should_complete = true;
-                    }
+                    self.errors.stocks = None;
+                    stocks_updated = true;
+                }
+                FetchUpdate::Error(source, message) => match source {
+                    FetchSource::News => self.errors.news = Some(message),
+                    FetchSource::Weather => self.errors.weather = Some(message),
+                    FetchSource::Stocks => self.errors.stocks = Some(message),
+                },
+                FetchUpdate::Complete => {
+                    completed = true;
+                    self.fetch_rx = None;
                 }
             }
         }
 
+        if stocks_updated {
+            // The API answers in its own order
+            let position = |s: &StockData| self.watchlist.iter().position(|w| *w == s.symbol);
+            self.stocks
+                .sort_by_key(|s| position(s).unwrap_or(usize::MAX));
+        }
+
         if news_updated {
+            if self.selected_date.is_none() {
+                self.news = self.latest_news.clone();
+                self.news_selected = self.news_selected.min(self.news.len().saturating_sub(1));
+            }
             let new_symbols = self.auto_populate_watchlist();
             self.pending_symbols.extend(new_symbols);
         }
 
         // Newly mentioned stocks wait for the current fetch to complete: starting
         // sooner would cancel its weather and stock updates.
-        if should_complete {
+        if completed {
             self.fetching = false;
-            self.fetch_rx = None;
             self.fetch_handle = None;
 
             let symbols = std::mem::take(&mut self.pending_symbols);
@@ -294,7 +306,7 @@ impl App {
 
     /// Open stock browser modal
     pub fn open_stock_browser(&mut self) {
-        self.stock_browser = StockBrowserState::new(&self.watchlist);
+        self.stock_browser = StockBrowserState::new(&self.watchlist, &self.dismissed);
         self.stock_browser_open = true;
     }
 
@@ -305,7 +317,7 @@ impl App {
 
     /// Save stock browser selections and close
     pub fn save_stock_browser(&mut self) {
-        // Update watchlist based on selections
+        // The browser lists the current watchlist first, in order, so this keeps its order
         let new_watchlist: Vec<String> = self
             .stock_browser
             .available
@@ -314,25 +326,17 @@ impl App {
             .map(|s| s.symbol.clone())
             .collect();
 
-        // Update database
-        if let Ok(db) = self.db.lock() {
-            // Remove all current items
-            for symbol in &self.watchlist {
-                if let Err(e) = db.remove_from_watchlist(symbol) {
-                    self.errors.stocks = Some(format!("Failed to update watchlist: {}", e));
-                    return;
-                }
+        let saved = {
+            let db = self.db();
+            db.set_watchlist(&new_watchlist)
+                .and_then(|()| db.get_dismissed_symbols())
+        };
+        match saved {
+            Ok(dismissed) => self.dismissed = dismissed,
+            Err(e) => {
+                self.stock_browser.error = Some(format!("Not saved: {}", e));
+                return;
             }
-            // Add new selections
-            for symbol in &new_watchlist {
-                if let Err(e) = db.add_to_watchlist(symbol) {
-                    self.errors.stocks = Some(format!("Failed to update watchlist: {}", e));
-                    return;
-                }
-            }
-        } else {
-            self.errors.stocks = Some("Database unavailable".to_string());
-            return;
         }
 
         self.watchlist = new_watchlist;
@@ -415,97 +419,176 @@ impl App {
         };
     }
 
-    /// Get the effective date for news filtering (today if None)
+    /// Get the date whose news is shown (today if None)
     pub fn effective_date(&self) -> NaiveDate {
-        self.selected_date
-            .unwrap_or_else(|| chrono::Utc::now().date_naive())
+        self.selected_date.unwrap_or_else(today)
     }
 
-    /// Navigate to previous day (up to `MAX_DATE_HISTORY_DAYS` back)
+    /// Show the previous day's stored news (up to `MAX_DATE_HISTORY_DAYS` back)
     pub fn date_prev(&mut self) {
-        let today = chrono::Utc::now().date_naive();
-        let min_date = today - Duration::days(MAX_DATE_HISTORY_DAYS);
-        let current = self.effective_date();
-        let new_date = current - Duration::days(1);
-
-        if new_date >= min_date {
-            self.selected_date = Some(new_date);
-            self.start_fetch();
+        let date = self.effective_date() - Days::new(1);
+        if date >= today() - Days::new(MAX_DATE_HISTORY_DAYS) {
+            self.show_date(date);
         }
     }
 
-    /// Navigate to next day (up to today)
+    /// Show the next day's news (up to today)
     pub fn date_next(&mut self) {
-        let today = chrono::Utc::now().date_naive();
-        let current = self.effective_date();
-        let new_date = current + Duration::days(1);
-
-        if new_date <= today {
-            self.selected_date = if new_date == today {
-                None
-            } else {
-                Some(new_date)
-            };
-            self.start_fetch();
+        if self.selected_date.is_some() {
+            self.show_date(self.effective_date() + Days::new(1));
         }
     }
 
-    /// Reset to today's date
+    /// Return to today's news
     pub fn date_today(&mut self) {
         if self.selected_date.is_some() {
-            self.selected_date = None;
-            self.start_fetch();
+            self.show_date(today());
         }
     }
 
-    /// Auto-add mentioned stocks to watchlist
-    /// Adds any stock mentioned in headlines that isn't already in watchlist
+    /// Show the news for a date: the latest headlines for today, stored ones for the past
+    fn show_date(&mut self, date: NaiveDate) {
+        self.news_selected = 0;
+        if date >= today() {
+            self.selected_date = None;
+            self.news = self.latest_news.clone();
+            return;
+        }
+
+        self.selected_date = Some(date);
+        let stored = self.db().get_news_between(
+            start_of_day(date),
+            start_of_day(date + Days::new(1)),
+            MAX_PAST_NEWS_ITEMS,
+        );
+        match stored {
+            Ok(news) => self.news = news,
+            Err(e) => {
+                self.news = Vec::new();
+                self.errors.news = Some(format!("News not loaded: {}", e));
+            }
+        }
+    }
+
+    /// Add stocks mentioned in the latest headlines to the watchlist, except those the
+    /// user removed. Returns the added symbols.
     pub fn auto_populate_watchlist(&mut self) -> Vec<String> {
-        let mentioned: HashSet<String> = self
-            .news
+        let mentioned: Vec<String> = self
+            .latest_news
             .iter()
             .flat_map(|news| extract_symbols(&news.headline))
             .collect();
-
-        // Add any mentioned stock not already in watchlist
-        let to_add: Vec<String> = mentioned
-            .into_iter()
-            .filter(|symbol| !self.watchlist.contains(symbol))
-            .collect();
-
-        if !to_add.is_empty() {
-            if let Ok(db) = self.db.lock() {
-                for symbol in &to_add {
-                    if let Err(e) = db.add_to_watchlist(symbol) {
-                        eprintln!("Warning: failed to add {} to watchlist: {}", symbol, e);
-                    }
-                }
+        let mut added = Vec::new();
+        for symbol in mentioned {
+            if self.watchlist.contains(&symbol)
+                || self.dismissed.contains(&symbol)
+                || added.contains(&symbol)
+            {
+                continue;
             }
-            self.watchlist.extend(to_add.clone());
+            let saved = self.db().add_to_watchlist(&symbol);
+            if let Err(e) = saved {
+                self.errors.stocks = Some(format!("{} not added to watchlist: {}", symbol, e));
+                break;
+            }
+            // An open browser would otherwise remove the symbol again on save
+            self.stock_browser.select(&symbol);
+            added.push(symbol);
         }
 
-        to_add
+        self.watchlist.extend(added.iter().cloned());
+        added
     }
 }
 
+fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+/// The moment a date begins in the local time zone
+fn start_of_day(date: NaiveDate) -> DateTime<Utc> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    // Where a clock change skips midnight, UTC midnight is close enough
+    Local
+        .from_local_datetime(&midnight)
+        .earliest()
+        .map_or_else(|| midnight.and_utc(), |start| start.to_utc())
+}
+
+/// Watchlist for a first run: the configured one, else the built-in one
+fn configured_watchlist(config: &Config) -> Vec<String> {
+    let mut symbols: Vec<String> = Vec::new();
+    for symbol in &config.general.default_watchlist {
+        let symbol = symbol.trim().to_uppercase();
+        if !symbol.is_empty() && !symbols.contains(&symbol) {
+            symbols.push(symbol);
+        }
+    }
+    if symbols.is_empty() {
+        default_watchlist()
+    } else {
+        symbols
+    }
+}
+
+/// Load the weather the last fetch stored: for the lead story, else the default location
+fn cached_weather(
+    db: &Database,
+    news: &[NewsItem],
+    config: &Config,
+) -> (Option<WeatherData>, WeatherSource) {
+    let default = config.general.default_location.as_str();
+    [
+        weather_target(news, default),
+        (default, WeatherSource::Default),
+    ]
+    .into_iter()
+    .find_map(|(location, source)| {
+        let weather = db.get_weather(location).ok().flatten()?;
+        Some((Some(weather), source))
+    })
+    .unwrap_or_default()
+}
+
 impl StockBrowserState {
-    pub fn new(watchlist: &[String]) -> Self {
-        let available = StocksClient::available_stocks()
-            .into_iter()
-            .map(|(symbol, name)| {
-                let in_watchlist = watchlist.contains(&symbol);
-                AvailableStock {
-                    symbol,
-                    name,
-                    in_watchlist,
-                }
-            })
-            .collect();
+    /// List the watchlist first, then the built-in stocks and anything removed earlier
+    pub fn new(watchlist: &[String], dismissed: &[String]) -> Self {
+        let known = StocksClient::available_stocks();
+        let mut available: Vec<AvailableStock> = Vec::new();
+
+        let symbols = watchlist
+            .iter()
+            .chain(known.iter().map(|(symbol, _)| symbol))
+            .chain(dismissed);
+        for symbol in symbols {
+            if available.iter().any(|s| s.symbol == *symbol) {
+                continue;
+            }
+            let name = known.iter().find(|(s, _)| s == symbol);
+            available.push(AvailableStock {
+                symbol: symbol.clone(),
+                name: name.map(|(_, name)| name.clone()).unwrap_or_default(),
+                in_watchlist: watchlist.contains(symbol),
+            });
+        }
 
         Self {
             available,
             selected: 0,
             filter: String::new(),
+            error: None,
+        }
+    }
+
+    /// Tick a symbol, listing it first if needed
+    fn select(&mut self, symbol: &str) {
+        match self.available.iter_mut().find(|s| s.symbol == symbol) {
+            Some(stock) => stock.in_watchlist = true,
+            None => self.available.push(AvailableStock {
+                symbol: symbol.to_string(),
+                name: String::new(),
+                in_watchlist: true,
+            }),
         }
     }
 
@@ -587,44 +670,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn configured_symbols_are_normalized() {
+        let mut config = Config::default();
+        config.general.default_watchlist = ["aapl", " MSFT ", "", "AAPL"].map(String::from).into();
+        let app = App::new(config, Database::in_memory().unwrap());
+        assert_eq!(app.watchlist, ["AAPL", "MSFT"]);
+    }
+
+    #[test]
+    fn cached_weather_is_found_by_lead_story_then_default_location() {
+        let lead = NewsItem {
+            location: Some("Boston, MA".to_string()),
+            ..create_test_news_item("Lead")
+        };
+        for (cached, expected_source) in [
+            (
+                vec!["New York,US", "Boston, MA"],
+                WeatherSource::NewsContext,
+            ),
+            (vec!["New York,US"], WeatherSource::Default),
+        ] {
+            let db = Database::in_memory().unwrap();
+            db.store_news(std::slice::from_ref(&lead)).unwrap();
+            for location in &cached {
+                db.upsert_weather(&create_test_weather_data(location))
+                    .unwrap();
+            }
+            let app = app_with_db(db);
+            assert_eq!(app.weather.unwrap().location, cached[cached.len() - 1]);
+            assert_eq!(app.weather_source, expected_source);
+        }
+    }
+
     // === Date navigation ===
 
-    #[tokio::test]
-    async fn date_prev_stops_at_history_limit() {
+    #[test]
+    fn date_navigation_stays_within_the_week() {
         let mut app = make_test_app();
-        let today = chrono::Utc::now().date_naive();
-        assert_eq!(app.effective_date(), today);
-
-        app.date_prev();
-        assert_eq!(app.selected_date, Some(today - Duration::days(1)));
+        assert_eq!(app.effective_date(), today());
+        app.date_next();
+        assert_eq!(app.selected_date, None);
 
         for _ in 0..10 {
             app.date_prev();
         }
         assert_eq!(
             app.selected_date,
-            Some(today - Duration::days(MAX_DATE_HISTORY_DAYS))
+            Some(today() - Days::new(MAX_DATE_HISTORY_DAYS))
         );
-    }
 
-    #[tokio::test]
-    async fn date_next_returns_to_today_and_stops() {
-        let mut app = make_test_app();
-        app.date_prev();
-        app.date_next();
-        assert_eq!(app.selected_date, None);
-
-        app.date_next();
-        assert_eq!(app.selected_date, None);
-    }
-
-    #[tokio::test]
-    async fn date_today_clears_selection() {
-        let mut app = make_test_app();
-        app.date_prev();
-        app.date_prev();
         app.date_today();
         assert_eq!(app.selected_date, None);
+
+        app.date_prev();
+        app.date_next();
+        assert_eq!(app.selected_date, None);
+    }
+
+    #[test]
+    fn past_days_show_stored_news_without_fetching() {
+        let db = Database::in_memory().unwrap();
+        let yesterday = NewsItem {
+            published_at: start_of_day(today()) - chrono::Duration::hours(1),
+            url: None,
+            ..create_test_news_item("Yesterday")
+        };
+        db.store_news(&[yesterday]).unwrap();
+        db.store_news(&news(&["Today"])).unwrap();
+        let mut app = app_with_db(db);
+        assert_eq!(app.news[0].headline, "Today");
+
+        app.date_prev();
+        assert_eq!(app.news.len(), 1);
+        assert_eq!(app.news[0].headline, "Yesterday");
+        assert!(!app.fetching);
+
+        // A refresh that finishes meanwhile does not replace the day on screen
+        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["Fresh"]))]);
+        assert_eq!(app.news[0].headline, "Yesterday");
+        app.date_today();
+        assert_eq!(app.news[0].headline, "Fresh");
+
+        app.date_prev();
+        app.date_prev();
+        assert!(app.news.is_empty());
     }
 
     // === News ===
@@ -745,12 +875,82 @@ mod tests {
         assert!(app.fetch_rx.is_none());
     }
 
+    #[test]
+    fn a_fetch_that_dies_stops_the_refresh_indicator() {
+        let mut app = make_test_app();
+        app.fetching = true;
+        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["a"]))]);
+        assert_eq!(app.news.len(), 1);
+
+        // The sender is gone by the next tick
+        app.process_fetch_updates();
+        assert!(!app.fetching);
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_restart_a_running_fetch() {
+        let mut app = make_test_app();
+        app.fetching = true;
+        app.refresh();
+        assert!(app.fetch_handle.is_none());
+
+        app.fetching = false;
+        app.refresh();
+        assert!(app.fetching && app.fetch_handle.is_some());
+    }
+
+    #[tokio::test]
+    async fn errors_stay_visible_until_their_panel_updates() {
+        let mut app = make_test_app();
+        app.errors.stocks = Some("Watchlist not loaded".to_string());
+        app.start_fetch();
+        assert!(app.errors.stocks.is_some());
+        deliver(&mut app, vec![FetchUpdate::StocksUpdated(Vec::new())]);
+        assert!(app.errors.stocks.is_none());
+    }
+
     // === Watchlist ===
+
+    #[tokio::test]
+    async fn an_emptied_watchlist_stays_empty_after_restart() {
+        let mut app = make_test_app();
+        app.open_stock_browser();
+        for stock in &mut app.stock_browser.available {
+            stock.in_watchlist = false;
+        }
+        app.save_stock_browser();
+        assert!(app.watchlist.is_empty());
+
+        let handle = app.fetch_handle.take().unwrap();
+        handle.await.unwrap();
+        let db = std::mem::replace(&mut *app.db.lock().unwrap(), Database::in_memory().unwrap());
+        assert!(app_with_db(db).watchlist.is_empty());
+    }
+
+    #[tokio::test]
+    async fn symbols_added_while_the_browser_is_open_survive_saving() {
+        let mut app = make_test_app();
+        app.open_stock_browser();
+        app.latest_news = news(&["Tesla and Netflix rally"]);
+        app.auto_populate_watchlist();
+        app.save_stock_browser();
+        for symbol in ["TSLA", "NFLX"] {
+            assert!(app.watchlist.contains(&symbol.to_string()), "{symbol}");
+        }
+        assert!(app.dismissed.is_empty());
+    }
+
+    #[test]
+    fn removed_symbols_can_be_picked_again() {
+        let browser = StockBrowserState::new(&["SPY".to_string()], &["NFLX".to_string()]);
+        let nflx = browser.available.iter().find(|s| s.symbol == "NFLX");
+        assert!(!nflx.unwrap().in_watchlist);
+    }
 
     #[test]
     fn mentioned_companies_join_the_watchlist_once() {
         let mut app = make_test_app();
-        app.news = news(&[
+        app.latest_news = news(&[
             "Tesla announces new factory",
             "Tesla stock surges",
             "Markets mixed today",
@@ -823,6 +1023,38 @@ mod tests {
         );
         app.stock_browser_next();
         assert_eq!(app.stock_browser.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn saving_an_unchanged_browser_keeps_unlisted_symbols_and_order() {
+        let db = Database::in_memory().unwrap();
+        for symbol in ["NFLX", "TSLA", "SPY"] {
+            db.add_to_watchlist(symbol).unwrap();
+        }
+        let mut app = app_with_db(db);
+        app.open_stock_browser();
+        app.save_stock_browser();
+        assert_eq!(app.watchlist, ["NFLX", "TSLA", "SPY"]);
+    }
+
+    #[tokio::test]
+    async fn removed_symbols_are_not_added_back_by_headlines() {
+        let mut app = make_test_app();
+        deliver(
+            &mut app,
+            vec![FetchUpdate::NewsUpdated(news(&["Tesla opens factory"]))],
+        );
+        assert!(app.watchlist.contains(&"TSLA".to_string()));
+
+        app.open_stock_browser();
+        app.stock_browser.filter = "tsla".to_string();
+        app.stock_browser_toggle();
+        app.save_stock_browser();
+        deliver(
+            &mut app,
+            vec![FetchUpdate::NewsUpdated(news(&["Tesla opens factory"]))],
+        );
+        assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
     }
 
     // === Simple state ===

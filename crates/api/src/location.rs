@@ -1,9 +1,11 @@
 //! Location extraction from news headlines and sources
 
+use crate::text_match::{find_name, without_phrases};
+
 /// Known news source headquarters locations
 ///
-/// Maps news source names (as returned by NewsAPI) to their headquarters cities.
-/// This provides more accurate location data than parsing headlines.
+/// Maps news source names (as returned by NewsAPI) to their headquarters cities,
+/// used when a story names no city.
 const SOURCE_LOCATIONS: &[(&str, &str)] = &[
     // Major US News Sources
     ("Bloomberg", "New York, NY"),
@@ -131,48 +133,32 @@ fn get_source_location(source_name: &str) -> Option<String> {
     None
 }
 
-/// Extract location from text (headline or description)
-///
-/// Returns the first matching city name, or None if no location found.
+/// Phrases in which a city name means something else
+const NOT_CITIES: &[&str] = &["washington state", "joaquin phoenix"];
+
+/// Extract the first US city named in a headline or description
 fn extract_location(text: &str) -> Option<String> {
-    let text_lower = text.to_lowercase();
+    let text = without_phrases(text, NOT_CITIES);
 
-    for (city, state) in US_CITIES {
-        if text_lower.contains(&city.to_lowercase()) {
-            return Some(format!("{}, {}", city, state));
-        }
-    }
-
-    None
+    US_CITIES
+        .iter()
+        .filter_map(|(city, state)| Some((find_name(&text, city)?, city, state)))
+        .min_by_key(|(position, ..)| *position)
+        .map(|(_, city, state)| format!("{}, {}", city, state))
 }
 
-/// Extract location from a news item using layered approach:
-/// 1. Source headquarters (most reliable)
-/// 2. City mentioned in headline
-/// 3. City mentioned in description
+/// Extract the location of a news item, from the most to the least specific clue:
+/// 1. City named in the headline
+/// 2. City named in the description
+/// 3. Source headquarters
 pub fn extract_location_from_news(
     headline: &str,
     description: Option<&str>,
     source: Option<&str>,
 ) -> Option<String> {
-    // Try source location first (most reliable)
-    if let Some(src) = source {
-        if let Some(loc) = get_source_location(src) {
-            return Some(loc);
-        }
-    }
-
-    // Try headline
-    if let Some(loc) = extract_location(headline) {
-        return Some(loc);
-    }
-
-    // Fall back to description
-    if let Some(desc) = description {
-        return extract_location(desc);
-    }
-
-    None
+    extract_location(headline)
+        .or_else(|| extract_location(description?))
+        .or_else(|| get_source_location(source?))
 }
 
 #[cfg(test)]
@@ -232,25 +218,21 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[test]
-    fn given_lowercase_city_when_extracted_then_still_matches() {
-        let headline = "Storm hits chicago area causing delays";
-        let result = extract_location(headline);
-        assert_eq!(result, Some("Chicago, IL".to_string()));
-    }
-
     // ============================================================
     // Combined Location Extraction Tests (with source priority)
     // ============================================================
 
     #[test]
-    fn given_known_source_and_city_in_headline_when_extracting_then_prefers_source() {
-        // Source location takes priority over headline city
+    fn story_city_takes_priority_over_source_headquarters() {
         let headline = "San Francisco startup raises funding";
-        let description = None;
-        let source = Some("Bloomberg");
-        let result = extract_location_from_news(headline, description, source);
-        assert_eq!(result, Some("New York, NY".to_string()));
+        assert_eq!(
+            extract_location_from_news(headline, None, Some("Bloomberg")).as_deref(),
+            Some("San Francisco, CA")
+        );
+        assert_eq!(
+            extract_location_from_news("Markets rally", None, Some("Bloomberg")).as_deref(),
+            Some("New York, NY")
+        );
     }
 
     #[test]
@@ -276,5 +258,18 @@ mod tests {
         let description = Some("The company, based in Miami, is restructuring");
         let result = extract_location_from_news(headline, description, None);
         assert_eq!(result, Some("Seattle, WA".to_string()));
+    }
+
+    #[test]
+    fn cities_match_whole_capitalised_words_in_reading_order() {
+        for (text, expected) in [
+            ("Charlottesville marks anniversary", None),
+            ("Best buffalo wings recipes", None),
+            ("Washington State beats Oregon", None),
+            ("SEATTLE storm warning", Some("Seattle, WA")),
+            ("Miami team flies to New York", Some("Miami, FL")),
+        ] {
+            assert_eq!(extract_location(text).as_deref(), expected, "{text}");
+        }
     }
 }

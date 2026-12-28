@@ -30,8 +30,13 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
 
     // Build list items
     let items: Vec<ListItem> = if app.news.is_empty() {
+        let text = if app.selected_date.is_some() {
+            "  No headlines were saved for this day."
+        } else {
+            "  No news available. Press 'r' to refresh."
+        };
         vec![ListItem::new(Line::from(vec![Span::styled(
-            "  No news available. Press 'r' to refresh.",
+            text,
             Style::default().fg(Color::DarkGray),
         )]))]
     } else {

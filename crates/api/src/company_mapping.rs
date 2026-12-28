@@ -1,7 +1,10 @@
 //! Company name to stock ticker mapping
 //!
 //! Provides a static mapping of well-known company names to their stock symbols.
-//! Uses case-insensitive matching with word boundary detection.
+//! Symbols found here join the user's watchlist, so names that are also ordinary
+//! words are listed only in a form that is clearly the company.
+
+use crate::text_match::{find_name, without_phrases};
 
 /// Static mapping of company names/keywords to stock symbols
 const COMPANY_TICKERS: &[(&str, &str)] = &[
@@ -9,11 +12,12 @@ const COMPANY_TICKERS: &[(&str, &str)] = &[
     ("apple", "AAPL"),
     ("iphone", "AAPL"),
     ("ipad", "AAPL"),
-    ("mac", "AAPL"),
+    ("macbook", "AAPL"),
+    ("imac", "AAPL"),
     ("google", "GOOGL"),
     ("alphabet", "GOOGL"),
     ("microsoft", "MSFT"),
-    ("windows", "MSFT"),
+    ("windows 11", "MSFT"),
     ("azure", "MSFT"),
     ("amazon", "AMZN"),
     ("aws", "AMZN"),
@@ -30,12 +34,13 @@ const COMPANY_TICKERS: &[(&str, &str)] = &[
     ("goldman sachs", "GS"),
     ("bank of america", "BAC"),
     ("wells fargo", "WFC"),
-    ("visa", "V"),
+    ("visa inc", "V"),
     ("mastercard", "MA"),
     ("paypal", "PYPL"),
     // Retail & Consumer
     ("walmart", "WMT"),
-    ("target", "TGT"),
+    ("target corp", "TGT"),
+    ("target stores", "TGT"),
     ("costco", "COST"),
     ("home depot", "HD"),
     ("starbucks", "SBUX"),
@@ -63,57 +68,34 @@ const COMPANY_TICKERS: &[(&str, &str)] = &[
     ("uber", "UBER"),
     ("airbnb", "ABNB"),
     ("spotify", "SPOT"),
-    ("zoom", "ZM"),
+    ("zoom video", "ZM"),
+    ("zoom communications", "ZM"),
 ];
 
-/// Extract stock symbols from a headline
-///
-/// Returns a list of unique symbols found in the headline.
-/// Returns an empty list if no companies are detected.
+/// Phrases in which a company name means something else
+const NOT_COMPANIES: &[&str] = &[
+    "amazon basin",
+    "amazon rainforest",
+    "amazon river",
+    "apple pie",
+    "big apple",
+    "intel officials",
+    "meta-analyses",
+    "meta-analysis",
+];
+
+/// Extract the unique stock symbols of companies named in a headline
 pub fn extract_symbols(headline: &str) -> Vec<String> {
-    let headline_lower = headline.to_lowercase();
+    let headline = without_phrases(headline, NOT_COMPANIES);
     let mut symbols: Vec<String> = Vec::new();
 
-    for (keyword, symbol) in COMPANY_TICKERS {
-        if contains_word(&headline_lower, keyword) && !symbols.iter().any(|s| s == symbol) {
+    for (name, symbol) in COMPANY_TICKERS {
+        if find_name(&headline, name).is_some() && !symbols.iter().any(|s| s == symbol) {
             symbols.push(symbol.to_string());
         }
     }
 
     symbols
-}
-
-/// Check if text contains a word (with word boundaries)
-/// Iterates all occurrences to avoid missing valid matches after partial ones.
-fn contains_word(text: &str, word: &str) -> bool {
-    let mut start = 0;
-    while let Some(rel_pos) = text[start..].find(word) {
-        let byte_pos = start + rel_pos;
-
-        // Check character before the match
-        let before_ok = byte_pos == 0
-            || !text[..byte_pos]
-                .chars()
-                .next_back()
-                .unwrap_or(' ')
-                .is_alphanumeric();
-
-        // Check character after the match
-        let after_byte = byte_pos + word.len();
-        let after_ok = after_byte >= text.len()
-            || !text[after_byte..]
-                .chars()
-                .next()
-                .unwrap_or(' ')
-                .is_alphanumeric();
-
-        if before_ok && after_ok {
-            return true;
-        }
-
-        start = byte_pos + word.len();
-    }
-    false
 }
 
 #[cfg(test)]
@@ -171,13 +153,38 @@ mod tests {
     }
 
     #[test]
-    fn given_partial_then_valid_occurrence_when_checked_then_matches() {
-        // "inapple" contains "apple" at non-word-boundary, but standalone "apple" should match
-        assert!(contains_word("inapple apple earnings", "apple"));
+    fn ordinary_words_are_not_companies() {
+        for headline in [
+            "Police target suspect in robbery",
+            "Police Target Suspect in Robbery",
+            "Congress debates H-1B visa rules",
+            "Trump Administration Tightens Visa Rules",
+            "Senior intel officials brief lawmakers",
+            "A meta-analysis of sleep studies",
+            "New Meta-Analysis Questions Sleep Advice",
+            "The best mac and cheese in town",
+            "The Best Mac and Cheese in Town",
+            "Storm shatters windows downtown",
+            "Fires spread in the Amazon rainforest",
+            "Apple pie wins the county fair",
+            "Schools return to zoom classes",
+        ] {
+            assert!(extract_symbols(headline).is_empty(), "{headline}");
+        }
     }
 
     #[test]
-    fn given_only_partial_match_when_checked_then_no_match() {
-        assert!(!contains_word("snapple tastes great", "apple"));
+    fn qualified_names_still_match() {
+        for (headline, symbol) in [
+            ("Target Corp. beats estimates", "TGT"),
+            ("Visa Inc. raises outlook", "V"),
+            ("Intel unveils new chips", "INTC"),
+            ("Meta unveils new glasses", "META"),
+            ("New MacBook goes on sale", "AAPL"),
+            ("Amazon expands same-day delivery", "AMZN"),
+            ("McDonald's brings back a favourite", "MCD"),
+        ] {
+            assert_eq!(extract_symbols(headline), [symbol], "{headline}");
+        }
     }
 }

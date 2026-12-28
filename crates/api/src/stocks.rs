@@ -1,29 +1,28 @@
 //! Tiingo API client for stock data
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use chrono::Utc;
-use data::models::StockData;
-use reqwest::Client;
+use data::models::{clean_text, StockData};
+use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::http::{fetch_json, http_client, HttpError};
 use crate::ApiKey;
 
 const TIINGO_IEX_BASE: &str = "https://api.tiingo.com/iex";
 const TIINGO_META_BASE: &str = "https://api.tiingo.com/tiingo/daily";
 
+/// Prices are ready before names are looked up, so names get little time
+const NAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Error)]
 pub enum StocksApiError {
-    #[error("HTTP request failed: {0}")]
-    RequestFailed(#[from] reqwest::Error),
-
-    #[error("Failed to parse response: {0}")]
-    ParseError(String),
-
-    #[error("API error: {0}")]
-    ApiError(String),
+    #[error(transparent)]
+    Http(#[from] HttpError),
 }
 
 /// Tiingo IEX response
@@ -51,66 +50,49 @@ pub struct StocksClient {
 
 impl StocksClient {
     /// Create a new Tiingo client
-    pub fn new(api_key: ApiKey) -> Result<Self, reqwest::Error> {
+    pub fn new(api_key: ApiKey) -> Result<Self, HttpError> {
         Ok(Self {
             api_key,
-            client: crate::http_client()?,
+            client: http_client()?,
             name_cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Look up the company name for a ticker, checking cache first
-    fn get_cached_name(&self, symbol: &str) -> Option<String> {
-        self.name_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(symbol).cloned())
-    }
-
-    /// Store a company name in the cache
-    fn cache_name(&self, symbol: &str, name: &str) {
-        if let Ok(mut cache) = self.name_cache.lock() {
-            cache.insert(symbol.to_string(), name.to_string());
-        }
-    }
-
-    /// Fetch company name from Tiingo meta endpoint for a single ticker
-    async fn fetch_company_name(&self, symbol: &str) -> Result<Option<String>, StocksApiError> {
-        let url = format!("{}/{}", TIINGO_META_BASE, symbol.to_lowercase());
-
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Token {}", self.api_key.as_str()))
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Ok(None);
-        }
-
-        let meta: TiingoMetaResponse = response
-            .json()
-            .await
-            .map_err(|e| StocksApiError::ParseError(e.to_string()))?;
-
-        Ok(meta.name)
-    }
-
-    /// Resolve the company name for a symbol: cache -> API -> fallback to symbol
-    async fn resolve_name(&self, symbol: &str) -> String {
-        if let Some(name) = self.get_cached_name(symbol) {
-            return name;
-        }
-
-        if let Ok(Some(name)) = self.fetch_company_name(symbol).await {
-            if !name.is_empty() {
-                self.cache_name(symbol, &name);
-                return name;
+    /// Use names saved by an earlier session instead of looking them up again
+    pub fn remember_names(&self, stocks: &[StockData]) {
+        let mut names = self.names();
+        for stock in stocks {
+            if let Some(name) = stock.name.as_ref().filter(|name| **name != stock.symbol) {
+                names.insert(stock.symbol.clone(), name.clone());
             }
         }
+    }
 
-        symbol.to_uppercase()
+    fn names(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.name_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn request(&self, url: String) -> RequestBuilder {
+        self.client
+            .get(url)
+            .header("Authorization", format!("Token {}", self.api_key.as_str()))
+    }
+
+    /// Resolve the company name for a symbol: cache, then API, then the symbol itself.
+    /// A failed lookup is cached too, so it is not repeated on every refresh.
+    async fn resolve_name(&self, symbol: &str) -> String {
+        if let Some(name) = self.names().get(symbol) {
+            return name.clone();
+        }
+
+        let url = format!("{}/{}", TIINGO_META_BASE, symbol.to_lowercase());
+        let meta: Result<TiingoMetaResponse, _> =
+            fetch_json(self.request(url).timeout(NAME_TIMEOUT)).await;
+        let name = name_or_symbol(meta.ok(), symbol);
+        self.names().insert(symbol.to_string(), name.clone());
+        name
     }
 
     /// Get available stocks for the browser
@@ -140,107 +122,109 @@ impl std::str::FromStr for StocksClient {
 }
 
 impl crate::StocksProvider for StocksClient {
-    /// Fetch stock data for multiple symbols
     async fn fetch_stocks(&self, symbols: &[String]) -> Result<Vec<StockData>, StocksApiError> {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
 
-        let tickers = symbols.join(",");
-        let url = format!("{}?tickers={}", TIINGO_IEX_BASE, tickers);
-
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Token {}", self.api_key.as_str()))
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<body unreadable: {}>", e));
-            return Err(StocksApiError::ApiError(format!(
-                "Tiingo error: {} - {}",
-                status, body
-            )));
-        }
-
-        let body: Vec<TiingoResponse> = response
-            .json()
-            .await
-            .map_err(|e| StocksApiError::ParseError(e.to_string()))?;
-
-        let now = Utc::now();
-
-        // Resolve all company names concurrently to avoid sequential N+1 API calls
-        let symbols: Vec<String> = body.iter().map(|item| item.ticker.to_uppercase()).collect();
-        let name_futures: Vec<_> = symbols.iter().map(|s| self.resolve_name(s)).collect();
-        let names = futures::future::join_all(name_futures).await;
-
-        let stocks = body
+        let request = self
+            .request(TIINGO_IEX_BASE.to_string())
+            .query(&[("tickers", symbols.join(","))]);
+        let mut stocks: Vec<StockData> = fetch_json::<Vec<TiingoResponse>>(request)
+            .await?
             .into_iter()
-            .zip(names)
-            .map(|(item, name)| {
-                let symbol = item.ticker.to_uppercase();
-                let change_percent = match (item.last_price, item.prev_close) {
-                    (Some(last), Some(prev)) if prev > 0.0 => Some(((last - prev) / prev) * 100.0),
-                    _ => None,
-                };
-                StockData {
-                    symbol,
-                    name: Some(name),
-                    price: item.last_price,
-                    change_percent,
-                    fetched_at: now,
-                }
-            })
+            .map(to_stock_data)
             .collect();
 
+        // Look names up together: one request per symbol in turn would be slow
+        let names =
+            futures::future::join_all(stocks.iter().map(|s| self.resolve_name(&s.symbol))).await;
+        for (stock, name) in stocks.iter_mut().zip(names) {
+            stock.name = Some(name);
+        }
         Ok(stocks)
     }
+}
+
+fn to_stock_data(quote: TiingoResponse) -> StockData {
+    let change_percent = match (quote.last_price, quote.prev_close) {
+        (Some(last), Some(prev)) if prev > 0.0 => Some(((last - prev) / prev) * 100.0),
+        _ => None,
+    };
+    StockData {
+        symbol: clean_text(&quote.ticker.to_uppercase()),
+        name: None,
+        price: quote.last_price,
+        change_percent,
+        fetched_at: Utc::now(),
+    }
+}
+
+fn name_or_symbol(meta: Option<TiingoMetaResponse>, symbol: &str) -> String {
+    meta.and_then(|meta| meta.name)
+        .map(|name| clean_text(&name))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| symbol.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn make_test_client() -> StocksClient {
-        "test_key".parse::<StocksClient>().unwrap()
-    }
-
-    #[test]
-    fn test_name_cache_returns_none_for_unknown() {
-        let client = make_test_client();
-        assert!(client.get_cached_name("NONEXISTENT_XYZ_999").is_none());
-    }
+    use data::test_helpers::create_test_stock_data;
 
     #[tokio::test]
-    async fn resolve_name_uses_cache_before_the_network() {
-        let client = make_test_client();
-        client.cache_name("AAPL", "Apple Inc");
-        assert_eq!(client.resolve_name("AAPL").await, "Apple Inc");
+    async fn remembered_names_need_no_request() {
+        let client: StocksClient = "test_key".parse().unwrap();
+        client.remember_names(&[
+            create_test_stock_data("AAPL"),
+            StockData {
+                name: Some("QQQ".to_string()),
+                ..create_test_stock_data("QQQ")
+            },
+        ]);
+        assert_eq!(client.resolve_name("AAPL").await, "AAPL Inc.");
+        // A fallback to the symbol is not a real name, so it is looked up again
+        assert!(!client.names().contains_key("QQQ"));
     }
 
     #[test]
-    fn test_name_cache_overwrites_existing() {
-        let client = make_test_client();
-        client.cache_name("OVERWRITE_SYM", "Old Name");
-        client.cache_name("OVERWRITE_SYM", "New Name");
+    fn missing_names_fall_back_to_the_symbol() {
+        let meta = |name: Option<&str>| {
+            Some(TiingoMetaResponse {
+                name: name.map(str::to_string),
+            })
+        };
+        assert_eq!(name_or_symbol(meta(Some("Apple Inc")), "AAPL"), "Apple Inc");
+        for missing in [None, meta(None), meta(Some("")), meta(Some("  "))] {
+            assert_eq!(name_or_symbol(missing, "AAPL"), "AAPL");
+        }
+    }
+
+    #[test]
+    fn quotes_are_converted() {
+        let change = |json: &str| {
+            let stock = to_stock_data(serde_json::from_str(json).unwrap());
+            assert_eq!(stock.symbol, "SPY");
+            stock.change_percent
+        };
         assert_eq!(
-            client.get_cached_name("OVERWRITE_SYM"),
-            Some("New Name".to_string())
+            change(r#"{"ticker": "spy", "tngoLast": 110.0, "prevClose": 100.0}"#),
+            Some(10.0)
         );
+        for json in [
+            r#"{"ticker": "SPY", "tngoLast": 110.0, "prevClose": 0.0}"#,
+            r#"{"ticker": "SPY", "tngoLast": null, "prevClose": 100.0}"#,
+            r#"{"ticker": "SPY"}"#,
+        ] {
+            assert_eq!(change(json), None);
+        }
     }
 
     #[test]
-    fn test_available_stocks_contains_major_etfs() {
+    fn browser_offers_the_major_etfs() {
         let stocks = StocksClient::available_stocks();
-        let symbols: Vec<&str> = stocks.iter().map(|(s, _)| s.as_str()).collect();
-        assert!(symbols.contains(&"SPY"));
-        assert!(symbols.contains(&"QQQ"));
-        assert!(symbols.contains(&"DIA"));
+        for etf in ["SPY", "QQQ", "DIA"] {
+            assert!(stocks.iter().any(|(symbol, _)| symbol == etf));
+        }
     }
 }

@@ -1,7 +1,7 @@
 # ADR-007: Cached Startup Data and Pruning
 
 ## Status
-Accepted (amended: staleness thresholds removed)
+Accepted (amended: staleness thresholds removed; news history kept)
 
 ## Context
 Showing nothing until the network responds makes startup feel slow and leaves the app
@@ -10,6 +10,11 @@ useless offline. Without pruning, the SQLite database could keep old news indefi
 ## Decision
 On startup, delete news older than 7 days, display whatever the database holds, then
 always start a background refresh.
+
+Each fetch adds to the stored news, replacing earlier copies of the same story, and
+startup shows the latest batch. Date navigation reads past days from this history,
+because NewsAPI's `top-headlines` endpoint has no date parameter. Weather is stored under
+the location that was requested, since the provider's name for a place can differ.
 
 An earlier version of this ADR also specified per-domain staleness thresholds
 (`CacheConfig`, `is_stale`) for skipping API calls while cached data was fresh. The
@@ -20,6 +25,8 @@ with the check in `fetch` if API quota becomes a concern.
 ### Positive
 - Instant startup, and cached data remains visible when offline
 - Bounded news retention without a background cleanup task
+- Browsing past days works offline and uses no API quota
 
 ### Negative
+- A past day shows only headlines fetched while the app was running
 - Every launch uses API quota, even when the cache is fresh
