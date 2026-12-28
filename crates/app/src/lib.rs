@@ -235,7 +235,7 @@ impl App {
                         self.stocks.retain(|s| s.symbol != stock.symbol);
                         self.stocks.push(stock);
                     }
-                    self.errors.stocks = None;
+                    // Other stocks may still be out of date, so an error stays
                     stocks_updated = true;
                 }
                 FetchUpdate::Error(source, message) => match source {
@@ -873,6 +873,20 @@ mod tests {
         app.process_fetch_updates();
         assert!(!app.fetching);
         assert!(app.fetch_rx.is_none());
+    }
+
+    #[test]
+    fn adding_a_stock_does_not_hide_a_failed_stock_refresh() {
+        let mut app = make_test_app();
+        deliver(
+            &mut app,
+            vec![
+                FetchUpdate::Error(FetchSource::Stocks, "HTTP 500".to_string()),
+                FetchUpdate::StocksAdded(vec![create_test_stock_data("TSLA")]),
+            ],
+        );
+        assert_eq!(app.stocks[0].symbol, "TSLA");
+        assert_eq!(app.errors.stocks.as_deref(), Some("HTTP 500"));
     }
 
     #[test]
