@@ -1,7 +1,7 @@
 # The Daily Update
 
 [![Built with Ratatui](https://img.shields.io/badge/Built_With-Ratatui-blue?logo=rust)](https://ratatui.rs/)
-[![Rust](https://img.shields.io/badge/Rust-1.83%2B-orange?logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 A terminal-based daily news aggregator that displays news headlines
@@ -28,7 +28,7 @@ Cargo workspace of 7 crates for modular compilation.
 
 ### Prerequisites
 
-- Rust 1.83+ (install via [rustup](https://rustup.rs/))
+- Rust 1.89+ (install via [rustup](https://rustup.rs/))
 - API keys from:
   - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day)
   - [OpenWeatherMap](https://openweathermap.org/api) (free tier: 60 requests/minute)

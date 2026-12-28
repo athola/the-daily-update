@@ -11,6 +11,7 @@
 
 ### Changed
 
+- Building needs Rust 1.89 or later, for a SQLite version without a known vulnerability
 - The weather widget always shows your default location. It used to follow the lead story.
 - Places are found with OpenWeatherMap's Geocoding API instead of its deprecated city lookup
 - News, weather and stocks are fetched at the same time
