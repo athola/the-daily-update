@@ -19,6 +19,13 @@ fn story(connector: &str, headline: &str, hours_old: i64, score: Option<u32>) ->
     NewsItem::new(story, connector, now())
 }
 
+/// Enough equal stories to show what is usual at a connector
+fn usual(connector: &str, hours_old: i64, score: u32) -> Vec<NewsItem> {
+    (0..5)
+        .map(|n| story(connector, &format!("usual {n}"), hours_old, Some(score)))
+        .collect()
+}
+
 fn config(topics: &[(&str, f64)]) -> Config {
     let mut config = Config::default();
     config.interests.topics = topics.iter().map(|(t, w)| (t.to_string(), *w)).collect();
@@ -42,11 +49,9 @@ fn for_you(items: &[NewsItem], config: &Config) -> Vec<String> {
 
 #[test]
 fn sources_of_different_size_compete_on_equal_terms() {
-    let mut items: Vec<_> = (0..5)
-        .map(|n| story("big", &format!("big {n}"), 4, Some(500)))
-        .collect();
+    let mut items = usual("big", 4, 500);
     items.push(story("big", "big hit", 4, Some(2000)));
-    items.extend((0..5).map(|n| story("small", &format!("small {n}"), 4, Some(10))));
+    items.extend(usual("small", 4, 10));
     items.push(story("small", "small hit", 4, Some(60)));
 
     let order = for_you(&items, &config(&[]));
@@ -55,9 +60,7 @@ fn sources_of_different_size_compete_on_equal_terms() {
 
 #[test]
 fn a_few_early_votes_do_not_beat_a_proven_story() {
-    let mut items: Vec<_> = (0..5)
-        .map(|n| story("site", &format!("usual {n}"), 6, Some(80)))
-        .collect();
+    let mut items = usual("site", 6, 80);
     items.push(story("site", "proven", 6, Some(800)));
     items.push(NewsItem {
         published_at: now() - Duration::minutes(3),
@@ -92,9 +95,7 @@ fn a_usual_story_has_the_usual_pace_at_any_age() {
 
 #[test]
 fn what_happened_lately_counts_more_than_the_total() {
-    let mut items: Vec<_> = (0..5)
-        .map(|n| story("site", &format!("usual {n}"), 10, Some(100)))
-        .collect();
+    let mut items = usual("site", 10, 100);
     items.push(story("site", "seen once", 10, Some(200)));
     let earlier = |engagement| {
         Some(Snapshot {
@@ -120,9 +121,7 @@ fn what_happened_lately_counts_more_than_the_total() {
 
 #[test]
 fn an_old_hit_is_popular_but_no_longer_rising() {
-    let mut items: Vec<_> = (0..5)
-        .map(|n| story("site", &format!("usual {n}"), 10, Some(100)))
-        .collect();
+    let mut items = usual("site", 10, 100);
     items.push(story("site", "today", 20, Some(1500)));
     items.push(story("site", "two days ago", 48, Some(1500)));
     let result = ranked(&items, &config(&[]), View::Latest);
@@ -134,9 +133,7 @@ fn an_old_hit_is_popular_but_no_longer_rising() {
 
 #[test]
 fn virality_moves_between_interests_and_popularity() {
-    let mut items: Vec<_> = (0..5)
-        .map(|n| story("site", &format!("usual {n}"), 4, Some(100)))
-        .collect();
+    let mut items = usual("site", 4, 100);
     items.push(story("site", "celebrity news", 4, Some(1000)));
     items.push(story("site", "rust release", 4, Some(50)));
 
@@ -205,9 +202,7 @@ fn one_story_on_two_sites_is_shown_once_and_ranks_higher() {
 
 #[test]
 fn sources_without_points_are_not_shut_out() {
-    let mut items: Vec<_> = (0..5)
-        .map(|n| story("site", &format!("usual {n}"), 4, Some(100)))
-        .collect();
+    let mut items = usual("site", 4, 100);
     items.push(story("site", "slow", 4, Some(1)));
     items.push(story("blog", "blog post", 3, None));
     let result = ranked(&items, &config(&[]), View::ForYou);

@@ -1,7 +1,7 @@
 //! Main layout composition
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -20,30 +20,24 @@ use super::weather_widget::render_weather_widget;
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
 
-    // Main vertical split: News (top), Stocks (bottom)
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage(50), // News panel
-            Constraint::Percentage(45), // Stocks panel
-            Constraint::Length(1),      // Status bar
-        ])
-        .split(area);
+    let [news, stocks, status] = Layout::vertical([
+        Constraint::Percentage(50),
+        Constraint::Percentage(45),
+        Constraint::Length(1),
+    ])
+    .areas(area);
 
-    // Render main panels
-    render_news_panel(frame, app, chunks[0]);
-    render_stocks_panel(frame, app, chunks[1]);
-    render_status_bar(frame, app, chunks[2]);
+    render_news_panel(frame, app, news);
+    render_stocks_panel(frame, app, stocks);
+    render_status_bar(frame, app, status);
 
-    // Render weather widget (floating, bottom-left of stocks area)
-    render_weather_widget(frame, app, chunks[1]);
+    // Floats over the stocks
+    render_weather_widget(frame, app, stocks);
 
-    // Render modal overlays if active
     if app.stock_browser_open {
         render_stock_browser(frame, app, area);
     }
 
-    // Help overlay
     if app.help_open {
         render_help_overlay(frame, app, area);
     }
@@ -53,7 +47,6 @@ pub fn render(frame: &mut Frame, app: &App) {
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![];
 
-    // Fetching indicator
     if app.fetching {
         spans.push(Span::styled(
             "Refreshing...",
@@ -62,7 +55,6 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::raw(" | "));
     }
 
-    // Date selector
     let date_display = match app.selected_date {
         None => "Today".to_string(),
         Some(date) => date.format("%a %b %d").to_string(),
@@ -76,7 +68,6 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     spans.push(Span::styled(" ▶", Style::default().fg(Color::DarkGray)));
     spans.push(Span::raw(" | "));
 
-    // Keybindings
     let keybinds = if app.config.general.vim_mode {
         "[h/l] Date  [j/k] Nav  [m] View  [c] Source  [r] Refresh  [?] Help  [q] Quit"
     } else {
@@ -135,6 +126,10 @@ pub(crate) fn render_panel(
         Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
     frame.render_widget(Paragraph::new(error).wrap(Wrap { trim: true }), error_area);
     content
+}
+
+pub(crate) fn format_or_na<T>(value: Option<T>, format: impl FnOnce(T) -> String) -> String {
+    value.map_or_else(|| "N/A".to_string(), format)
 }
 
 /// Calculate the area for a centered modal

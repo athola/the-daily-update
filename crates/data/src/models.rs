@@ -118,7 +118,7 @@ impl NewsItem {
 }
 
 /// Weather data from OpenWeatherMap
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WeatherData {
     pub location: String,
     pub temperature: Option<f64>,
@@ -134,7 +134,7 @@ pub struct WeatherData {
 }
 
 /// Stock/index data from Tiingo
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StockData {
     pub symbol: String,
     pub name: Option<String>,

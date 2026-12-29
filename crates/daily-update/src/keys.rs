@@ -19,7 +19,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
     } else if app.help_open {
         // Any key closes help
-        app.close_help();
+        app.toggle_help();
     } else if app.stock_browser_open {
         handle_stock_browser_key(app, key.code);
     } else {
@@ -217,6 +217,8 @@ mod tests {
 
         press(&mut app, KeyCode::Char('w'));
         assert!(app.weather_expanded);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(!app.weather_expanded);
         press(&mut app, KeyCode::Char('?'));
         assert!(app.help_open);
         press(&mut app, KeyCode::Char('q'));

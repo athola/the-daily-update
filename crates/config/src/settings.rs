@@ -220,11 +220,6 @@ impl Config {
         }
     }
 
-    /// Check if every required API key is present and well formed
-    pub fn has_api_keys(&self) -> bool {
-        self.missing_api_keys().is_empty()
-    }
-
     /// Get the environment variable names of missing, blank or malformed API keys.
     /// The news key is needed only while a NewsAPI connector is enabled.
     pub fn missing_api_keys(&self) -> Vec<&'static str> {
@@ -511,11 +506,9 @@ mod tests {
         config.apis.news_api_key = Some("a".to_string());
         config.apis.tiingo_api_key = Some("c".to_string());
         assert_eq!(config.missing_api_keys(), ["WEATHER_API_KEY"]);
-        assert!(!config.has_api_keys());
 
         config.apis.weather_api_key = Some("b".to_string());
         assert!(config.missing_api_keys().is_empty());
-        assert!(config.has_api_keys());
     }
 
     #[test]

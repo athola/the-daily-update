@@ -93,11 +93,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(command: Command) -> Self {
-        Self::start_with(command, true)
-    }
-
-    fn start_with(mut command: Command, errors_to_terminal: bool) -> Self {
+    fn start(mut command: Command, errors_to_terminal: bool) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         // Inherited by the program, it would keep the terminal open
         fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
@@ -209,7 +205,7 @@ impl Drop for Session {
 #[test]
 fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     let home = Home::new("run");
-    let mut session = Session::start(home.command(Some("key")));
+    let mut session = Session::start(home.command(Some("key")), true);
     session.wait_for("Welcome to The Daily Update!");
     // Accept every default
     session.type_text("\n\n\n");
@@ -224,7 +220,7 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
 
     // Set up now, so it starts at once. Being asked to stop is a normal exit.
     for signal in [Signal::TERM, Signal::HUP] {
-        let mut session = Session::start(home.command(Some("key")));
+        let mut session = Session::start(home.command(Some("key")), true);
         session.wait_for("STOCKS");
         session.signal(signal);
         assert!(session.wait_for_exit().success(), "{signal:?}");
@@ -238,7 +234,7 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
 fn closing_the_terminal_ends_the_program() {
     let home = Home::new("close");
     for errors_to_terminal in [true, false] {
-        let mut session = Session::start_with(home.command(Some("key")), errors_to_terminal);
+        let mut session = Session::start(home.command(Some("key")), errors_to_terminal);
         if errors_to_terminal {
             session.wait_for("Welcome to The Daily Update!");
             session.type_text("\n\n\n");

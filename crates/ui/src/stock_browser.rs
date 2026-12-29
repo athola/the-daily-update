@@ -1,7 +1,7 @@
 //! Stock browser modal
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
@@ -14,34 +14,22 @@ use super::layout::{centered_rect, render_panel};
 
 /// Render the stock browser modal
 pub fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
-    // Calculate modal area (50% width, 60% height)
     let modal_area = centered_rect(50, 60, area);
-
-    // Clear the background
     frame.render_widget(Clear, modal_area);
 
     let title = vec![Span::raw(" Edit Watchlist ")];
     let error = app.stock_browser.error.as_deref();
     let inner = render_panel(frame, modal_area, title, error, true);
 
-    // Split into sections: filter input (top), list (middle), help (bottom)
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Filter input area
-            Constraint::Min(5),    // Stock list
-            Constraint::Length(2), // Help text
-        ])
-        .split(inner);
-
-    // Render filter input
-    render_filter_input(frame, app, chunks[0]);
-
-    // Render stock list
-    render_stock_list(frame, app, chunks[1]);
-
-    // Render help text
-    render_help(frame, chunks[2]);
+    let [filter, list, help] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(5),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
+    render_filter_input(frame, app, filter);
+    render_stock_list(frame, app, list);
+    render_help(frame, help);
 }
 
 /// Render the filter input box
@@ -84,14 +72,12 @@ fn render_stock_list(frame: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = filtered_stocks
         .iter()
         .map(|stock| {
-            // Determine checkbox and colors
             let (checkbox, checkbox_color) = if stock.in_watchlist {
                 ("[x]", Color::Green)
             } else {
                 ("[ ]", Color::DarkGray)
             };
 
-            // Build the line with checkbox, symbol, and name
             let line = Line::from(vec![
                 Span::styled(checkbox, Style::default().fg(checkbox_color)),
                 Span::raw(" "),

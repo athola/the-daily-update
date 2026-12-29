@@ -14,13 +14,10 @@ use super::layout::centered_rect;
 
 /// Render the help overlay
 pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
-    // Calculate modal area (60% width, almost the full height)
+    // Almost the full height
     let modal_area = centered_rect(60, 96, area);
-
-    // Clear the background
     frame.render_widget(Clear, modal_area);
 
-    // Main modal block
     let block = Block::default()
         .title(Span::styled(
             " Help - The Daily Update ",

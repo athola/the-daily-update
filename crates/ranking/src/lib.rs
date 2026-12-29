@@ -180,8 +180,6 @@ struct Candidate {
     /// Orders the places kept for discovery, and the rising view
     popular: f64,
     words: HashSet<String>,
-    /// The reader's projects that it concerns
-    projects: Vec<String>,
     /// The closest match among the headlines already placed
     repetition: f64,
 }
@@ -200,7 +198,7 @@ pub fn rank(
     let shown = items.iter().filter(|item| !profile.interests.mutes(item));
     let mut candidates: Vec<Candidate> = same_story::group(shown)
         .into_iter()
-        .map(|copies| candidate(&copies, profile, &usual, now))
+        .map(|copies| candidate(&copies, profile, view, &usual, now))
         .collect();
 
     // Later steps keep this order among equals, so the list never flickers
@@ -215,9 +213,6 @@ pub fn rank(
         View::Rising => candidates.sort_by(|a, b| b.popular.total_cmp(&a.popular)),
         View::ForYou => return place(candidates, profile, profile.explore, limit),
         View::Projects => {
-            for candidate in &mut candidates {
-                candidate.ranked.projects = std::mem::take(&mut candidate.projects);
-            }
             candidates.retain(|c| !c.ranked.projects.is_empty());
             // A place for something else would not fit in here
             return place(candidates, profile, 0.0, limit);
@@ -230,6 +225,7 @@ pub fn rank(
 fn candidate(
     copies: &[&NewsItem],
     profile: &Profile,
+    view: View,
     usual: &UsualPace,
     now: DateTime<Utc>,
 ) -> Candidate {
@@ -260,9 +256,7 @@ fn candidate(
     let weight = copies
         .iter()
         .filter_map(|item| profile.weights.get(&item.connector).copied())
-        .fold(None, |max: Option<f64>, weight| {
-            Some(max.map_or(weight, |max| max.max(weight)))
-        })
+        .reduce(f64::max)
         .unwrap_or(1.0);
 
     let scale = weight * freshness;
@@ -277,16 +271,17 @@ fn candidate(
         score: scale * blend,
         popular: scale * level,
         words: words(&item.headline),
-        projects: profile.projects.in_story(copies),
         repetition: 0.0,
         ranked: Ranked {
             also_on,
             topics: interest.topics,
-            projects: Vec::new(),
+            projects: match view {
+                View::Projects => profile.projects.in_story(copies),
+                _ => Vec::new(),
+            },
             pace: popularity.pace,
             rising: popularity.rising,
-            discovery: false,
-            item,
+            ..Ranked::from(item)
         },
     }
 }

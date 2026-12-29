@@ -42,7 +42,6 @@ async fn run() -> Result<()> {
         eprintln!("Warning: no log will be kept: {e:#}");
     }
 
-    // Load or create configuration
     let first_run = !Config::config_path()?.exists();
     let mut config = Config::load()?;
     if !config.unknown_keys.is_empty() {
@@ -54,33 +53,28 @@ async fn run() -> Result<()> {
     }
 
     // Run setup on first launch, and whenever a key is missing or malformed
-    if first_run || !config.has_api_keys() {
+    if first_run || !config.missing_api_keys().is_empty() {
         display_banner();
         run_setup_wizard(&mut config)?;
     }
 
-    // Check if we have API keys after setup
-    if !config.has_api_keys() {
+    let missing = config.missing_api_keys();
+    if !missing.is_empty() {
         eprintln!("Error: Missing or invalid API keys. Please set environment variables:");
-        for key in config.missing_api_keys() {
+        for key in missing {
             eprintln!("  export {}=\"your-key\"", key);
         }
         std::process::exit(1);
     }
 
-    // Initialize database
     let db_path = Config::database_path()?;
     let db = Database::open(&db_path)?;
 
-    // Prune stale data on startup
     if let Err(e) = db.prune_news_older_than_days(app::NEWS_HISTORY_DAYS) {
         log::warn!("Old news not deleted: {e}");
     }
 
-    // Create application state
     let mut app = App::new(config, db);
-
-    // Start initial background fetch
     app.start_fetch();
 
     // `try_init` also makes panics restore the terminal before printing
@@ -111,13 +105,10 @@ fn watch_for_panics() {
 }
 
 async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
-    let terminated = Terminated::watch();
+    let terminated = watch_for_termination();
 
     while app.is_running() {
-        // Process any pending fetch updates
         app.process_fetch_updates();
-
-        // Draw UI
         terminal.draw(|frame| ui::layout::render(frame, app))?;
 
         // Handle input with timeout for async updates
@@ -131,7 +122,7 @@ async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             bail!("Stopped because a background task crashed");
         }
         // Leave normally when asked to stop, so the terminal is restored
-        if terminated.is_requested() {
+        if terminated.load(Ordering::Relaxed) {
             app.quit();
         }
     }
@@ -139,45 +130,37 @@ async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Notices when the process is asked to stop or its terminal closes
-struct Terminated(Arc<AtomicBool>);
+/// Set when the process is asked to stop or its terminal closes
+#[cfg(unix)]
+fn watch_for_termination() -> Arc<AtomicBool> {
+    use tokio::signal::unix::{signal, SignalKind};
 
-impl Terminated {
-    #[cfg(unix)]
-    fn watch() -> Self {
-        use tokio::signal::unix::{signal, SignalKind};
+    let requested = Arc::new(AtomicBool::new(false));
+    // Registered here, so no signal is missed once the interface is on screen
+    let (Ok(mut terminate), Ok(mut hangup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return requested;
+    };
+    let request = Arc::clone(&requested);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        request.store(true, Ordering::Relaxed);
 
-        let requested = Arc::new(AtomicBool::new(false));
-        // Registered here, so no signal is missed once the interface is on screen
-        let (Ok(mut terminate), Ok(mut hangup)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return Self(requested);
-        };
-        let request = Arc::clone(&requested);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = hangup.recv() => {}
-            }
-            request.store(true, Ordering::Relaxed);
+        // Once the terminal is gone, `event::poll` never returns and the main loop
+        // cannot leave by itself
+        tokio::time::sleep(EXIT_GRACE).await;
+        let _ = ratatui::try_restore();
+        std::process::exit(1);
+    });
+    requested
+}
 
-            // Once the terminal is gone, `event::poll` never returns and the main loop
-            // cannot leave by itself
-            tokio::time::sleep(EXIT_GRACE).await;
-            let _ = ratatui::try_restore();
-            std::process::exit(1);
-        });
-        Self(requested)
-    }
-
-    #[cfg(not(unix))]
-    fn watch() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
-    }
-
-    fn is_requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
+#[cfg(not(unix))]
+fn watch_for_termination() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
 }

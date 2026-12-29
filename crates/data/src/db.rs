@@ -235,20 +235,13 @@ impl Database {
             .query_row(
                 params![item.connector, item.id, latest.to_rfc3339()],
                 |row| {
-                    Ok(engagement(row.get(1)?, row.get(2)?)
-                        .map(|engagement| (row.get(0), engagement)))
+                    let at = parse_datetime(row.get(0)?);
+                    let engagement = engagement(row.get(1)?, row.get(2)?);
+                    Ok(engagement.map(|engagement| Snapshot { at, engagement }))
                 },
             )
-            .optional()?
-            .flatten();
-        snapshot
-            .map(|(at, engagement)| {
-                Ok(Snapshot {
-                    at: parse_datetime(at?),
-                    engagement,
-                })
-            })
-            .transpose()
+            .optional()?;
+        Ok(snapshot.flatten())
     }
 
     /// Atomically store one connector's batch, replacing its earlier copies of the same
@@ -468,15 +461,10 @@ impl Database {
 
     /// Add symbol to watchlist
     pub fn add_to_watchlist(&self, symbol: &str) -> Result<()> {
-        let max_order: i32 = self.conn.query_row(
-            "SELECT COALESCE(MAX(display_order), -1) FROM watchlist",
-            [],
-            |row| row.get(0),
-        )?;
-
         self.conn.execute(
-            "INSERT OR IGNORE INTO watchlist (symbol, display_order) VALUES (?1, ?2)",
-            params![symbol, max_order + 1],
+            "INSERT OR IGNORE INTO watchlist (symbol, display_order)
+             SELECT ?1, COALESCE(MAX(display_order), -1) + 1 FROM watchlist",
+            [symbol],
         )?;
         Ok(())
     }
@@ -595,13 +583,7 @@ mod tests {
         };
         db.store_news(std::slice::from_ref(&item)).unwrap();
 
-        let stored = &db.get_latest_news().unwrap()[0];
-        assert_eq!(stored.headline, item.headline);
-        assert_eq!(stored.source, item.source);
-        assert_eq!(stored.url, item.url);
-        assert_eq!(stored.location, item.location);
-        assert_eq!(stored.published_at, item.published_at);
-        assert_eq!(stored.fetched_at, item.fetched_at);
+        assert_eq!(db.get_latest_news().unwrap(), [item]);
     }
 
     #[test]
@@ -960,17 +942,7 @@ mod tests {
         };
         db.upsert_weather(&data).unwrap();
 
-        let stored = db.get_weather("San Francisco").unwrap().unwrap();
-        assert_eq!(stored.location, data.location);
-        assert_eq!(stored.temperature, data.temperature);
-        assert_eq!(stored.condition, data.condition);
-        assert_eq!(stored.humidity, data.humidity);
-        assert_eq!(stored.wind_speed, data.wind_speed);
-        assert_eq!(stored.alert_title, data.alert_title);
-        assert_eq!(stored.alert_description, data.alert_description);
-        assert_eq!(stored.alert_severity, data.alert_severity);
-        assert_eq!(stored.alerts_unavailable, data.alerts_unavailable);
-        assert_eq!(stored.fetched_at, data.fetched_at);
+        assert_eq!(db.get_weather("San Francisco").unwrap(), Some(data));
     }
 
     #[test]
@@ -1005,12 +977,7 @@ mod tests {
         db.add_to_watchlist("TSLA").unwrap();
         db.upsert_stock(&data).unwrap();
 
-        let stored = &db.get_watchlist_stocks().unwrap()[0];
-        assert_eq!(stored.symbol, data.symbol);
-        assert_eq!(stored.name, data.name);
-        assert_eq!(stored.price, data.price);
-        assert_eq!(stored.change_percent, data.change_percent);
-        assert_eq!(stored.fetched_at, data.fetched_at);
+        assert_eq!(db.get_watchlist_stocks().unwrap(), [data]);
     }
 
     #[test]

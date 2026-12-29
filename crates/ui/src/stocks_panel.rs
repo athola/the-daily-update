@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use super::layout::render_panel;
+use super::layout::{format_or_na, render_panel};
 use super::relative_time::format_relative_time;
 use app::{App, Panel};
 use data::models::StockData;
@@ -19,7 +19,6 @@ const MAX_STOCK_CARDS: usize = 6;
 pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
     let is_active = app.active_panel == Panel::Stocks;
 
-    // Build title with status
     let mut title_parts = vec![Span::raw(" STOCKS ")];
 
     if let Some(first_stock) = app.stocks.first() {
@@ -70,10 +69,7 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Render a single stock card
 fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
-    let price = stock
-        .price
-        .map(|p| format!("{:.2}", p))
-        .unwrap_or_else(|| "N/A".to_string());
+    let price = format_or_na(stock.price, |p| format!("{:.2}", p));
 
     let (change_str, change_color, arrow) = match stock.change_percent {
         Some(pct) if pct > 0.0 => (format!("+{:.2}%", pct), Color::Green, "▲"),

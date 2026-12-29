@@ -142,37 +142,20 @@ impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
         tx: mpsc::Sender<FetchUpdate>,
     ) {
         match request {
-            FetchRequest::All(watchlist) => self.fetch_all(db, watchlist, tx).await,
-            FetchRequest::Stocks(symbols) => self.fetch_stocks_only(symbols, db, tx).await,
+            FetchRequest::All(watchlist) => {
+                tokio::join!(
+                    join_all(self.connectors.iter().map(|c| fetch_connector(c, &db, &tx))),
+                    self.fetch_projects(&db, &tx),
+                    self.fetch_weather(&db, &tx),
+                    self.fetch_stocks(&watchlist, FetchUpdate::StocksUpdated, &db, &tx),
+                );
+            }
+            // Sent as added, so the interface merges them with the stocks it shows
+            FetchRequest::Stocks(symbols) => {
+                self.fetch_stocks(&symbols, FetchUpdate::StocksAdded, &db, &tx)
+                    .await;
+            }
         }
-    }
-
-    /// Fetch everything concurrently, sending updates through the channel
-    async fn fetch_all(
-        &self,
-        db: SharedDatabase,
-        watchlist: Vec<String>,
-        tx: mpsc::Sender<FetchUpdate>,
-    ) {
-        tokio::join!(
-            join_all(self.connectors.iter().map(|c| fetch_connector(c, &db, &tx))),
-            self.fetch_projects(&db, &tx),
-            self.fetch_weather(&db, &tx),
-            self.fetch_stocks(&watchlist, FetchUpdate::StocksUpdated, &db, &tx),
-        );
-        let _ = tx.send(FetchUpdate::Complete).await;
-    }
-
-    /// Fetch stocks only for specific symbols (used after auto-populate adds new stocks)
-    /// Sends `StocksAdded` instead of `StocksUpdated` so the UI merges rather than replaces.
-    async fn fetch_stocks_only(
-        &self,
-        symbols: Vec<String>,
-        db: SharedDatabase,
-        tx: mpsc::Sender<FetchUpdate>,
-    ) {
-        self.fetch_stocks(&symbols, FetchUpdate::StocksAdded, &db, &tx)
-            .await;
         let _ = tx.send(FetchUpdate::Complete).await;
     }
 
@@ -447,8 +430,8 @@ mod tests {
         watchlist: &[&str],
     ) -> Vec<FetchUpdate> {
         let (tx, mut rx) = mpsc::channel(32);
-        let watchlist = watchlist.iter().map(|s| s.to_string()).collect();
-        fetcher.fetch_all(Arc::clone(db), watchlist, tx).await;
+        let request = FetchRequest::All(watchlist.iter().map(|s| s.to_string()).collect());
+        fetcher.run(request, Arc::clone(db), tx).await;
         let mut updates = Vec::new();
         while let Some(update) = rx.recv().await {
             updates.push(update);
@@ -528,7 +511,7 @@ mod tests {
     async fn added_stocks_are_merged_and_nothing_else_is_fetched() {
         let (tx, mut rx) = mpsc::channel(32);
         fetcher(Fake::default)
-            .fetch_stocks_only(vec!["TSLA".to_string()], database(), tx)
+            .run(FetchRequest::Stocks(vec!["TSLA".into()]), database(), tx)
             .await;
         match rx.recv().await {
             Some(FetchUpdate::StocksAdded(stocks)) => assert_eq!(stocks[0].symbol, "TSLA"),

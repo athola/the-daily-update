@@ -253,7 +253,6 @@ impl App {
 
     /// Start background fetch, replacing any fetch in progress
     pub fn start_fetch(&mut self) {
-        // Abort any in-flight fetch task
         if let Some(handle) = self.fetch_handle.take() {
             handle.abort();
         }
@@ -430,11 +429,6 @@ impl App {
         self.help_open = !self.help_open;
     }
 
-    /// Close help overlay
-    pub fn close_help(&mut self) {
-        self.help_open = false;
-    }
-
     /// Open stock browser modal
     pub fn open_stock_browser(&mut self) {
         self.stock_browser = StockBrowserState::new(&self.watchlist, &self.dismissed);
@@ -482,7 +476,6 @@ impl App {
         self.stocks.retain(|s| self.watchlist.contains(&s.symbol));
         self.stock_browser_open = false;
 
-        // Trigger refresh to get new stock data
         self.start_fetch();
     }
 
@@ -571,37 +564,23 @@ impl App {
 
     /// Navigate news selection
     pub fn news_next(&mut self) {
-        if !self.news.is_empty() {
-            self.news_selected = (self.news_selected + 1) % self.news.len();
-        }
+        self.news_selected = (self.news_selected + 1) % self.news.len().max(1);
     }
 
     pub fn news_prev(&mut self) {
-        if !self.news.is_empty() {
-            self.news_selected = self
-                .news_selected
-                .checked_sub(1)
-                .unwrap_or(self.news.len() - 1);
-        }
+        let len = self.news.len().max(1);
+        self.news_selected = (self.news_selected + len - 1) % len;
     }
 
     /// Navigate stock browser
     pub fn stock_browser_next(&mut self) {
-        let filtered_len = self.stock_browser.filtered_stocks().len();
-        if filtered_len > 0 {
-            self.stock_browser.selected = (self.stock_browser.selected + 1) % filtered_len;
-        }
+        let len = self.stock_browser.filtered_stocks().len().max(1);
+        self.stock_browser.selected = (self.stock_browser.selected + 1) % len;
     }
 
     pub fn stock_browser_prev(&mut self) {
-        let filtered_len = self.stock_browser.filtered_stocks().len();
-        if filtered_len > 0 {
-            self.stock_browser.selected = self
-                .stock_browser
-                .selected
-                .checked_sub(1)
-                .unwrap_or(filtered_len - 1);
-        }
+        let len = self.stock_browser.filtered_stocks().len().max(1);
+        self.stock_browser.selected = (self.stock_browser.selected + len - 1) % len;
     }
 
     /// Type a character into the stock browser filter
@@ -908,7 +887,7 @@ mod tests {
             let app = App::new(config, Database::in_memory().unwrap());
 
             assert_eq!(app.watchlist, expected);
-            assert_eq!(app.db.lock().unwrap().get_watchlist().unwrap(), expected);
+            assert_eq!(app.db().get_watchlist().unwrap(), expected);
         }
     }
 
@@ -1085,7 +1064,7 @@ mod tests {
     #[test]
     fn a_day_that_fails_to_load_keeps_its_own_error() {
         let mut app = make_test_app();
-        let execute = |app: &App, sql: &str| app.db.lock().unwrap().execute_batch(sql).unwrap();
+        let execute = |app: &App, sql: &str| app.db().execute_batch(sql).unwrap();
         execute(&app, "ALTER TABLE news RENAME TO hidden");
         app.date_prev();
         assert!(app
@@ -1496,18 +1475,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_does_not_restart_a_running_fetch() {
-        let mut app = make_test_app();
-        app.fetching = true;
-        app.refresh();
-        assert!(app.fetch_handle.is_none());
-
-        app.fetching = false;
-        app.refresh();
-        assert!(app.fetching && app.fetch_handle.is_some());
-    }
-
-    #[tokio::test]
     async fn errors_stay_visible_until_their_panel_updates() {
         let mut app = make_test_app();
         let error = || Some("failed".to_string());
@@ -1583,7 +1550,7 @@ mod tests {
         let error = app.stock_browser.error.as_deref().unwrap();
         assert!(error.contains("could not be read"), "{error}");
 
-        let db = app.db.lock().unwrap();
+        let db = app.db();
         db.execute_batch("UPDATE watchlist SET symbol = 'TSLA' WHERE symbol = x'FF'")
             .unwrap();
         assert_eq!(db.get_watchlist().unwrap(), ["NFLX", "TSLA"]);
@@ -1596,17 +1563,13 @@ mod tests {
             .unwrap();
         let app = app_with_db(db);
         assert!(app.errors.watchlist.is_some());
-        assert!(app.db.lock().unwrap().get_watchlist().unwrap().is_empty());
+        assert!(app.db().get_watchlist().unwrap().is_empty());
     }
 
     #[test]
     fn a_headline_stock_that_cannot_be_saved_is_reported() {
         let mut app = make_test_app();
-        app.db
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TABLE watchlist")
-            .unwrap();
+        app.db().execute_batch("DROP TABLE watchlist").unwrap();
         deliver(&mut app, vec![newsapi(news(&["Tesla rallies"]))]);
         let error = app.errors.stocks_panel().unwrap();
         assert!(error.starts_with("TSLA not added"), "{error}");
@@ -1625,13 +1588,9 @@ mod tests {
         assert_eq!(app.watchlist, ["SPY"]);
 
         app.open_stock_browser();
-        let listed = |symbol| {
-            app.stock_browser
-                .available
-                .iter()
-                .any(|s| s.symbol == symbol)
-        };
-        assert!(listed("NFLX"));
+        let mut available = app.stock_browser.available.iter();
+        let nflx = available.find(|s| s.symbol == "NFLX");
+        assert!(!nflx.unwrap().in_watchlist);
     }
 
     #[tokio::test]
@@ -1657,9 +1616,7 @@ mod tests {
     #[test]
     fn a_failed_save_keeps_the_stock_browser_open_and_the_watchlist_unchanged() {
         let mut app = make_test_app();
-        app.db
-            .lock()
-            .unwrap()
+        app.db()
             .execute_batch(
                 "CREATE TRIGGER full BEFORE INSERT ON watchlist
                  BEGIN SELECT RAISE(ABORT, 'disk full'); END",
@@ -1673,10 +1630,7 @@ mod tests {
         let error = app.stock_browser.error.as_deref().unwrap();
         assert!(error.contains("disk full"), "{error}");
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
-        assert_eq!(
-            app.db.lock().unwrap().get_watchlist().unwrap(),
-            app.watchlist
-        );
+        assert_eq!(app.db().get_watchlist().unwrap(), app.watchlist);
         assert!(!app.fetching);
     }
 
@@ -1692,7 +1646,7 @@ mod tests {
 
         let handle = app.fetch_handle.take().unwrap();
         handle.await.unwrap();
-        let db = std::mem::replace(&mut *app.db.lock().unwrap(), Database::in_memory().unwrap());
+        let db = std::mem::replace(&mut *app.db(), Database::in_memory().unwrap());
         assert!(app_with_db(db).watchlist.is_empty());
     }
 
@@ -1710,13 +1664,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_symbols_can_be_picked_again() {
-        let browser = StockBrowserState::new(&["SPY".to_string()], &["NFLX".to_string()]);
-        let nflx = browser.available.iter().find(|s| s.symbol == "NFLX");
-        assert!(!nflx.unwrap().in_watchlist);
-    }
-
-    #[test]
     fn mentioned_companies_join_the_watchlist_once() {
         let mut app = make_test_app();
         app.latest_news = news(&[
@@ -1727,10 +1674,7 @@ mod tests {
 
         assert_eq!(app.auto_populate_watchlist(), ["TSLA"]);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "TSLA"]);
-        assert_eq!(
-            app.db.lock().unwrap().get_watchlist().unwrap(),
-            app.watchlist
-        );
+        assert_eq!(app.db().get_watchlist().unwrap(), app.watchlist);
         assert!(app.auto_populate_watchlist().is_empty());
     }
 
@@ -1746,10 +1690,7 @@ mod tests {
 
         assert!(!app.stock_browser_open);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "AAPL"]);
-        assert_eq!(
-            app.db.lock().unwrap().get_watchlist().unwrap(),
-            app.watchlist
-        );
+        assert_eq!(app.db().get_watchlist().unwrap(), app.watchlist);
     }
 
     #[test]
@@ -1818,24 +1759,5 @@ mod tests {
         app.save_stock_browser();
         deliver(&mut app, vec![newsapi(news(&["Tesla opens factory"]))]);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
-    }
-
-    // === Simple state ===
-
-    #[test]
-    fn toggles_and_quit() {
-        let mut app = make_test_app();
-        app.toggle_weather();
-        assert!(app.weather_expanded);
-        app.toggle_weather();
-        assert!(!app.weather_expanded);
-
-        app.next_panel();
-        assert_eq!(app.active_panel, Panel::Stocks);
-        app.next_panel();
-        assert_eq!(app.active_panel, Panel::News);
-
-        app.quit();
-        assert!(!app.is_running());
     }
 }

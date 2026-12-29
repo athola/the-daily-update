@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use super::layout::render_panel;
+use super::layout::{format_or_na, render_panel};
 use super::relative_time::format_relative_time;
 use app::App;
 use data::models::WeatherData;
@@ -204,10 +204,6 @@ fn story_line<'a>(location: &'a str, weather: Option<&'a Result<WeatherData, Str
         }
     }
     Line::from(spans)
-}
-
-fn format_or_na<T>(value: Option<T>, format: impl FnOnce(T) -> String) -> String {
-    value.map_or_else(|| "N/A".to_string(), format)
 }
 
 /// Get weather icon based on condition

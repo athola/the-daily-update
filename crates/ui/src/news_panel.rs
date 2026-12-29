@@ -20,7 +20,6 @@ const MIN_HEIGHT_FOR_REASONS: u16 = 4;
 pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
     let is_active = app.active_panel == Panel::News;
 
-    // Build title with status
     let mut title_parts = vec![
         Span::raw(" NEWS "),
         Span::styled(order(app), Style::default().fg(Color::DarkGray)),
@@ -48,7 +47,6 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    // Build list items
     let items: Vec<ListItem> = if app.news.is_empty() {
         let text = if app.errors.past_news.is_some() {
             "  The headlines for this day could not be loaded."
@@ -61,10 +59,8 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             "  No news available. Press 'r' to refresh."
         };
-        vec![ListItem::new(Line::from(vec![Span::styled(
-            text,
-            Style::default().fg(Color::DarkGray),
-        )]))]
+        let quiet = Style::default().fg(Color::DarkGray);
+        vec![ListItem::new(Line::styled(text, quiet))]
     } else {
         app.news
             .iter()

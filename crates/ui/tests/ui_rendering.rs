@@ -97,6 +97,7 @@ fn dashboard_shows_all_panels() {
             "SPY",
             "450.25",
             "+1.50% ▲",
+            "SPY Inc.",
             "AAPL",
             "175.50",
             "-0.75% ▼",
@@ -313,28 +314,6 @@ fn expanded_weather_shows_details_and_alert() {
 // ── Modals ──
 
 #[test]
-fn help_overlay_lists_every_section() {
-    let mut app = empty_app();
-    app.help_open = true;
-    assert_shows(
-        &render(&app),
-        &[
-            "Help - The Daily Update",
-            "Navigation",
-            "Switch panels",
-            "News",
-            "Jump to today",
-            "Actions",
-            "Refresh all data",
-            "Toggle weather panel",
-            "Open stock browser",
-            "Quit application",
-            "Press any key to close",
-        ],
-    );
-}
-
-#[test]
 fn stock_browser_shows_list_filter_and_help() {
     let mut app = empty_app();
     app.open_stock_browser();
@@ -404,6 +383,15 @@ fn help_fits_a_standard_terminal() {
     assert_shows(
         &render_sized(&app, 80, 24),
         &[
+            "Help - The Daily Update",
+            "Navigation",
+            "Switch panels",
+            "Jump to today",
+            "News",
+            "Actions",
+            "Refresh all data",
+            "Toggle weather panel",
+            "Open stock browser",
             "Quit application",
             "Show this help",
             "More interests / popularity",
@@ -437,13 +425,6 @@ fn stocks_beyond_the_visible_cards_are_counted() {
     let mut app = empty_app();
     app.stocks = (0..8).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
     assert_shows(&render(&app), &["+2 more"]);
-}
-
-#[test]
-fn stock_cards_show_the_company_name() {
-    let mut app = empty_app();
-    app.stocks = vec![stock("SPY", 1.0, 0.0)];
-    assert_shows(&render(&app), &["SPY Inc."]);
 }
 
 #[test]
