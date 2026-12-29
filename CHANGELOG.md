@@ -4,6 +4,10 @@
 
 ### Added
 
+- Stories from Hacker News and Lobsters, and from any RSS, Atom or JSON feed, local command
+  or MCP server, set up as `[[connectors]]` in the config file
+- News ordered by your interests and by how fast stories take off, with keys to change the
+  view, the source and the balance. The selected story says why it is there.
 - Company names for any stock, looked up from Tiingo
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations
@@ -12,6 +16,10 @@
 
 ### Changed
 
+- `NEWS_API_KEY` is needed only while the NewsAPI connector is enabled. The setup wizard
+  offers to turn it off.
+- Without `[[connectors]]` in the config file, news comes from NewsAPI, Hacker News and
+  Lobsters
 - Building needs Rust 1.89 or later, for a SQLite version without a known vulnerability
 - The weather widget always shows your default location. It used to follow the lead story.
 - Places are found with OpenWeatherMap's Geocoding API instead of its deprecated city lookup

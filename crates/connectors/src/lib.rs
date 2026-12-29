@@ -109,6 +109,23 @@ mod tests {
     }
 
     #[test]
+    fn the_examples_in_the_readme_work() {
+        let readme = include_str!("../../../README.md");
+        let mut built = 0;
+        for example in readme.split("```toml\n").skip(1) {
+            let example = example.split("```").next().unwrap();
+            let config: Config = toml::from_str(example).unwrap();
+            for connector in &config.connectors {
+                match build(connector, &config.api_keys()) {
+                    Ok(_) => built += 1,
+                    Err(e) => assert!(e.contains("TRACKER_TOKEN is not set"), "{example}: {e}"),
+                }
+            }
+        }
+        assert!(built >= 5, "only {built}");
+    }
+
+    #[test]
     fn mistakes_are_named_without_showing_values() {
         for (entry, problem) in [
             ("type = 'rss'", "Unknown type \"rss\". Use one of: newsapi"),

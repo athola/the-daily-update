@@ -1,7 +1,7 @@
 # ADR-006: Concurrent API Fetching with tokio::join!
 
 ## Status
-Accepted (amended: weather and stocks no longer wait for news)
+Accepted (amended: weather and stocks no longer wait for news; news is a list of connectors)
 
 ## Context
 The application fetches data from three API sources (news, weather, stocks). Calling
@@ -9,7 +9,8 @@ them sequentially serializes network latency, resulting in a total wait time equ
 the sum of all three round trips.
 
 ## Decision
-Fetch all three concurrently using `tokio::join!`. None needs another's result: weather is
+Fetch all three concurrently using `tokio::join!`. News is itself a group of connectors
+that run together, each with a deadline (ADR-008). None needs another's result: weather is
 for the user's default location, and stocks for the watchlist.
 
 Two kinds of request follow later, each on its own: a stock newly named in a headline, and

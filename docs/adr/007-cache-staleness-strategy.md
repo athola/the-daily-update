@@ -12,7 +12,8 @@ On startup, delete news older than 7 days, display whatever the database holds, 
 always start a background refresh.
 
 Each fetch adds to the stored news, replacing earlier copies of the same story, and
-startup shows the latest batch. Date navigation reads past days from this history,
+startup shows the latest batch of each connector. How many points and
+comments a story had at each fetch is kept too, so the ranking can see its pace (ADR-009). Date navigation reads past days from this history,
 because NewsAPI's `top-headlines` endpoint has no date parameter. Weather is stored under
 the location that was requested, since the provider's name for a place can differ.
 

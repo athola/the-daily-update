@@ -1,7 +1,7 @@
 # ADR-005: API Provider Traits for Dependency Inversion
 
 ## Status
-Accepted
+Accepted (amended: news comes from connectors, see ADR-008)
 
 ## Context
 Concrete API clients (NewsAPI, OpenWeatherMap with NWS alerts, Tiingo) make real HTTP calls, which makes unit
@@ -11,7 +11,6 @@ be tightly coupled to specific providers.
 ## Decision
 Define async traits in the api crate:
 
-- `NewsProvider` -- fetches headline articles
 - `WeatherProvider` -- fetches current conditions and alerts
 - `StocksProvider` -- fetches quotes, including company names
 
@@ -27,7 +26,7 @@ defaults to the concrete clients.
 ### Positive
 - The whole fetch sequence is tested with fake providers
 - Satisfies the Dependency Inversion Principle; high-level modules depend on abstractions
-- Swapping a provider (e.g., replacing NewsAPI with a different source) requires
+- Swapping a provider (e.g., replacing OpenWeatherMap) requires
   a new trait implementation, plus the default type and `BackgroundFetcher::new`.
   Replacing Tiingo also means checking the stock browser's built-in list
 
