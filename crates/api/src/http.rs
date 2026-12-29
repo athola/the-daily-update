@@ -210,10 +210,10 @@ mod tests {
 
     #[tokio::test]
     async fn connection_failures_are_told_apart() {
-        // Take a free port, then stop listening on it
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Held but not listening, so that no server of another test can get the port
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
         let result: Result<(), _> = fetch_json(test_client().get(url)).await;
         assert!(matches!(result, Err(HttpError::Connect)), "{result:?}");
 

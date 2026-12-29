@@ -84,9 +84,11 @@ mod tests {
     use data::test_helpers::create_test_news_item;
     use ranking::View;
 
+    /// Without an API key this connector is never built, so a refresh started here makes
+    /// no network requests
     fn test_app() -> App {
         let config = Config {
-            connectors: vec![ConnectorConfig::new("hackernews")],
+            connectors: vec![ConnectorConfig::new("newsapi")],
             ..Config::default()
         };
         App::new(config, Database::in_memory().unwrap())
@@ -205,7 +207,7 @@ mod tests {
         press(&mut app, KeyCode::Char('m'));
         assert_eq!(app.view, View::Rising);
         press(&mut app, KeyCode::Char('c'));
-        assert_eq!(app.connector.as_deref(), Some("hackernews"));
+        assert_eq!(app.connector.as_deref(), Some("newsapi"));
 
         for code in [KeyCode::Tab, KeyCode::BackTab] {
             let before = app.active_panel;

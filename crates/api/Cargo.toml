@@ -23,4 +23,4 @@ test-helpers = []
 
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
