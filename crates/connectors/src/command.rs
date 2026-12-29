@@ -168,6 +168,7 @@ pub(crate) async fn last_error(errors: Option<impl AsyncRead + Unpin>) -> Option
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
     fn shell(script: &str, env: &[(&str, &str)]) -> Command {
@@ -190,6 +191,20 @@ mod tests {
             &[("GREETING", "Hello")],
         );
         assert_eq!(command.fetch().await.unwrap()[0].headline, "Hello");
+    }
+
+    #[test]
+    fn programs_get_an_api_key_only_if_it_is_passed_on() {
+        let program = shell("true", &[("NEWS_API_KEY", "given")]).program;
+        let wrap = program.to_command();
+        let changes: BTreeMap<_, _> = wrap.command().as_std().get_envs().collect();
+        for (key, value) in [
+            ("NEWS_API_KEY", Some("given")),
+            ("WEATHER_API_KEY", None),
+            ("TIINGO_API_KEY", None),
+        ] {
+            assert_eq!(changes[OsStr::new(key)], value.map(OsStr::new), "{key}");
+        }
     }
 
     #[tokio::test]
