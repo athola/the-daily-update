@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 
-use api::http::client_for;
+use api::http::{client_for, HttpError};
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
 use reqwest::Client;
@@ -12,9 +12,11 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ProtocolVersion, ReadResourceRequestParams,
     ResourceContents,
 };
-use rmcp::service::RunningService;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::service::{ClientInitializeError, RunningService, ServiceError};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransportConfig, StreamableHttpError,
+};
+use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde::Deserialize;
 
@@ -122,7 +124,7 @@ impl Connector for Mcp {
                     let session = ().serve_with_lifecycle(transport, lifecycle()).await;
                     match session {
                         Ok(session) => self.ask(session).await,
-                        Err(e) => Err(failed(&e)),
+                        Err(e) => Err(start_failed(e)),
                     }
                 }
             }
@@ -139,11 +141,39 @@ fn lifecycle() -> ClientLifecycleMode {
     }
 }
 
+fn start_failed(error: ClientInitializeError) -> ConnectorError {
+    match error {
+        ClientInitializeError::TransportError { error, .. } => transport_failed(error),
+        e => failed(&e),
+    }
+}
+
+fn request_failed(error: ServiceError) -> ConnectorError {
+    match error {
+        ServiceError::TransportSend(error) => transport_failed(error),
+        e => failed(&e),
+    }
+}
+
+fn transport_failed(error: DynamicTransportError) -> ConnectorError {
+    match error
+        .error
+        .downcast::<StreamableHttpError<reqwest::Error>>()
+    {
+        Ok(error) => match *error {
+            StreamableHttpError::Client(e) => HttpError::from(e).into(),
+            // An earlier failure ended the connection, and the library does not say which
+            StreamableHttpError::TransportChannelClosed => {
+                ConnectorError::Failed("The connection to the server failed".to_string())
+            }
+            e => failed(&e),
+        },
+        Err(e) => failed(&e),
+    }
+}
+
 fn failed(error: &impl std::fmt::Display) -> ConnectorError {
-    let message = error.to_string();
-    // The library names its transport's Rust type before the reason
-    let reason = message.split_once(">] error: ").map(|(_, reason)| reason);
-    ConnectorError::Failed(short_text(reason.unwrap_or(&message)))
+    ConnectorError::Failed(short_text(&error.to_string()))
 }
 
 /// Text for an error message. Web addresses can hold a token, also those that a server
@@ -179,7 +209,7 @@ impl Mcp {
         let errors = tokio::spawn(last_error(errors));
         let answer = match ().serve_with_lifecycle(transport, lifecycle()).await {
             Ok(session) => self.ask(session).await,
-            Err(e) => Err(failed(&e)),
+            Err(e) => Err(start_failed(e)),
         };
         let Err(ConnectorError::Failed(message)) = answer else {
             return answer;
@@ -200,11 +230,11 @@ impl Mcp {
         match &self.question {
             Question::Tool(params) => {
                 let result = session.call_tool(params.clone()).await;
-                self.read_tool_result(result.map_err(|e| failed(&e))?)
+                self.read_tool_result(result.map_err(request_failed)?)
             }
             Question::Resource(params) => {
                 let result = session.read_resource(params.clone()).await;
-                let contents = result.map_err(|e| failed(&e))?.contents;
+                let contents = result.map_err(request_failed)?.contents;
                 let texts: Vec<String> = contents
                     .into_iter()
                     .filter_map(|content| match content {
@@ -357,6 +387,18 @@ mod tests {
         let request = requests.recv().unwrap().to_lowercase();
         assert!(request.starts_with("post /mcp?token=secret "), "{request}");
         assert!(request.contains("x-token: abc"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_running_is_reported_plainly() {
+        // The port is free again as soon as the listener is dropped
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let error = ask(&format!("url = 'http://{address}/mcp'\ntool = 'top'"))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Could not connect. Check your network");
     }
 
     #[tokio::test]
