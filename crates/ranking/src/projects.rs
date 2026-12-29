@@ -60,21 +60,21 @@ impl Projects {
         let is_chosen = |name: &str| self.chosen.keys().any(|c| c.eq_ignore_ascii_case(name));
         let chosen = self.chosen.iter().map(|(name, words)| {
             let words = words.iter().map(|word| Word::anywhere(word));
-            (name.clone(), words.collect())
+            (name.clone(), without_repeats(words))
         });
         let found = found
             .iter()
             .filter(|project| !is_chosen(&project.name))
             .map(|project| {
                 let words = project.words.iter().map(|word| Word::careful(word));
-                (project.name.clone(), words.collect())
+                (project.name.clone(), without_repeats(words))
             });
         self.all = chosen.chain(found).collect();
     }
 
     /// The projects a story concerns, given all its copies, each with the words that say so
     pub fn in_story(&self, copies: &[&NewsItem]) -> Vec<String> {
-        let texts: Vec<Text> = copies.iter().map(|item| Text::of(item)).collect();
+        let texts: Vec<Text> = copies.iter().map(|i| Text::without_source(i)).collect();
         let matches = |word: &&Word| {
             let in_text = |spelling| texts.iter().any(|text| text.mentions(spelling));
             let is_tag = |tag: &String| tag.to_lowercase() == word.name;
@@ -90,6 +90,17 @@ impl Projects {
             })
             .collect()
     }
+}
+
+/// A topic on GitHub often repeats the language
+fn without_repeats(words: impl Iterator<Item = Word>) -> Vec<Word> {
+    let mut kept: Vec<Word> = Vec::new();
+    for word in words {
+        if !kept.iter().any(|k| k.name == word.name) {
+            kept.push(word);
+        }
+    }
+    kept
 }
 
 impl Word {
@@ -185,6 +196,24 @@ mod tests {
         ] {
             assert_eq!(fits(&projects, headline, tags), expected, "{headline}");
         }
+    }
+
+    #[test]
+    fn the_name_of_a_source_is_not_what_a_story_is_about() {
+        let projects = projects(&[], &[project("reader", &["news", "hacker-news"])]);
+        let story = |headline: &str| NewsItem {
+            source: Some("Hacker News".to_string()),
+            ..create_test_news_item(headline)
+        };
+        assert!(projects.in_story(&[&story("Bread baking")]).is_empty());
+        let fits = projects.in_story(&[&story("A Hacker News reader")]);
+        assert_eq!(fits, ["reader (news, hacker-news)"]);
+    }
+
+    #[test]
+    fn a_word_given_twice_is_named_once() {
+        let projects = projects(&[], &[project("app", &["Rust", "rust", "tui"])]);
+        assert_eq!(fits(&projects, "Rust release", &[]), ["app (rust)"]);
     }
 
     #[test]

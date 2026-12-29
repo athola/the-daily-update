@@ -70,15 +70,15 @@ pub(crate) struct Text(Vec<String>);
 
 impl Text {
     pub fn of(item: &NewsItem) -> Self {
-        let parts = [Some(&item.headline), item.source.as_ref()];
-        Self(
-            parts
-                .into_iter()
-                .flatten()
-                .chain(&item.tags)
-                .map(|text| text.to_lowercase())
-                .collect(),
-        )
+        let mut text = Self::without_source(item);
+        text.0.extend(item.source.iter().map(|s| s.to_lowercase()));
+        text
+    }
+
+    /// A story on Hacker News is not about hackers or news
+    pub fn without_source(item: &NewsItem) -> Self {
+        let parts = std::iter::once(&item.headline).chain(&item.tags);
+        Self(parts.map(|text| text.to_lowercase()).collect())
     }
 
     pub fn mentions(&self, word: &str) -> bool {

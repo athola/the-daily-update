@@ -13,8 +13,9 @@ repositories, and the ten changed most recently count as current. Forks and arch
 repositories are left out. The answer is stored, so the view works at startup and when GitHub
 does not answer.
 
-A project is known by its **main language and its topics**. A story fits if its headline,
-source or tags have one of these words.
+A project is known by its **main language and its topics**. A story fits if its headline
+or tags have one of these words. The name of its source does not count: a story on Hacker News
+is not about news.
 
 - The project's name is not used: the words of "the-daily-update" are in many headlines.
 - Languages named after letters or everyday words, such as C, Go and Swift, must be a tag of
@@ -48,6 +49,8 @@ sets.
 ### Negative
 - A project without topics is known only by its language, which is a broad filter
 - Only public repositories are found automatically, and only among the 100 changed last
+- Words have several meanings: a project with the topic "terminal" also gets news of satellite
+  terminals
 - The list of everyday names is judgement, and leaves out headlines that do mean Go or C
 
 ### Neutral
