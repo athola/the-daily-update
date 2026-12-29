@@ -524,7 +524,9 @@ mod tests {
             connector("site", Some(&["Headline"])),
         ];
         let db = database();
+        let start = tokio::time::Instant::now();
         let updates = fetch_all(&fetcher, &db, &[]).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
 
         let site = |name: &str| FetchSource::Connector(name.to_string());
         assert_eq!(
