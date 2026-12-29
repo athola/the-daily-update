@@ -189,8 +189,9 @@ explore = 0.1                   # share of places for stories outside your topic
 ```
 
 Popularity means how fast a story gathers points and comments compared with what is usual at
-its own source, so a small site can compete with a large one. `↑` marks stories at three
-times the usual pace or more, and `◇` marks those shown to widen your view.
+its own source and for its age, so a small site can compete with a large one. `↑` marks
+stories up to a day old at three times the usual pace or more, and `◇` marks those shown to
+widen your view.
 [ADR 009](docs/adr/009-feed-ranking.md) explains the formula.
 
 To add a type of source in Rust, see [ADR 008](docs/adr/008-story-connectors.md).

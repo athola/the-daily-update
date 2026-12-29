@@ -73,12 +73,20 @@ fn a_few_early_votes_do_not_beat_a_proven_story() {
 
 #[test]
 fn a_usual_story_has_the_usual_pace_at_any_age() {
-    let items: Vec<_> = [1, 2, 5, 10, 40]
-        .map(|age| story("site", &format!("{age}"), age, Some(10 * age as u32)))
-        .into();
+    // Votes come in quickly at first and have almost stopped after two days
+    let items: Vec<_> = [
+        (1, 959),
+        (2, 1842),
+        (5, 4089),
+        (10, 6785),
+        (24, 10376),
+        (72, 11970),
+    ]
+    .map(|(age, votes)| story("site", &format!("{age}"), age, Some(votes)))
+    .into();
     for r in ranked(&items, &config(&[]), View::Rising) {
         let pace = r.pace.unwrap();
-        assert!((pace - 1.0).abs() < 1e-9, "{}: {pace}", r.item.headline);
+        assert!((pace - 1.0).abs() < 0.001, "{}: {pace}", r.item.headline);
     }
 }
 
@@ -87,6 +95,7 @@ fn what_happened_lately_counts_more_than_the_total() {
     let mut items: Vec<_> = (0..5)
         .map(|n| story("site", &format!("usual {n}"), 10, Some(100)))
         .collect();
+    items.push(story("site", "seen once", 10, Some(200)));
     let earlier = |engagement| {
         Some(Snapshot {
             at: now() - Duration::hours(3),
@@ -102,8 +111,25 @@ fn what_happened_lately_counts_more_than_the_total() {
         ..story("site", "stalled", 10, Some(200))
     });
     let result = ranked(&items, &config(&[]), View::Rising);
-    assert_eq!(headlines(&result)[0], "taking off");
-    assert_eq!(headlines(&result)[6], "stalled");
+    assert_eq!(headlines(&result)[..2], ["taking off", "seen once"]);
+    // Twice the usual total is worth no more than the usual pace once it stops growing
+    let stalled = result.iter().find(|r| r.item.headline == "stalled");
+    let pace = stalled.unwrap().pace.unwrap();
+    assert!((0.9..1.1).contains(&pace), "{pace}");
+}
+
+#[test]
+fn an_old_hit_is_popular_but_no_longer_rising() {
+    let mut items: Vec<_> = (0..5)
+        .map(|n| story("site", &format!("usual {n}"), 10, Some(100)))
+        .collect();
+    items.push(story("site", "today", 20, Some(1500)));
+    items.push(story("site", "two days ago", 48, Some(1500)));
+    let result = ranked(&items, &config(&[]), View::Latest);
+    let find = |headline: &str| result.iter().find(|r| r.item.headline == headline).unwrap();
+    assert!(find("today").rising);
+    let old = find("two days ago");
+    assert!(!old.rising && old.pace.unwrap() > 3.0, "{:?}", old.pace);
 }
 
 #[test]
