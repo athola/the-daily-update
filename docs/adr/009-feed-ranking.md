@@ -55,7 +55,7 @@ Checked at the source:
 - Reddit's "hot" does the same in units of 45,000 seconds
   ([_sorts.pyx](https://github.com/reddit-archive/reddit/blob/master/r2/r2/lib/db/_sorts.pyx)).
 
-Papers read in full:
+Papers whose main text was read in full:
 
 - Attention runs out. "After 12 hours, over 95% of articles have received over 90% of votes
   that they will ever receive" on Reddit and Hacker News ([Stoddard,
@@ -66,6 +66,12 @@ Papers read in full:
 - Early popularity predicts later popularity on a logarithmic scale (Szabo and Huberman).
   `pace / (pace + 1)` is the logistic function of the logarithm of the pace, so twice and
   half the usual pace lie equally far from the middle.
+- What a story gained lately says more than its total. Among Facebook photos shared a few
+  times, the rate of the later shares was the best single sign of which would double ([Cheng
+  and others, 2014](https://arxiv.org/abs/1403.4608)), and the content was the weakest.
+  [SEISMIC](https://arxiv.org/abs/1506.02594), which predicts final counts on Twitter, drops
+  the older half of a post's life because the first burst misleads. Hence the greater
+  weight of the gain since an earlier fetch.
 - Votes depend on how visible a story is as well as how interesting it is ([Lerman and
   Hogg, 2010](https://arxiv.org/abs/1004.5354)). On Hacker News, the page a story starts
   on, first or second, decides much, and more than two thirds of the submissions never
@@ -88,17 +94,19 @@ Papers read in full:
   known of each. Chalmers calls this weak emergence ("Strong and Weak Emergence", 2006): it
   could be deduced in principle, but surprises us. It is not that the parts fail to show
   the pattern, a definition he rejects.
+- Bedau ("Weak Emergence", 1997) means something else by the term: a pattern that can be
+  derived from its parts, but only by simulation. Surprise has no part in it. Read that way,
+  a front page has to run its course before its result is known, so the feed watches votes
+  and does not guess them from the story.
 
-Consulted for single points, not read in full:
+Consulted for a single point, not read in full:
 
-- Bedau (1997) calls a pattern weakly emergent if it can be derived "only by simulation".
-  Votes have to happen before their result is known, so the feed watches them.
 - Engagement ranking on Twitter showed more divisive posts, and its readers did not prefer
   the political ones it chose ([Milli and others, 2023](https://arxiv.org/abs/2305.16941)).
   This is why the topics are stated by the reader and not guessed from what they open.
 
-### How the 12 hours were chosen Neither site publishes when votes were cast, but comments
-carry their time. In December 2026, the comments on finished stories arrived like this:
+### How the 12 hours were chosen
+Neither site publishes when votes were cast, but comments carry their time. In December 2026, the comments on finished stories arrived like this:
 
 | Share of all comments (mean) | 2 h | 6 h | 12 h | 24 h | 48 h | Best fit |
 |------------------------------|-----|-----|------|------|------|----------|
@@ -113,18 +121,26 @@ pages, the rank correlation of the two was:
 | Hacker News, 100  | +0.24 | +0.12 | +0.05 | -0.03 | -0.27    |
 | Lobsters, 100     | +0.19 | +0.11 | +0.06 | -0.03 | -0.50    |
 
-Twelve lies inside both ranges. A value for each connector would fit better, but would have
+The app fetches one page of Lobsters, 25 stories. On those alone it was +0.20 at 12 hours and
+-0.34 with the real age, and near zero only at 30 hours.
+
+Twelve lies between the two best fits. A value for each connector would fit better, but would have
 to be guessed for every feed that is not one of these two. The limits: comments may come
 later than votes, these stories had all found some readers, and a front page keeps only the
 old stories that did well. The optional `best` list of Hacker News still favours new
 stories at twelve hours (-0.35, and -0.62 with the real age).
 
+The effect on the list is small. On the same snapshot, at most one of the first 20 stories
+changed in the "For you" view and at most three in Rising. It is mainly stories from half a
+day to a day old that move up.
+
 ### What it does not claim
 Points and comments show how fast a story spreads, not how. Whether it spread from person to
-person or from one broadcast needs data that these sites do not publish, and a high count does
-not tell: the two are hardly related ([Goel and others, 2016](https://5harad.com/papers/twiral.pdf)).
-Models that predict a final count, such as [SEISMIC](https://arxiv.org/abs/1506.02594), need
-the time of every share and how many followers each sharer has.
+person or from one broadcast needs data that these sites do not publish. Neither a high count
+nor fast growth tells: on Twitter, the correlation of size with person-to-person spread was
+0.2 for news and near zero for pictures and videos ([Goel and others,
+2016](https://5harad.com/papers/twiral.pdf); main text read in full). SEISMIC needs the time
+of every share and how many followers each sharer has, so its model cannot be used here.
 
 ### Alternatives considered
 - **The sites' own formulas**: they compare stories within one site only.
