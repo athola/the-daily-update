@@ -7,7 +7,7 @@ use std::time::Duration;
 use api::http::client_for;
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
-use reqwest::{Client, Url};
+use reqwest::Client;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ProtocolVersion, ReadResourceRequestParams,
     ResourceContents,
@@ -50,7 +50,6 @@ enum Server {
     Program(Program),
     Web {
         client: Client,
-        url: Url,
         config: Box<StreamableHttpClientTransportConfig>,
     },
 }
@@ -87,7 +86,6 @@ pub(crate) fn build(
                             .collect(),
                     ),
                 ),
-                url,
             }
         }
         _ => return Err(settings("set either `command` or `url`")),
@@ -118,25 +116,14 @@ impl Connector for Mcp {
         async {
             match &self.server {
                 Server::Program(program) => self.ask_program(program).await,
-                Server::Web {
-                    client,
-                    url,
-                    config,
-                } => {
+                Server::Web { client, config } => {
                     let transport =
                         StreamableHttpClientTransport::with_client(client.clone(), *config.clone());
                     let session = ().serve_with_lifecycle(transport, lifecycle()).await;
-                    let answer = match session {
+                    match session {
                         Ok(session) => self.ask(session).await,
                         Err(e) => Err(failed(&e)),
-                    };
-                    // The address can hold a token
-                    answer.map_err(|e| match e {
-                        ConnectorError::Failed(message) => {
-                            ConnectorError::Failed(message.replace(url.as_str(), "the server"))
-                        }
-                        e => e,
-                    })
+                    }
                 }
             }
         }
@@ -156,7 +143,30 @@ fn failed(error: &impl std::fmt::Display) -> ConnectorError {
     let message = error.to_string();
     // The library names its transport's Rust type before the reason
     let reason = message.split_once(">] error: ").map(|(_, reason)| reason);
-    ConnectorError::Failed(clean_text(reason.unwrap_or(&message)))
+    ConnectorError::Failed(short_text(reason.unwrap_or(&message)))
+}
+
+/// Text for an error message. Web addresses can hold a token, also those that a server
+/// redirects to, so they are left out before the text is shortened.
+fn short_text(text: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = text;
+    while let Some(start) = [rest.find("http://"), rest.find("https://")]
+        .into_iter()
+        .flatten()
+        .min()
+    {
+        let (before, from_address) = rest.split_at(start);
+        let end = from_address
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
+            .unwrap_or(from_address.len());
+        let address = from_address[..end].trim_end_matches([')', ',', '.', ':', ';']);
+        shown.push_str(before);
+        shown.push_str("[address]");
+        rest = &from_address[address.len()..];
+    }
+    shown.push_str(rest);
+    clean_text(&shown)
 }
 
 impl Mcp {
@@ -217,7 +227,7 @@ impl Mcp {
         if result.is_error == Some(true) {
             return Err(ConnectorError::Failed(format!(
                 "The tool failed: {}",
-                clean_text(&text)
+                short_text(&text)
             )));
         }
         // Some servers wrap plain text as structured content, so the text is a fallback
@@ -362,6 +372,31 @@ mod tests {
                 .unwrap_err();
             assert!(!error.contains("SECRET"), "{error}");
             assert!(!error.contains("rmcp"), "{error}");
+        }
+    }
+
+    #[test]
+    fn every_web_address_is_left_out_of_messages() {
+        assert_eq!(
+            short_text("for url (https://a.b/c?t=S(1)S), then \"http://d/S\". See https://e/S."),
+            "for url ([address]), then \"[address]\". See [address]."
+        );
+        assert_eq!(short_text("https://"), "[address]");
+        assert_eq!(short_text("no http here"), "no http here");
+    }
+
+    #[tokio::test]
+    async fn an_address_in_a_redirect_loop_is_not_shown() {
+        let location = "Location: /mcp?token=SECRET\r\n";
+        let answers = [("307 Temporary Redirect", location, ""); 20];
+        let (url, _requests) = serve_each(&answers);
+        for padding in [0, 50, 100, 150, 200, 250, 300] {
+            let path = "p".repeat(padding);
+            let error = ask(&format!("url = '{url}/{path}?token=SECRET'\ntool = 'top'"))
+                .await
+                .unwrap_err();
+            assert!(!error.contains("SECRET"), "{error}");
+            assert!(!error.contains("http://"), "{error}");
         }
     }
 
