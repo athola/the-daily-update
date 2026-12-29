@@ -153,7 +153,10 @@ fn lifecycle() -> ClientLifecycleMode {
 }
 
 fn failed(error: &impl std::fmt::Display) -> ConnectorError {
-    ConnectorError::Failed(clean_text(&error.to_string()))
+    let message = error.to_string();
+    // The library names its transport's Rust type before the reason
+    let reason = message.split_once(">] error: ").map(|(_, reason)| reason);
+    ConnectorError::Failed(clean_text(reason.unwrap_or(&message)))
 }
 
 impl Mcp {
@@ -344,6 +347,22 @@ mod tests {
         let request = requests.recv().unwrap().to_lowercase();
         assert!(request.starts_with("post /mcp?token=secret "), "{request}");
         assert!(request.contains("x-token: abc"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn an_address_the_server_redirects_to_is_not_shown() {
+        // The second one does not answer over TLS, so connecting to it fails
+        for scheme in ["http", "https"] {
+            let (other, _requests) = serve_each(&[("401 Unauthorized", "", "no")]);
+            let other = other.replace("http", scheme);
+            let location = format!("Location: {other}/login?token=SECRET\r\n");
+            let (url, _requests) = serve_each(&[("307 Temporary Redirect", &location, "")]);
+            let error = ask(&format!("url = '{url}/mcp'\ntool = 'top'"))
+                .await
+                .unwrap_err();
+            assert!(!error.contains("SECRET"), "{error}");
+            assert!(!error.contains("rmcp"), "{error}");
+        }
     }
 
     /// Answer JSON-RPC requests over HTTP like a server from before the current protocol

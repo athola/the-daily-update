@@ -297,15 +297,21 @@ fn web_url(url: &str) -> Option<String> {
         .then(|| url.to_string())
 }
 
+/// Longer names are not decoded
+const MAX_ENTITY_CHARS: usize = 12;
+
 /// Titles are often HTML that was escaped for its container, so `&amp;` can remain
 fn headline(text: &str) -> String {
     let mut plain = String::new();
     let mut rest = text;
     while let Some((before, after)) = rest.split_once('&') {
         plain.push_str(before);
-        let decoded = after
-            .split_once(';')
-            .and_then(|(name, after)| Some((entity(name)?, after)));
+        // Looking further would read the rest of the text again for every ampersand
+        let end = after
+            .char_indices()
+            .take(MAX_ENTITY_CHARS)
+            .find(|(_, c)| *c == ';');
+        let decoded = end.and_then(|(end, _)| Some((entity(&after[..end])?, &after[end + 1..])));
         match decoded {
             Some((character, after)) => {
                 plain.push(character);
@@ -363,6 +369,19 @@ mod tests {
 
     fn parse(body: &str) -> Result<Vec<Story>, String> {
         stories(body.as_bytes(), &Mapping::default(), 10).map_err(|e| e.to_string())
+    }
+
+    /// Parsing cannot be interrupted, so the fetch deadline would not help
+    #[test]
+    fn a_huge_title_full_of_ampersands_is_read_quickly() {
+        let start = std::time::Instant::now();
+        assert!(headline(&"&".repeat(1_000_000)).starts_with("&&&"));
+        assert!(headline(&"&a".repeat(200_000)).starts_with("&a&a"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            headline("AT&T; R&D é&é; &amp; &#x1F600;"),
+            "AT&T; R&D é&é; & 😀"
+        );
     }
 
     #[test]
