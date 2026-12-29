@@ -312,16 +312,9 @@ fn headline(text: &str) -> String {
             .take(MAX_ENTITY_CHARS)
             .find(|(_, c)| *c == ';');
         let decoded = end.and_then(|(end, _)| Some((entity(&after[..end])?, &after[end + 1..])));
-        match decoded {
-            Some((character, after)) => {
-                plain.push(character);
-                rest = after;
-            }
-            None => {
-                plain.push('&');
-                rest = after;
-            }
-        }
+        let (character, next) = decoded.unwrap_or(('&', after));
+        plain.push(character);
+        rest = next;
     }
     plain.push_str(rest);
     clean_text(&plain)

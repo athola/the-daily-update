@@ -170,6 +170,8 @@ fields = { title = "/data/title", url = "/data/link", score = "/data/votes" }
 
 `fields` can name `title`, `url`, `id`, `source`, `score`, `comments`, `published` and `tags`.
 
+To add a type of source in Rust, see [ADR 008](docs/adr/008-story-connectors.md).
+
 ### Interests and Order
 
 ```toml
@@ -213,8 +215,6 @@ the repository's GitHub page, under "About".
 
 Words under `[github.projects]` replace GitHub's. They also work for private repositories, and
 without `user`. No GitHub token is needed.
-
-To add a type of source in Rust, see [ADR 008](docs/adr/008-story-connectors.md).
 
 ## Usage
 
@@ -292,7 +292,7 @@ the-daily-update/
 │   ├── app/            # Application state
 │   ├── ui/             # TUI components (ratatui)
 │   ├── data/           # Models, SQLite database
-│   ├── api/            # API clients (news, weather, stocks)
+│   ├── api/            # API clients (weather, stocks, GitHub) and shared HTTP code
 │   ├── connectors/     # Sources of stories
 │   ├── ranking/        # Order of the feed
 │   ├── config/         # Configuration and setup wizard

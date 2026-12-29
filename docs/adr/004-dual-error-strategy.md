@@ -10,7 +10,7 @@ adding context matters more than matching on variants.
 
 ## Decision
 - **api**: Use `thiserror`. All clients return `HttpError` for transport failures and
-  unexpected responses; `NewsApiError` adds the failures only NewsAPI has.
+  unexpected responses.
 - **connectors**: Use `thiserror`. Every connector returns `ConnectorError`, whose messages
   name an option but never show its value.
 - **data, config, daily-update**: Use `anyhow::Result` for ergonomic error propagation

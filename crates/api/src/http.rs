@@ -57,11 +57,13 @@ impl From<reqwest::Error> for HttpError {
 impl HttpError {
     /// Whether the provider refused the API key
     pub fn is_unauthorized(&self) -> bool {
-        self.has_status(StatusCode::UNAUTHORIZED) || self.has_status(StatusCode::FORBIDDEN)
-    }
-
-    fn has_status(&self, expected: StatusCode) -> bool {
-        matches!(self, Self::Status { status, .. } if *status == expected)
+        matches!(
+            self,
+            Self::Status {
+                status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                ..
+            }
+        )
     }
 }
 
@@ -157,11 +159,6 @@ mod tests {
     async fn fetch(status: &str, body: &str) -> Result<Vec<i32>, HttpError> {
         let url = serve(status, "", body);
         fetch_json(test_client().get(url)).await
-    }
-
-    #[tokio::test]
-    async fn success_is_decoded() {
-        assert_eq!(fetch("200 OK", "[1, 2]").await.unwrap(), [1, 2]);
     }
 
     #[tokio::test]

@@ -4,7 +4,6 @@ pub mod company_mapping;
 pub mod github;
 pub mod http;
 pub mod location;
-pub mod news;
 pub mod stocks;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_server;

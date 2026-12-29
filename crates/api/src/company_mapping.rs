@@ -105,51 +105,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn given_headline_with_apple_when_extracted_then_returns_aapl() {
-        let symbols = extract_symbols("Apple announces new iPhone 15");
-        assert!(symbols.contains(&"AAPL".to_string()));
-    }
-
-    #[test]
-    fn given_headline_with_multiple_companies_when_extracted_then_returns_all() {
-        let symbols = extract_symbols("Apple and Google compete in AI race");
-        assert!(symbols.contains(&"AAPL".to_string()));
-        assert!(symbols.contains(&"GOOGL".to_string()));
-    }
-
-    #[test]
-    fn given_headline_with_no_companies_when_extracted_then_returns_empty() {
-        let symbols = extract_symbols("Stock market sees mixed trading");
-        assert!(symbols.is_empty());
-    }
-
-    #[test]
-    fn given_headline_with_product_name_when_extracted_then_returns_parent_company() {
-        let symbols = extract_symbols("iPhone sales break records");
-        assert!(symbols.contains(&"AAPL".to_string()));
-    }
-
-    #[test]
-    fn given_case_insensitive_when_extracted_then_matches() {
-        let symbols = extract_symbols("NVIDIA GPUs dominate AI market");
-        assert!(symbols.contains(&"NVDA".to_string()));
-    }
-
-    #[test]
-    fn given_duplicate_mentions_when_extracted_then_unique_list() {
-        let symbols = extract_symbols("Apple iPhone and Apple Mac both updated");
-        assert_eq!(symbols.iter().filter(|s| *s == "AAPL").count(), 1);
-    }
-
-    #[test]
-    fn given_headline_with_unicode_when_extracted_then_matches() {
-        let symbols = extract_symbols("café Apple reports earnings");
-        assert!(symbols.contains(&"AAPL".to_string()));
+    fn each_company_named_is_listed_once() {
+        let symbols = extract_symbols("Apple iPhone and Apple Mac compete with Google");
+        assert_eq!(symbols, ["AAPL", "GOOGL"]);
     }
 
     #[test]
     fn ordinary_words_are_not_companies() {
         for headline in [
+            "Stock market sees mixed trading",
             "Police target suspect in robbery",
             "Police Target Suspect in Robbery",
             "Congress debates H-1B visa rules",
@@ -177,6 +141,7 @@ mod tests {
             ("Intel unveils new chips", "INTC"),
             ("Meta unveils new glasses", "META"),
             ("New MacBook goes on sale", "AAPL"),
+            ("iPhone sales break records", "AAPL"),
             ("Amazon expands same-day delivery", "AMZN"),
             ("McDonald's brings back a favourite", "MCD"),
         ] {

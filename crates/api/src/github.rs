@@ -103,9 +103,10 @@ impl GithubClient {
 
     fn explain(&self, error: HttpError) -> GithubError {
         match &error {
-            HttpError::Status { status, .. } if *status == StatusCode::NOT_FOUND => {
-                GithubError::UnknownUser(self.user.clone())
-            }
+            HttpError::Status {
+                status: StatusCode::NOT_FOUND,
+                ..
+            } => GithubError::UnknownUser(self.user.clone()),
             HttpError::Status { status, message }
                 if *status == StatusCode::TOO_MANY_REQUESTS || message.contains("rate limit") =>
             {

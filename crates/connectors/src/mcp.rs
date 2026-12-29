@@ -41,7 +41,7 @@ struct Options {
     headers: BTreeMap<String, String>,
     tool: Option<String>,
     #[serde(default)]
-    arguments: toml::Table,
+    arguments: serde_json::Map<String, serde_json::Value>,
     resource: Option<String>,
     items: Option<String>,
     #[serde(default)]
@@ -95,8 +95,7 @@ pub(crate) fn build(
     let question = match (options.tool, options.resource) {
         (Some(tool), None) => {
             let mut params = CallToolRequestParams::new(tool);
-            let arguments = serde_json::to_value(options.arguments);
-            params.arguments = arguments.ok().and_then(|a| a.as_object().cloned());
+            params.arguments = Some(options.arguments);
             Question::Tool(params)
         }
         (None, Some(resource)) => Question::Resource(ReadResourceRequestParams::new(resource)),

@@ -8,10 +8,11 @@ use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::options::read;
+use crate::options::{read, settings};
 use crate::{Connector, ConnectorError, Context};
 
 const API: &str = "https://hacker-news.firebaseio.com/v0";
+const LISTS: [&str; 6] = ["top", "new", "best", "ask", "show", "job"];
 const SITE: &str = "https://news.ycombinator.com";
 
 /// Each story is a request of its own
@@ -20,55 +21,18 @@ const CONCURRENT_REQUESTS: usize = 10;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
-    #[serde(default)]
-    list: List,
+    #[serde(default = "top")]
+    list: String,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(try_from = "String")]
-enum List {
-    #[default]
-    Top,
-    New,
-    Best,
-    Ask,
-    Show,
-    Job,
-}
-
-impl TryFrom<String> for List {
-    type Error = &'static str;
-
-    fn try_from(name: String) -> Result<Self, Self::Error> {
-        Ok(match name.as_str() {
-            "top" => Self::Top,
-            "new" => Self::New,
-            "best" => Self::Best,
-            "ask" => Self::Ask,
-            "show" => Self::Show,
-            "job" => Self::Job,
-            _ => return Err("`list` must be top, new, best, ask, show or job"),
-        })
-    }
-}
-
-impl List {
-    fn path(self) -> &'static str {
-        match self {
-            Self::Top => "topstories",
-            Self::New => "newstories",
-            Self::Best => "beststories",
-            Self::Ask => "askstories",
-            Self::Show => "showstories",
-            Self::Job => "jobstories",
-        }
-    }
+fn top() -> String {
+    "top".to_string()
 }
 
 struct HackerNews {
     client: Client,
     api: String,
-    list: List,
+    list: String,
     limit: usize,
 }
 
@@ -91,6 +55,9 @@ pub(crate) fn build(
     context: &Context,
 ) -> Result<Box<dyn Connector>, ConnectorError> {
     let Options { list } = read(options)?;
+    if !LISTS.contains(&list.as_str()) {
+        return Err(settings("`list` must be top, new, best, ask, show or job"));
+    }
     Ok(Box::new(HackerNews {
         client: http_client()?,
         api: API.to_string(),
@@ -101,7 +68,7 @@ pub(crate) fn build(
 
 impl HackerNews {
     async fn fetch_stories(&self) -> Result<Vec<Story>, ConnectorError> {
-        let list = format!("{}/{}.json", self.api, self.list.path());
+        let list = format!("{}/{}stories.json", self.api, self.list);
         let ids: Vec<u64> = fetch_json(self.client.get(list)).await?;
 
         // `buffered` keeps the order of the list
@@ -120,16 +87,15 @@ impl HackerNews {
                 Err(e) => error = Some(e),
             }
         }
-        match (stories.is_empty(), error) {
-            (true, Some(error)) => Err(error.into()),
+        if stories.is_empty() {
             // The API sometimes answers with an empty list
-            (true, None) => Err(ConnectorError::Content("No stories returned".to_string())),
-            (false, Some(error)) => {
-                log::warn!("Some Hacker News stories were left out: {error}");
-                Ok(stories)
-            }
-            (false, None) => Ok(stories),
+            let empty = || ConnectorError::Content("No stories returned".to_string());
+            return Err(error.map_or_else(empty, ConnectorError::from));
         }
+        if let Some(error) = error {
+            log::warn!("Some Hacker News stories were left out: {error}");
+        }
+        Ok(stories)
     }
 }
 
@@ -169,7 +135,7 @@ mod tests {
         HackerNews {
             client: test_client(),
             api,
-            list: List::Top,
+            list: top(),
             limit,
         }
     }

@@ -4,7 +4,7 @@
 Accepted (amended: news comes from connectors, see ADR-008)
 
 ## Context
-Concrete API clients (NewsAPI, OpenWeatherMap with NWS alerts, Tiingo) make real HTTP calls, which makes unit
+Concrete API clients (OpenWeatherMap with NWS alerts, Tiingo) make real HTTP calls, which makes unit
 testing slow, flaky, and dependent on API keys. The fetch and app crates should not
 be tightly coupled to specific providers.
 
