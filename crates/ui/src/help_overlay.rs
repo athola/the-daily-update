@@ -53,7 +53,7 @@ pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
         (
             "News",
             vec![
-                ("m", "For you, rising or latest"),
+                ("m", "For you, rising, latest, projects"),
                 ("c", "One source, or all"),
                 ("[ / ]", "More interests / popularity"),
                 ("↑  ◇", "Rising / off your interests"),

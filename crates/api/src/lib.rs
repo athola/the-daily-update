@@ -1,6 +1,7 @@
 //! External API clients
 
 pub mod company_mapping;
+pub mod github;
 pub mod http;
 pub mod location;
 pub mod news;

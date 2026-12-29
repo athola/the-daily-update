@@ -283,6 +283,47 @@ fn some_places_go_to_popular_stories_outside_the_interests() {
 }
 
 #[test]
+fn the_projects_view_shows_only_what_fits_a_project() {
+    let mut items: Vec<_> = (0..8)
+        .map(|n| story("site", &format!("other {n}"), 4, Some(500)))
+        .collect();
+    items.push(story("site", "rust quiet", 4, Some(50)));
+    items.push(story("site", "rust hit", 4, Some(2000)));
+    // Leads by interest, so a place for discovery would go to the quiet one
+    items.push(story("site", "rust gardening", 4, Some(20)));
+    items.push(story("site", "rust sponsored", 4, Some(2000)));
+
+    let mut config = config(&[("gardening", 1.0)]);
+    config.ranking.explore = 0.5;
+    config.interests.mute = vec!["sponsored".to_string()];
+    let mut profile = Profile::new(&config);
+    let show = |profile: &Profile, view| rank(&items, profile, view, 50, now());
+    assert!(show(&profile, View::Projects).is_empty());
+
+    let named = |name: &str| Project {
+        name: name.to_string(),
+        words: vec!["Rust".to_string()],
+    };
+    profile.set_projects(&["a", "b", "c"].map(named));
+    let result = show(&profile, View::Projects);
+    assert_eq!(
+        headlines(&result),
+        ["rust hit", "rust gardening", "rust quiet"]
+    );
+    assert!(result.iter().all(|r| !r.discovery));
+    let reasons = result[0].reasons();
+    assert!(
+        reasons.starts_with("fits a (rust), b (rust) and 1 more · "),
+        "{reasons}"
+    );
+
+    // The other views are about the reader's topics
+    let result = show(&profile, View::ForYou);
+    assert_eq!(result.len(), 11);
+    assert!(result.iter().all(|r| r.projects.is_empty()));
+}
+
+#[test]
 fn the_order_does_not_depend_on_the_order_of_arrival() {
     let mut items: Vec<_> = (0..20)
         .map(|n| story(["a", "b", "c"][n % 3], &format!("story {n}"), 5, Some(10)))

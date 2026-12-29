@@ -8,6 +8,8 @@
   or MCP server, set up as `[[connectors]]` in the config file
 - News ordered by your interests and by how fast stories take off, with keys to change the
   view, the source and the balance. The selected story says why it is there.
+- A view of only the stories that fit your GitHub projects, set up as `[github]` in the
+  config file
 - Company names for any stock, looked up from Tiingo
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations

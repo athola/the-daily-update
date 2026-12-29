@@ -66,10 +66,10 @@ impl Interests {
 }
 
 /// The parts of a story that say what it is about, in lower case
-struct Text(Vec<String>);
+pub(crate) struct Text(Vec<String>);
 
 impl Text {
-    fn of(item: &NewsItem) -> Self {
+    pub fn of(item: &NewsItem) -> Self {
         let parts = [Some(&item.headline), item.source.as_ref()];
         Self(
             parts
@@ -81,7 +81,7 @@ impl Text {
         )
     }
 
-    fn mentions(&self, word: &str) -> bool {
+    pub fn mentions(&self, word: &str) -> bool {
         self.0.iter().any(|text| contains_word(text, word))
     }
 }

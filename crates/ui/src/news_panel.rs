@@ -56,6 +56,8 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
             "  No headlines were saved for this day."
         } else if !app.config.connectors.iter().any(|c| c.enabled) {
             "  No sources. Add [[connectors]] to the config file."
+        } else if app.view == View::Projects {
+            "  No current stories fit your GitHub projects."
         } else {
             "  No news available. Press 'r' to refresh."
         };
@@ -89,6 +91,7 @@ pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
 fn order(app: &App) -> String {
     let view = match app.view {
         View::ForYou => format!("For you, {:.0}% popularity", app.virality() * 100.0),
+        View::Projects => format!("Your projects, {:.0}% popularity", app.virality() * 100.0),
         View::Rising => "Rising".to_string(),
         View::Latest => "Latest".to_string(),
     };

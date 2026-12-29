@@ -38,6 +38,14 @@ pub struct Story {
     pub published_at: Option<DateTime<Utc>>,
 }
 
+/// A project of the reader's
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub name: String,
+    /// What it is about: its main language and its topics
+    pub words: Vec<String>,
+}
+
 /// A story in the feed
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewsItem {

@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::feed::{ConnectorConfig, InterestsConfig, RankingConfig, NEWSAPI};
+use crate::feed::{ConnectorConfig, GithubConfig, InterestsConfig, RankingConfig, NEWSAPI};
 use crate::ApiKey;
 
 /// Every key the config file may contain, by section
@@ -23,6 +23,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         &["news_api_key", "weather_api_key", "tiingo_api_key"],
     ),
     ("interests", &["mute", "topics"]),
+    ("github", &["user", "projects"]),
     (
         "ranking",
         &["virality", "half_life_hours", "diversity", "explore"],
@@ -42,6 +43,7 @@ pub struct Config {
     pub apis: ApiConfig,
     pub interests: InterestsConfig,
     pub ranking: RankingConfig,
+    pub github: GithubConfig,
     /// Where stories come from. Empty by default, so that nothing is fetched unasked;
     /// loading a file without this section gives the starter set.
     pub connectors: Vec<ConnectorConfig>,
@@ -568,6 +570,7 @@ mod tests {
             &mut config.apis.news_api_key,
             &mut config.apis.weather_api_key,
             &mut config.apis.tiingo_api_key,
+            &mut config.github.user,
         ] {
             *key = Some("key".to_string());
         }

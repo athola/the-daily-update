@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use api::github::GithubClient;
 use api::http::HttpError;
 use api::stocks::StocksClient;
 use api::weather::WeatherClient;
@@ -15,7 +16,7 @@ use config::settings::{ApiKeys, Config};
 use config::ApiKey;
 use connectors::Connector;
 use data::db::Database;
-use data::models::{NewsItem, StockData, WeatherData};
+use data::models::{NewsItem, Project, StockData, WeatherData};
 
 /// A command or server that never answers must not keep the refresh running
 const CONNECTOR_DEADLINE: Duration = Duration::from_secs(45);
@@ -27,6 +28,8 @@ pub type SharedDatabase = Arc<Mutex<Database>>;
 pub enum FetchUpdate {
     /// The current stories of the connector with this name
     NewsUpdated(String, Vec<NewsItem>),
+    /// The reader's current GitHub projects
+    ProjectsUpdated(Vec<Project>),
     /// Weather for the default location has been updated
     WeatherUpdated(WeatherData),
     /// Stocks data has been updated (full refresh: replaces all)
@@ -42,7 +45,7 @@ pub enum FetchUpdate {
 /// What to fetch
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchRequest {
-    /// News, weather and the stocks of this watchlist
+    /// News, projects, weather and the stocks of this watchlist
     All(Vec<String>),
     /// Only these stocks, to add to the ones on screen
     Stocks(Vec<String>),
@@ -53,6 +56,7 @@ pub enum FetchRequest {
 pub enum FetchSource {
     /// The connector with this name
     Connector(String),
+    Projects,
     Weather,
     Stocks,
 }
@@ -64,6 +68,8 @@ pub enum FetchSource {
 pub struct BackgroundFetcher<W = WeatherClient, S = StocksClient> {
     default_location: String,
     connectors: Vec<NamedConnector>,
+    /// Absent if no GitHub user is set
+    github: Option<Result<GithubClient, String>>,
     weather_client: Result<W, String>,
     stocks_client: Result<S, String>,
 }
@@ -86,6 +92,10 @@ impl BackgroundFetcher {
         Self {
             default_location: config.general.default_location.clone(),
             connectors,
+            github: config
+                .github
+                .user()
+                .map(|user| GithubClient::new(user).map_err(|e| e.to_string())),
             weather_client: create_client(keys.weather, "WEATHER_API_KEY", WeatherClient::new),
             stocks_client,
         }
@@ -146,6 +156,7 @@ impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
     ) {
         tokio::join!(
             join_all(self.connectors.iter().map(|c| fetch_connector(c, &db, &tx))),
+            self.fetch_projects(&db, &tx),
             self.fetch_weather(&db, &tx),
             self.fetch_stocks(&watchlist, FetchUpdate::StocksUpdated, &db, &tx),
         );
@@ -172,6 +183,27 @@ impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
             .fetch_weather(location)
             .await
             .map_err(|e| describe(&e, e.is_unauthorized(), "WEATHER_API_KEY"))
+    }
+
+    async fn fetch_projects(&self, db: &SharedDatabase, tx: &mpsc::Sender<FetchUpdate>) {
+        let result = match &self.github {
+            None => return,
+            Some(Ok(client)) => {
+                let projects = client.fetch_projects().await;
+                projects
+                    .map(|projects| (client.user().to_string(), projects))
+                    .map_err(|e| e.to_string())
+            }
+            Some(Err(e)) => Err(e.clone()),
+        };
+        match result {
+            Ok((user, projects)) => {
+                let update = FetchUpdate::ProjectsUpdated(projects.clone());
+                let save = move |db: &Database| db.set_projects(&user, &projects);
+                publish(db, tx, FetchSource::Projects, update, None, save).await;
+            }
+            Err(e) => send_error(tx, FetchSource::Projects, e).await,
+        }
     }
 
     async fn fetch_weather(&self, db: &SharedDatabase, tx: &mpsc::Sender<FetchUpdate>) {
@@ -328,6 +360,7 @@ async fn send_error(tx: &mpsc::Sender<FetchUpdate>, source: FetchSource, message
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api::test_server::serve_each;
     use config::feed::ConnectorConfig;
     use connectors::ConnectorError;
     use data::models::Story;
@@ -398,6 +431,7 @@ mod tests {
         BackgroundFetcher {
             default_location: "Austin, TX".to_string(),
             connectors: vec![connector("site", Some(&["Headline"]))],
+            github: None,
             weather_client: Ok(fake()),
             stocks_client: Ok(fake()),
         }
@@ -452,6 +486,42 @@ mod tests {
         assert!(db.get_weather("Austin, TX").unwrap().is_some());
         db.add_to_watchlist("SPY").unwrap();
         assert_eq!(db.get_watchlist_stocks().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn projects_are_stored_and_a_failure_keeps_them() {
+        let db = database();
+        let mut fetcher = fetcher(Fake::default);
+        let answer = r#"[{"name": "app", "language": "Rust", "fork": false}]"#;
+        let (url, _) = serve_each(&[
+            ("200 OK", "", answer),
+            ("500 Internal Server Error", "", "Oops"),
+        ]);
+        fetcher.github = Some(Ok(GithubClient::for_test(&url, "ana").unwrap()));
+        let expected = [Project {
+            name: "app".to_string(),
+            words: vec!["Rust".to_string()],
+        }];
+
+        let updates = fetch_all(&fetcher, &db, &[]).await;
+        assert!(updates
+            .iter()
+            .any(|u| matches!(u, FetchUpdate::ProjectsUpdated(p) if *p == expected)));
+        let updates = fetch_all(&fetcher, &db, &[]).await;
+        let error = "HTTP 500 Internal Server Error: Oops";
+        assert_eq!(errors(&updates), [(FetchSource::Projects, error)]);
+        assert_eq!(db.lock().unwrap().get_projects("ana").unwrap(), expected);
+    }
+
+    #[test]
+    fn projects_are_fetched_only_for_a_valid_user() {
+        let github = |text: &str| {
+            let config: Config = toml::from_str(text).unwrap();
+            BackgroundFetcher::new(&config, &[]).github
+        };
+        assert!(github("[github.projects]\napp = ['tui']").is_none());
+        assert!(matches!(github("[github]\nuser = 'ana'"), Some(Ok(_))));
+        assert!(matches!(github("[github]\nuser = 'a/b'"), Some(Err(_))));
     }
 
     #[tokio::test]

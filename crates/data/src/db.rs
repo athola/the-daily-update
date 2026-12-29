@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-use super::models::{clean_text, engagement, NewsItem, Snapshot, StockData, WeatherData};
+use super::models::{clean_text, engagement, NewsItem, Project, Snapshot, StockData, WeatherData};
 
 /// A change in popularity over less time than this is mostly noise
 const MIN_SNAPSHOT_AGE: Duration = Duration::minutes(30);
@@ -107,6 +107,14 @@ impl Database {
             -- Symbols the user removed, so headlines don't add them back
             CREATE TABLE IF NOT EXISTS dismissed_symbols (
                 symbol TEXT PRIMARY KEY
+            );
+
+            -- GitHub projects of a user, most recently changed first
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY,
+                owner TEXT NOT NULL,
+                name TEXT NOT NULL,
+                words TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_news_published ON news(published_at);
@@ -494,6 +502,41 @@ impl Database {
     /// Get symbols the user removed from the watchlist
     pub fn get_dismissed_symbols(&self) -> Result<Vec<String>> {
         self.query_symbols("SELECT symbol FROM dismissed_symbols ORDER BY symbol")
+    }
+
+    // === Project Operations ===
+
+    /// Replace the stored projects with those of this GitHub user
+    pub fn set_projects(&self, owner: &str, projects: &[Project]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM projects", [])?;
+        for project in projects {
+            tx.execute(
+                "INSERT INTO projects (owner, name, words) VALUES (?1, ?2, ?3)",
+                [owner, &project.name, &project.words.join(TAG_SEPARATOR)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Get the stored projects of this GitHub user, in the order they were stored
+    pub fn get_projects(&self, owner: &str) -> Result<Vec<Project>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT name, words FROM projects WHERE owner = ?1 ORDER BY id")?;
+        let projects = statement.query_map([owner], |row| {
+            Ok(Project {
+                name: row.get(0)?,
+                words: row
+                    .get::<_, String>(1)?
+                    .split(TAG_SEPARATOR)
+                    .filter(|word| !word.is_empty())
+                    .map(String::from)
+                    .collect(),
+            })
+        })?;
+        Ok(projects.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -1026,6 +1069,24 @@ mod tests {
 
         set(&["AAPL"]);
         assert_eq!(db.get_dismissed_symbols().unwrap(), ["MSFT", "TSLA"]);
+    }
+
+    #[test]
+    fn projects_are_replaced_and_belong_to_one_user() {
+        let db = Database::in_memory().unwrap();
+        let project = |name: &str, words: &[&str]| Project {
+            name: name.to_string(),
+            words: words.iter().map(|w| w.to_string()).collect(),
+        };
+        db.set_projects("ana", &[project("old", &["perl"])])
+            .unwrap();
+        let projects = [
+            project("z", &["rust", "machine-learning"]),
+            project("a", &[]),
+        ];
+        db.set_projects("ana", &projects).unwrap();
+        assert_eq!(db.get_projects("ana").unwrap(), projects);
+        assert!(db.get_projects("ben").unwrap().is_empty());
     }
 
     #[test]

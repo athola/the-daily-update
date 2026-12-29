@@ -194,6 +194,26 @@ stories up to a day old at three times the usual pace or more, and `◇` marks t
 widen your view.
 [ADR 009](docs/adr/009-feed-ranking.md) explains the formula.
 
+### GitHub Projects
+
+```toml
+[github]
+user = "your-github-name"       # whose public repositories to use
+
+[github.projects]               # optional: your own words for a project
+my-app = ["ratatui", "sqlite"]
+old-experiment = []             # leave this one out
+```
+
+This adds a view, reached with `m`, of only the stories that fit your projects. The line under
+the news says which one. The app looks at your ten most recently changed public repositories,
+without forks and archived ones, and searches the news for each one's main language and topics.
+Languages with everyday names, such as Go or C, count only as a story's tag. Topics are set on
+the repository's GitHub page, under "About".
+
+Words under `[github.projects]` replace GitHub's. They also work for private repositories, and
+without `user`. No GitHub token is needed.
+
 To add a type of source in Rust, see [ADR 008](docs/adr/008-story-connectors.md).
 
 ## Usage
@@ -223,7 +243,7 @@ app saved while it was running.
 
 | Key | Action |
 |-----|--------|
-| `m` | Switch between For you, Rising and Latest |
+| `m` | Switch between For you, Rising, Latest and, if set up, your GitHub projects |
 | `c` | Show one source, the next, or all |
 | `[` / `]` | Count interests / popularity more, until you quit |
 
@@ -298,6 +318,7 @@ Design rationale is documented in `docs/adr/`:
 | [007](docs/adr/007-cache-staleness-strategy.md) | Cached startup data and pruning |
 | [008](docs/adr/008-story-connectors.md) | Story connectors, built in and custom |
 | [009](docs/adr/009-feed-ranking.md) | Ranking by interests and popularity |
+| [010](docs/adr/010-github-projects.md) | News for the reader's GitHub projects |
 
 ## Development
 

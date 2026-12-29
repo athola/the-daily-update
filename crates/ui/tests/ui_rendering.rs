@@ -11,7 +11,7 @@ use config::settings::Config;
 use data::db::Database;
 use data::models::{NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
-use ranking::Ranked;
+use ranking::{Ranked, View};
 
 // ── Test Helpers ──
 
@@ -216,6 +216,34 @@ fn the_title_names_the_view_and_the_filter() {
     assert_shows(&render(&app), &["NEWS Rising, only hackernews"]);
     app.config.connectors.clear();
     assert_shows(&render(&app), &["No sources. Add [[connectors]]"]);
+}
+
+#[test]
+fn the_projects_view_says_which_project_a_story_fits() {
+    let mut config = Config {
+        connectors: ConnectorConfig::starter_set(),
+        ..Config::default()
+    };
+    let words = vec!["ratatui".to_string()];
+    config.github.projects.insert("my-app".to_string(), words);
+    let mut app = App::new(config.clone(), Database::in_memory().unwrap());
+    app.view = View::Latest;
+    app.next_view();
+    assert_shows(
+        &render(&app),
+        &[
+            "NEWS Your projects, 50% popularity",
+            "No current stories fit your GitHub projects.",
+        ],
+    );
+
+    let db = Database::in_memory().unwrap();
+    db.store_news(&[news("Ratatui 1.0", "example.com")])
+        .unwrap();
+    let mut app = App::new(config, db);
+    app.view = View::Latest;
+    app.next_view();
+    assert_shows(&render(&app), &["Ratatui 1.0", "fits my-app (ratatui)"]);
 }
 
 // ── Status Bar ──

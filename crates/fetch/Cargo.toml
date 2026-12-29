@@ -17,6 +17,7 @@ futures = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+api = { path = "../api", features = ["test-helpers"] }
 data = { path = "../data", features = ["test-helpers"] }
 tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }

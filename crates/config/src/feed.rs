@@ -93,6 +93,29 @@ pub struct InterestsConfig {
     pub topics: BTreeMap<String, f64>,
 }
 
+/// The projects that the projects view looks for in the news
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GithubConfig {
+    /// Whose public repositories to use
+    pub user: Option<String>,
+    /// Words to look for, by project. They replace the language and topics that GitHub has
+    /// for it, and an empty list leaves it out.
+    pub projects: BTreeMap<String, Vec<String>>,
+}
+
+impl GithubConfig {
+    pub fn user(&self) -> Option<&str> {
+        let user = self.user.as_deref()?.trim();
+        (!user.is_empty()).then_some(user)
+    }
+
+    /// Whether there is anything to show in the projects view
+    pub fn is_set(&self) -> bool {
+        self.user().is_some() || self.projects.values().any(|words| !words.is_empty())
+    }
+}
+
 /// How the feed is ordered
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,6 +144,20 @@ impl Default for RankingConfig {
 #[cfg(test)]
 mod tests {
     use crate::settings::Config;
+
+    #[test]
+    fn github_is_set_by_a_user_or_by_words_for_a_project() {
+        for (text, user, is_set) in [
+            ("", None, false),
+            ("[github]\nuser = ' '", None, false),
+            ("[github]\nuser = ' ana '", Some("ana"), true),
+            ("[github.projects]\napp = []", None, false),
+            ("[github.projects]\napp = ['tui']", None, true),
+        ] {
+            let github = toml::from_str::<Config>(text).unwrap().github;
+            assert_eq!((github.user(), github.is_set()), (user, is_set), "{text}");
+        }
+    }
 
     #[test]
     fn a_connector_needs_only_a_type_and_keeps_its_own_options() {

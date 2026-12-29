@@ -7,6 +7,7 @@
 
 mod interest;
 mod popularity;
+mod projects;
 mod same_story;
 
 use std::cmp::Ordering;
@@ -14,10 +15,14 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use config::settings::Config;
-use data::models::NewsItem;
+use data::models::{NewsItem, Project};
 
 use interest::Interests;
 use popularity::{Popularity, UsualPace};
+use projects::Projects;
+
+/// The reasons name this many projects and count the rest
+const MAX_NAMED_PROJECTS: usize = 2;
 
 /// The last places in which a repeated connector counts against a story
 const RECENT_PLACES: usize = 5;
@@ -38,6 +43,8 @@ pub enum View {
     Rising,
     /// Newest first
     Latest,
+    /// Only what concerns the reader's own projects, ordered as in `ForYou`
+    Projects,
 }
 
 /// A story and why it is where it is
@@ -48,6 +55,8 @@ pub struct Ranked {
     pub also_on: Vec<String>,
     /// The reader's topics that it matches
     pub topics: Vec<String>,
+    /// The reader's projects that it concerns, in the view that asks for them
+    pub projects: Vec<String>,
     /// How fast it gathers points and comments, as a multiple of what is usual at its source
     pub pace: Option<f64>,
     pub rising: bool,
@@ -61,6 +70,7 @@ impl From<NewsItem> for Ranked {
             item,
             also_on: Vec::new(),
             topics: Vec::new(),
+            projects: Vec::new(),
             pace: None,
             rising: false,
             discovery: false,
@@ -72,6 +82,16 @@ impl Ranked {
     /// Say in a few words why the story is where it is
     pub fn reasons(&self) -> String {
         let mut reasons = Vec::new();
+        if !self.projects.is_empty() {
+            let named = self.projects.iter().take(MAX_NAMED_PROJECTS);
+            let named = named.cloned().collect::<Vec<_>>().join(", ");
+            reasons.push(
+                match self.projects.len().saturating_sub(MAX_NAMED_PROJECTS) {
+                    0 => format!("fits {named}"),
+                    more => format!("fits {named} and {more} more"),
+                },
+            );
+        }
         if !self.topics.is_empty() {
             reasons.push(format!("matches {}", self.topics.join(", ")));
         }
@@ -94,6 +114,7 @@ impl Ranked {
 #[derive(Debug, Clone)]
 pub struct Profile {
     interests: Interests,
+    projects: Projects,
     weights: HashMap<String, f64>,
     virality: f64,
     half_life_hours: f64,
@@ -107,6 +128,7 @@ impl Profile {
         let ranking = &config.ranking;
         Self {
             interests: Interests::new(&config.interests),
+            projects: Projects::new(&config.github),
             weights: config
                 .connectors
                 .iter()
@@ -125,6 +147,11 @@ impl Profile {
 
     pub fn set_virality(&mut self, virality: f64) {
         self.virality = within(virality, 0.0, 1.0, self.virality);
+    }
+
+    /// Replace the projects found on GitHub
+    pub fn set_projects(&mut self, found: &[Project]) {
+        self.projects.set(found);
     }
 
     /// 1 for a new story, and half as much after each half-life
@@ -153,6 +180,8 @@ struct Candidate {
     /// Orders the places kept for discovery, and the rising view
     popular: f64,
     words: HashSet<String>,
+    /// The reader's projects that it concerns
+    projects: Vec<String>,
     /// The closest match among the headlines already placed
     repetition: f64,
 }
@@ -184,7 +213,15 @@ pub fn rank(
     match view {
         View::Latest => {}
         View::Rising => candidates.sort_by(|a, b| b.popular.total_cmp(&a.popular)),
-        View::ForYou => return place(candidates, profile, limit),
+        View::ForYou => return place(candidates, profile, profile.explore, limit),
+        View::Projects => {
+            for candidate in &mut candidates {
+                candidate.ranked.projects = std::mem::take(&mut candidate.projects);
+            }
+            candidates.retain(|c| !c.ranked.projects.is_empty());
+            // A place for something else would not fit in here
+            return place(candidates, profile, 0.0, limit);
+        }
     }
     candidates.truncate(limit);
     candidates.into_iter().map(|c| c.ranked).collect()
@@ -240,10 +277,12 @@ fn candidate(
         score: scale * blend,
         popular: scale * level,
         words: words(&item.headline),
+        projects: profile.projects.in_story(copies),
         repetition: 0.0,
         ranked: Ranked {
             also_on,
             topics: interest.topics,
+            projects: Vec::new(),
             pace: popularity.pace,
             rising: popularity.rising,
             discovery: false,
@@ -255,9 +294,14 @@ fn candidate(
 /// Fill the places one by one. Each story counts less the more it repeats those already
 /// placed, as in maximal marginal relevance, and every so often a place goes to the most
 /// popular story that matches none of the reader's topics.
-fn place(mut candidates: Vec<Candidate>, profile: &Profile, limit: usize) -> Vec<Ranked> {
-    let explore_every = if profile.explore > 0.0 && profile.interests.has_topics() {
-        (1.0 / profile.explore).round() as usize
+fn place(
+    mut candidates: Vec<Candidate>,
+    profile: &Profile,
+    explore: f64,
+    limit: usize,
+) -> Vec<Ranked> {
+    let explore_every = if explore > 0.0 && profile.interests.has_topics() {
+        (1.0 / explore).round() as usize
     } else {
         usize::MAX
     };

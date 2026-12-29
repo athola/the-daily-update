@@ -119,6 +119,8 @@ pub struct PanelErrors {
     pub news: Option<String>,
     /// Why connectors have no new stories, by name
     pub connectors: BTreeMap<String, String>,
+    /// Why the GitHub projects could not be loaded or are out of date
+    pub projects: Option<String>,
     /// Why the past day on screen could not be loaded
     pub past_news: Option<String>,
     pub weather: Option<String>,
@@ -138,6 +140,7 @@ impl PanelErrors {
             .iter()
             .cloned()
             .chain(connectors.map(|(name, error)| format!("{name}: {error}")))
+            .chain(self.projects.iter().map(|e| format!("GitHub: {e}")))
             .collect();
         (!errors.is_empty()).then(|| errors.join("; "))
     }
@@ -152,6 +155,11 @@ impl App {
     pub fn new(config: Config, db: Database) -> Self {
         let mut errors = PanelErrors::default();
         let latest_news = or_report(db.get_latest_news(), &mut errors.news, "Saved news");
+        let mut profile = Profile::new(&config);
+        if let Some(user) = config.github.user() {
+            let projects = db.get_projects(user);
+            profile.set_projects(&or_report(projects, &mut errors.projects, "Saved projects"));
+        }
         let weather = or_report(
             db.get_weather(&config.general.default_location),
             &mut errors.weather,
@@ -195,7 +203,7 @@ impl App {
 
         let mut app = Self {
             running: true,
-            profile: Profile::new(&config),
+            profile,
             config,
             db: Arc::new(Mutex::new(db)),
             news: Vec::new(),
@@ -294,6 +302,11 @@ impl App {
                 let new_symbols = self.auto_populate_watchlist();
                 self.pending_symbols.extend(new_symbols);
             }
+            FetchUpdate::ProjectsUpdated(projects) => {
+                self.profile.set_projects(&projects);
+                self.errors.projects = None;
+                self.reorder_around_selection();
+            }
             FetchUpdate::WeatherUpdated(data) => {
                 self.weather = Some(data);
                 self.errors.weather = None;
@@ -315,6 +328,7 @@ impl App {
                 FetchSource::Connector(name) => {
                     self.errors.connectors.insert(name, message);
                 }
+                FetchSource::Projects => self.errors.projects = Some(message),
                 FetchSource::Weather => self.errors.weather = Some(message),
                 FetchSource::Stocks => self.errors.stocks = Some(message),
             },
@@ -516,7 +530,8 @@ impl App {
         self.view = match self.view {
             View::ForYou => View::Rising,
             View::Rising => View::Latest,
-            View::Latest => View::ForYou,
+            View::Latest if self.config.github.is_set() => View::Projects,
+            View::Latest | View::Projects => View::ForYou,
         };
         self.show_from_top();
     }
@@ -542,8 +557,10 @@ impl App {
     /// Shift the balance between interests and popularity until the app closes
     pub fn shift_virality(&mut self, by: f64) {
         self.profile.set_virality(self.profile.virality() + by);
-        // The other views do not use the balance, so show the one that does
-        self.view = View::ForYou;
+        // The other views do not use the balance, so show one that does
+        if self.view != View::Projects {
+            self.view = View::ForYou;
+        }
         self.show_from_top();
     }
 
@@ -812,7 +829,7 @@ impl StockBrowserState {
 mod tests {
     use super::*;
     use config::feed::ConnectorConfig;
-    use data::models::Story;
+    use data::models::{Project, Story};
     use data::test_helpers::{
         create_test_news_item, create_test_stock_data, create_test_story, create_test_weather_data,
     };
@@ -1238,6 +1255,53 @@ mod tests {
     }
 
     #[test]
+    fn the_projects_view_follows_the_projects_on_github() {
+        let project = |word: &str| Project {
+            name: "app".to_string(),
+            words: vec![word.to_string()],
+        };
+        let db = Database::in_memory().unwrap();
+        db.store_news(&[
+            post("one", "Rust news", 5, 1),
+            post("one", "Zig news", 9, 1),
+        ])
+        .unwrap();
+        db.set_projects("ana", &[project("rust")]).unwrap();
+        let config = "github.user = 'ana'\n[[connectors]]\ntype = 'x'\nname = 'one'";
+        let mut app = App::new(toml::from_str(config).unwrap(), db);
+
+        // What was saved is used until GitHub answers, and if it does not
+        for _ in 0..3 {
+            app.next_view();
+        }
+        assert_eq!((app.view, shown(&app)), (View::Projects, vec!["Rust news"]));
+        let failure = FetchUpdate::Error(FetchSource::Projects, "HTTP 500".to_string());
+        deliver(&mut app, vec![failure]);
+        assert_eq!(shown(&app), ["Rust news"]);
+        let error = app.errors.news_panel();
+        assert_eq!(error.as_deref(), Some("GitHub: HTTP 500"));
+
+        let update = FetchUpdate::ProjectsUpdated(vec![project("zig")]);
+        deliver(&mut app, vec![update]);
+        assert_eq!(shown(&app), ["Zig news"]);
+        assert_eq!(app.errors.news_panel(), None);
+
+        app.shift_virality(0.1);
+        assert_eq!(app.view, View::Projects);
+        app.next_view();
+        assert_eq!(app.view, View::ForYou);
+    }
+
+    #[test]
+    fn without_projects_there_is_no_view_for_them() {
+        let mut app = make_test_app();
+        for expected in [View::Rising, View::Latest, View::ForYou] {
+            app.next_view();
+            assert_eq!(app.view, expected);
+        }
+    }
+
+    #[test]
     fn saved_stories_of_a_removed_connector_are_not_shown() {
         let db = Database::in_memory().unwrap();
         for connector in ["one", "off", "gone"] {
@@ -1450,6 +1514,7 @@ mod tests {
         app.errors = PanelErrors {
             news: error(),
             connectors: [(NEWSAPI.to_string(), "failed".to_string())].into(),
+            projects: error(),
             weather: error(),
             stocks: error(),
             watchlist: error(),
@@ -1459,6 +1524,9 @@ mod tests {
         assert!(app.errors.stocks.is_some());
 
         deliver(&mut app, vec![newsapi(Vec::new())]);
+        let error = app.errors.news_panel();
+        assert_eq!(error.as_deref(), Some("GitHub: failed"));
+        deliver(&mut app, vec![FetchUpdate::ProjectsUpdated(Vec::new())]);
         assert!(app.errors.news_panel().is_none() && app.errors.weather.is_some());
         let weather = create_test_weather_data("Boston");
         deliver(&mut app, vec![FetchUpdate::WeatherUpdated(weather)]);
