@@ -315,7 +315,7 @@ fn to_weather_data(weather: WeatherApiResponse, alerts: AlertCheck) -> WeatherDa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{serve, serve_each, test_client};
+    use crate::test_server::{serve, serve_each, test_client};
     use crate::WeatherProvider;
 
     fn client() -> WeatherClient {

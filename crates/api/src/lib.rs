@@ -5,22 +5,14 @@ pub mod http;
 pub mod location;
 pub mod news;
 pub mod stocks;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_server;
 mod text_match;
 pub mod weather;
 
-use data::models::{NewsItem, StockData, WeatherData};
+use data::models::{StockData, WeatherData};
 
 use http::HttpError;
-
-/// Trait for news data providers
-pub trait NewsProvider: Send + Sync {
-    /// Fetch the current top headlines
-    fn fetch_top_headlines(
-        &self,
-        country: &str,
-        limit: usize,
-    ) -> impl std::future::Future<Output = Result<Vec<NewsItem>, news::NewsApiError>> + Send;
-}
 
 /// Trait for weather data providers
 pub trait WeatherProvider: Send + Sync {

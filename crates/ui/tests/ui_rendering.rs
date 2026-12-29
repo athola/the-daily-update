@@ -6,10 +6,12 @@
 use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
 use app::{App, Panel};
+use config::feed::ConnectorConfig;
 use config::settings::Config;
 use data::db::Database;
 use data::models::{NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
+use ranking::Ranked;
 
 // ── Test Helpers ──
 
@@ -39,7 +41,11 @@ fn assert_shows(output: &str, expected: &[&str]) {
 }
 
 fn empty_app() -> App {
-    App::new(Config::default(), Database::in_memory().unwrap())
+    let config = Config {
+        connectors: ConnectorConfig::starter_set(),
+        ..Config::default()
+    };
+    App::new(config, Database::in_memory().unwrap())
 }
 
 fn news(headline: &str, source: &str) -> NewsItem {
@@ -67,8 +73,8 @@ fn weather(location: &str, condition: &str) -> WeatherData {
 fn app_with_data() -> App {
     let mut app = empty_app();
     app.news = vec![
-        news("Tech stocks rally on earnings", "Reuters"),
-        news("Fed holds rates steady", "AP"),
+        news("Tech stocks rally on earnings", "Reuters").into(),
+        news("Fed holds rates steady", "AP").into(),
     ];
     app.stocks = vec![stock("SPY", 450.25, 1.5), stock("AAPL", 175.50, -0.75)];
     app.weather = Some(weather("New York", "Clear"));
@@ -158,6 +164,60 @@ fn active_panel_has_highlighted_border() {
     assert_eq!(border_colors(&app), (Color::DarkGray, Color::Cyan));
 }
 
+// ── News ──
+
+#[test]
+fn stories_show_their_numbers_and_why_they_are_there() {
+    let mut app = empty_app();
+    let post = |headline: &str, score, comments| Ranked {
+        pace: Some(4.2),
+        ..Ranked::from(NewsItem {
+            connector: "lobsters".to_string(),
+            source: None,
+            score,
+            comments,
+            ..create_test_news_item(headline)
+        })
+    };
+    app.news = vec![
+        Ranked {
+            rising: true,
+            topics: vec!["rust".to_string()],
+            also_on: vec!["hackernews".to_string()],
+            ..post("A faster parser", Some(312), Some(1))
+        },
+        Ranked {
+            discovery: true,
+            ..post("Something else", Some(1), None)
+        },
+    ];
+    let output = render(&app);
+    assert_shows(
+        &output,
+        &[
+            "NEWS For you, 50% popularity",
+            "↑ A faster parser (lobsters, 312 points, 1 comment, just now)",
+            "◇ Something else (lobsters, 1 point, just now)",
+            "matches rust · 4.2x the usual pace · also on hackernews",
+        ],
+    );
+    assert!(!output.contains("outside your interests"), "not selected");
+
+    app.news_next();
+    assert_shows(&render(&app), &["popular, outside your interests"]);
+}
+
+#[test]
+fn the_title_names_the_view_and_the_filter() {
+    let mut app = empty_app();
+    app.next_view();
+    app.next_connector();
+    app.next_connector();
+    assert_shows(&render(&app), &["NEWS Rising, only hackernews"]);
+    app.config.connectors.clear();
+    assert_shows(&render(&app), &["No sources. Add [[connectors]]"]);
+}
+
 // ── Status Bar ──
 
 #[test]
@@ -234,7 +294,7 @@ fn help_overlay_lists_every_section() {
             "Help - The Daily Update",
             "Navigation",
             "Switch panels",
-            "Date Navigation",
+            "News",
             "Jump to today",
             "Actions",
             "Refresh all data",
@@ -318,6 +378,8 @@ fn help_fits_a_standard_terminal() {
         &[
             "Quit application",
             "Show this help",
+            "More interests / popularity",
+            "Rising / off your interests",
             "Press any key to close",
         ],
     );
@@ -416,7 +478,7 @@ fn a_day_that_failed_to_load_is_not_called_empty() {
 #[test]
 fn the_selected_storys_weather_is_a_line_in_the_expanded_view() {
     let mut app = app_with_data();
-    app.news[0].location = Some("Boston, MA".to_string());
+    app.news[0].item.location = Some("Boston, MA".to_string());
     assert!(!render(&app).contains("Story:"), "collapsed");
 
     app.weather_expanded = true;

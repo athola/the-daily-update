@@ -1,11 +1,17 @@
 //! SQLite database operations
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-use super::models::{clean_text, NewsItem, StockData, WeatherData};
+use super::models::{clean_text, engagement, NewsItem, Snapshot, StockData, WeatherData};
+
+/// A change in popularity over less time than this is mostly noise
+const MIN_SNAPSHOT_AGE: Duration = Duration::minutes(30);
+
+/// Separates tags in their column. `clean_text` removes it from the tags themselves.
+const TAG_SEPARATOR: &str = "\n";
 
 /// Database wrapper
 pub struct Database {
@@ -59,6 +65,16 @@ impl Database {
                 fetched_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
 
+            -- How popular each story was at each fetch, to see which ones are taking off
+            CREATE TABLE IF NOT EXISTS observations (
+                connector TEXT NOT NULL,
+                story_id TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                score INTEGER,
+                comments INTEGER,
+                PRIMARY KEY (connector, story_id, observed_at)
+            ) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS weather (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 location TEXT NOT NULL,
@@ -101,6 +117,17 @@ impl Database {
 
         // Databases created before these columns existed keep their old tables
         self.add_missing_column("news", "location", "TEXT")?;
+        // Until connectors existed, all news came from NewsAPI
+        self.add_missing_column("news", "connector", "TEXT NOT NULL DEFAULT 'newsapi'")?;
+        self.add_missing_column("news", "story_id", "TEXT")?;
+        self.add_missing_column("news", "tags", "TEXT NOT NULL DEFAULT ''")?;
+        self.add_missing_column("news", "score", "INTEGER")?;
+        self.add_missing_column("news", "comments", "INTEGER")?;
+        self.add_missing_column("news", "dated", "INTEGER NOT NULL DEFAULT 1")?;
+        self.conn.execute_batch(
+            "UPDATE news SET story_id = COALESCE(url, headline) WHERE story_id IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_news_story ON news(connector, story_id);",
+        )?;
         self.add_missing_column(
             "weather",
             "alerts_unavailable",
@@ -125,28 +152,14 @@ impl Database {
 
     // === News Operations ===
 
-    fn insert_news(&self, item: &NewsItem, fetched_at: DateTime<Utc>) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO news (headline, source, url, location, published_at, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                item.headline,
-                item.source,
-                item.url,
-                item.location,
-                item.published_at.to_rfc3339(),
-                fetched_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Get the most recently stored batch of headlines, in the order the API sent them
-    pub fn get_latest_news(&self, limit: usize) -> Result<Vec<NewsItem>> {
+    /// Get the latest batch of each connector, in the order the source sent it
+    pub fn get_latest_news(&self) -> Result<Vec<NewsItem>> {
         self.query_news(
-            "WHERE fetched_at = (SELECT fetched_at FROM news ORDER BY id DESC LIMIT 1)
-             ORDER BY id LIMIT ?1",
-            params![limit],
+            "WHERE fetched_at = (SELECT latest.fetched_at FROM news latest
+                                 WHERE latest.connector = news.connector
+                                 ORDER BY latest.id DESC LIMIT 1)
+             ORDER BY id",
+            [],
         )
     }
 
@@ -166,11 +179,12 @@ impl Database {
 
     fn query_news(&self, clause: &str, params: impl rusqlite::Params) -> Result<Vec<NewsItem>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT headline, source, url, location, published_at, fetched_at
+            "SELECT headline, source, url, location, published_at, fetched_at,
+                    connector, story_id, tags, score, comments, dated
              FROM news {clause}"
         ))?;
 
-        let items = stmt
+        let mut items = stmt
             .query_map(params, |row| {
                 Ok(NewsItem {
                     headline: clean_text(&row.get::<_, String>(0)?),
@@ -179,38 +193,151 @@ impl Database {
                     location: clean_column(row, 3)?,
                     published_at: parse_datetime(row.get::<_, String>(4)?),
                     fetched_at: parse_datetime(row.get::<_, String>(5)?),
+                    connector: row.get(6)?,
+                    id: row.get(7)?,
+                    tags: row
+                        .get::<_, String>(8)?
+                        .split(TAG_SEPARATOR)
+                        .map(clean_text)
+                        .filter(|tag| !tag.is_empty())
+                        .collect(),
+                    score: row.get(9)?,
+                    comments: row.get(10)?,
+                    dated: row.get(11)?,
+                    earlier: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        for item in &mut items {
+            item.earlier = self.snapshot_before(item)?;
+        }
         Ok(items)
     }
 
-    /// Atomically store a batch of headlines, replacing earlier copies of the same stories.
-    /// Older stories are kept so past days can be browsed. The whole batch gets the first
-    /// item's fetch time, which is how `get_latest_news` finds it again.
-    pub fn store_news(&self, items: &[NewsItem]) -> Result<()> {
+    /// How popular a story was at the last fetch that is long enough ago to compare with
+    fn snapshot_before(&self, item: &NewsItem) -> Result<Option<Snapshot>> {
+        let latest = item.fetched_at - MIN_SNAPSHOT_AGE;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT observed_at, score, comments FROM observations
+             WHERE connector = ?1 AND story_id = ?2 AND observed_at <= ?3
+             ORDER BY observed_at DESC LIMIT 1",
+        )?;
+        let snapshot = stmt
+            .query_row(
+                params![item.connector, item.id, latest.to_rfc3339()],
+                |row| {
+                    Ok(engagement(row.get(1)?, row.get(2)?)
+                        .map(|engagement| (row.get(0), engagement)))
+                },
+            )
+            .optional()?
+            .flatten();
+        snapshot
+            .map(|(at, engagement)| {
+                Ok(Snapshot {
+                    at: parse_datetime(at?),
+                    engagement,
+                })
+            })
+            .transpose()
+    }
+
+    /// Atomically store one connector's batch, replacing its earlier copies of the same
+    /// stories. Older stories are kept so past days can be browsed. The whole batch gets
+    /// the first item's fetch time, which is how `get_latest_news` finds it again.
+    ///
+    /// Returns the batch with what earlier fetches add: how popular each story was, and
+    /// when an undated one first appeared.
+    pub fn store_news(&self, items: &[NewsItem]) -> Result<Vec<NewsItem>> {
         let Some(fetched_at) = items.first().map(|item| item.fetched_at) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let tx = self.conn.unchecked_transaction()?;
+        let mut stored = Vec::with_capacity(items.len());
         for item in items {
+            let mut item = NewsItem {
+                fetched_at,
+                ..item.clone()
+            };
+            if !item.dated {
+                if let Some(first_seen) = self.publication_time(&item)? {
+                    item.published_at = first_seen;
+                }
+            }
             tx.execute(
-                "DELETE FROM news WHERE url = ?1 OR (?1 IS NULL AND headline = ?2)",
-                params![item.url, item.headline],
+                "DELETE FROM news WHERE connector = ?1 AND story_id = ?2",
+                [&item.connector, &item.id],
             )?;
-            self.insert_news(item, fetched_at)?;
+            self.insert_news(&item)?;
+            item.earlier = self.snapshot_before(&item)?;
+            if item.engagement().is_some() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO observations
+                         (connector, story_id, observed_at, score, comments)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        item.connector,
+                        item.id,
+                        fetched_at.to_rfc3339(),
+                        item.score,
+                        item.comments
+                    ],
+                )?;
+            }
+            stored.push(item);
         }
         tx.commit()?;
+        Ok(stored)
+    }
+
+    fn publication_time(&self, item: &NewsItem) -> Result<Option<DateTime<Utc>>> {
+        let stored = self
+            .conn
+            .query_row(
+                "SELECT published_at FROM news WHERE connector = ?1 AND story_id = ?2",
+                [&item.connector, &item.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(stored.map(parse_datetime))
+    }
+
+    fn insert_news(&self, item: &NewsItem) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO news (headline, source, url, location, published_at, fetched_at,
+                               connector, story_id, tags, score, comments, dated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                item.headline,
+                item.source,
+                item.url,
+                item.location,
+                item.published_at.to_rfc3339(),
+                item.fetched_at.to_rfc3339(),
+                item.connector,
+                item.id,
+                item.tags.join(TAG_SEPARATOR),
+                item.score,
+                item.comments,
+                item.dated,
+            ],
+        )?;
         Ok(())
     }
 
-    /// Delete news older than the specified number of days
+    /// Delete news older than the specified number of days, by its publication, and
+    /// observations by when they were made
     pub fn prune_news_older_than_days(&self, days: u32) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM news WHERE published_at < strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?1)",
-            [format!("-{} days", days)],
-        )?;
+        for (table, column) in [("news", "published_at"), ("observations", "observed_at")] {
+            self.conn.execute(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE {column} < strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?1)"
+                ),
+                [format!("-{} days", days)],
+            )?;
+        }
         Ok(())
     }
 
@@ -392,10 +519,9 @@ mod tests {
     use crate::test_helpers::{
         create_test_news_item, create_test_stock_data, create_test_weather_data,
     };
-    use chrono::Duration;
 
     fn headlines(db: &Database) -> Vec<String> {
-        let news = db.get_latest_news(10).unwrap();
+        let news = db.get_latest_news().unwrap();
         news.into_iter().map(|n| n.headline).collect()
     }
 
@@ -409,7 +535,7 @@ mod tests {
     #[test]
     fn new_database_is_empty() {
         let db = Database::in_memory().unwrap();
-        assert!(db.get_latest_news(10).unwrap().is_empty());
+        assert!(db.get_latest_news().unwrap().is_empty());
         assert!(db.get_weather("New York").unwrap().is_none());
         assert!(db.get_watchlist().unwrap().is_empty());
         assert!(db.get_watchlist_stocks().unwrap().is_empty());
@@ -426,7 +552,7 @@ mod tests {
         };
         db.store_news(std::slice::from_ref(&item)).unwrap();
 
-        let stored = &db.get_latest_news(1).unwrap()[0];
+        let stored = &db.get_latest_news().unwrap()[0];
         assert_eq!(stored.headline, item.headline);
         assert_eq!(stored.source, item.source);
         assert_eq!(stored.url, item.url);
@@ -446,7 +572,7 @@ mod tests {
         }])
         .unwrap();
 
-        let stored = &db.get_latest_news(1).unwrap()[0];
+        let stored = &db.get_latest_news().unwrap()[0];
         assert!(stored.source.is_none());
         assert!(stored.url.is_none());
         assert!(stored.location.is_none());
@@ -456,6 +582,7 @@ mod tests {
         items
             .iter()
             .map(|(headline, age)| NewsItem {
+                id: headline.to_string(),
                 url: Some(format!("https://example.com/{headline}")),
                 ..news_aged(headline, *age)
             })
@@ -475,7 +602,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(headlines(&db), ["lead", "second", "third"]);
-        assert_eq!(db.get_latest_news(2).unwrap().len(), 2);
     }
 
     #[test]
@@ -599,18 +725,28 @@ mod tests {
                  alert_severity TEXT,
                  fetched_at TEXT DEFAULT CURRENT_TIMESTAMP
              );
+             INSERT INTO news (headline, url, published_at, fetched_at)
+                 VALUES ('old', 'https://example.com', '2025-12-01T00:00:00+00:00',
+                         '2025-12-01T00:00:00+00:00');
              INSERT INTO weather (location, fetched_at)
                  VALUES ('Miami, FL', '2025-12-01T00:00:00+00:00');",
         )
         .unwrap();
         let db = Database::from_connection(conn).unwrap();
+        let old = &db.get_latest_news().unwrap()[0];
+        assert_eq!(
+            (&*old.connector, &*old.id),
+            ("newsapi", "https://example.com")
+        );
+        assert!(old.dated && old.tags.is_empty() && old.score.is_none());
+        // The same story replaces the old row
         db.store_news(&[NewsItem {
             location: Some("Miami, FL".to_string()),
             ..create_test_news_item("story")
         }])
         .unwrap();
         assert_eq!(
-            db.get_latest_news(1).unwrap()[0].location.as_deref(),
+            db.get_latest_news().unwrap()[0].location.as_deref(),
             Some("Miami, FL")
         );
         let weather = db.get_weather("Miami, FL").unwrap().unwrap();
@@ -650,18 +786,19 @@ mod tests {
     }
 
     #[test]
-    fn a_story_is_recognised_by_url_or_else_by_headline() {
+    fn a_story_is_recognised_by_its_connector_and_id() {
         for (first, second, stored) in [
-            (("a", Some("1")), ("b", Some("1")), 1),
-            (("a", Some("1")), ("a", Some("2")), 2),
-            (("a", None), ("a", None), 1),
-            (("a", None), ("b", None), 2),
+            (("hn", "1"), ("hn", "1"), 1),
+            (("hn", "1"), ("hn", "2"), 2),
+            // The same link on two sites keeps both, with their own points
+            (("hn", "1"), ("lobsters", "1"), 2),
         ] {
             let db = Database::in_memory().unwrap();
-            for (headline, url) in [first, second] {
+            for (connector, id) in [first, second] {
                 db.store_news(&[NewsItem {
-                    url: url.map(str::to_string),
-                    ..create_test_news_item(headline)
+                    connector: connector.to_string(),
+                    id: id.to_string(),
+                    ..create_test_news_item("same")
                 }])
                 .unwrap();
             }
@@ -670,6 +807,77 @@ mod tests {
                 .get_news_between(now - Duration::days(1), now + Duration::days(1), 10)
                 .unwrap();
             assert_eq!(news.len(), stored, "{first:?} then {second:?}");
+        }
+    }
+
+    #[test]
+    fn each_connector_keeps_its_own_latest_batch() {
+        let db = Database::in_memory().unwrap();
+        let store = |connector: &str, ids: &[&str]| {
+            let items: Vec<_> = ids
+                .iter()
+                .map(|id| NewsItem {
+                    connector: connector.to_string(),
+                    id: id.to_string(),
+                    ..create_test_news_item(id)
+                })
+                .collect();
+            db.store_news(&items).unwrap();
+        };
+        store("hn", &["h1", "h2"]);
+        store("lobsters", &["l1"]);
+        store("hn", &["h3", "h2"]);
+        assert_eq!(headlines(&db), ["l1", "h3", "h2"]);
+    }
+
+    #[test]
+    fn popularity_is_compared_with_an_earlier_fetch() {
+        let db = Database::in_memory().unwrap();
+        let now = Utc::now();
+        let fetch = |minutes_ago: i64, score: u32| {
+            let item = NewsItem {
+                score: Some(score),
+                comments: Some(10),
+                tags: vec!["rust".to_string(), "async io".to_string()],
+                fetched_at: now - Duration::minutes(minutes_ago),
+                ..create_test_news_item("rising")
+            };
+            db.store_news(&[item]).unwrap().remove(0)
+        };
+        assert_eq!(fetch(100, 20).earlier, None);
+        fetch(40, 50);
+        // Ten minutes are too short to compare
+        fetch(10, 90);
+        let latest = fetch(0, 100);
+
+        let snapshot = Snapshot {
+            at: now - Duration::minutes(40),
+            engagement: 55.0,
+        };
+        assert_eq!(latest.earlier, Some(snapshot));
+        assert_eq!(db.get_latest_news().unwrap(), [latest]);
+
+        db.execute_batch(
+            "UPDATE observations SET observed_at = '2020-01-01T00:00:00+00:00'
+                          WHERE score = 50",
+        )
+        .unwrap();
+        db.prune_news_older_than_days(7).unwrap();
+        let left: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM observations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 3);
+    }
+
+    #[test]
+    fn a_story_without_a_date_keeps_the_time_it_was_first_seen() {
+        let db = Database::in_memory().unwrap();
+        let first = Utc::now() - Duration::hours(5);
+        for fetched_at in [first, Utc::now()] {
+            let story = crate::test_helpers::create_test_story("undated");
+            let item = NewsItem::new(story, "feed", fetched_at);
+            assert_eq!(db.store_news(&[item]).unwrap()[0].published_at, first);
         }
     }
 
@@ -685,7 +893,7 @@ mod tests {
         ] {
             db.store_news(&[NewsItem {
                 published_at,
-                url: None,
+                id: headline.to_string(),
                 ..create_test_news_item(headline)
             }])
             .unwrap();

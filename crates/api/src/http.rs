@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use data::models::clean_text;
-use reqwest::{redirect, Client, ClientBuilder, RequestBuilder, StatusCode};
+use reqwest::{redirect, Client, ClientBuilder, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -13,8 +13,11 @@ const USER_AGENT: &str = concat!(
     " (https://github.com/athola/the-daily-update)"
 );
 
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Largest reply read from any source
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 200;
+const MAX_REDIRECTS: usize = 5;
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a request failed. Messages are shown in the UI, so they never contain the
 /// URL: OpenWeatherMap takes the API key as a query parameter.
@@ -62,18 +65,32 @@ impl HttpError {
     }
 }
 
-/// HTTP client shared by all providers
-pub(crate) fn http_client() -> Result<Client, HttpError> {
+/// HTTP client for the built-in providers
+pub fn http_client() -> Result<Client, HttpError> {
     Ok(client_builder().build()?)
 }
 
-fn client_builder() -> ClientBuilder {
+pub(crate) fn client_builder() -> ClientBuilder {
     Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(30))
+        .timeout(TIMEOUT)
         .https_only(true)
         .referer(false)
         .redirect(same_host_redirects())
+}
+
+/// HTTP client for an address the user chose. Plain HTTP works only if the address asks
+/// for it, as a server on the local network may. Feeds often move to another host, which
+/// is followed unless `private` headers would go along.
+pub fn client_for(url: &Url, private: bool) -> Result<Client, HttpError> {
+    let plain = url.scheme() == "http";
+    let builder = client_builder().https_only(!plain);
+    let builder = if private {
+        builder
+    } else {
+        builder.redirect(redirect::Policy::limited(MAX_REDIRECTS))
+    };
+    Ok(builder.build()?)
 }
 
 /// API keys travel in custom headers and query strings, which reqwest would pass on
@@ -81,7 +98,7 @@ fn client_builder() -> ClientBuilder {
 fn same_host_redirects() -> redirect::Policy {
     redirect::Policy::custom(|attempt| {
         let original = attempt.previous().first().and_then(|url| url.host_str());
-        if original != attempt.url().host_str() || attempt.previous().len() > 5 {
+        if original != attempt.url().host_str() || attempt.previous().len() > MAX_REDIRECTS {
             attempt.stop()
         } else {
             attempt.follow()
@@ -90,9 +107,12 @@ fn same_host_redirects() -> redirect::Policy {
 }
 
 /// Send a request and decode its JSON body
-pub(crate) async fn fetch_json<T: DeserializeOwned>(
-    request: RequestBuilder,
-) -> Result<T, HttpError> {
+pub async fn fetch_json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, HttpError> {
+    Ok(serde_json::from_slice(&fetch_bytes(request).await?)?)
+}
+
+/// Send a request and return its body
+pub async fn fetch_bytes(request: RequestBuilder) -> Result<Vec<u8>, HttpError> {
     let mut response = request.send().await?;
     let status = response.status();
 
@@ -110,7 +130,7 @@ pub(crate) async fn fetch_json<T: DeserializeOwned>(
             message: error_message(&body),
         });
     }
-    Ok(serde_json::from_slice(&body)?)
+    Ok(body)
 }
 
 /// Extract a short message from an error body: the providers' JSON message field
@@ -130,50 +150,9 @@ fn error_message(body: &[u8]) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::sync::mpsc;
-
-    /// Serve one canned response on localhost and return the server's base URL
-    pub(crate) fn serve(status: &str, headers: &str, body: &str) -> String {
-        serve_each(&[(status, headers, body)]).0
-    }
-
-    /// Serve canned responses in turn, passing on the requests they answered
-    pub(crate) fn serve_each(responses: &[(&str, &str, &str)]) -> (String, mpsc::Receiver<String>) {
-        let responses: Vec<String> = responses
-            .iter()
-            .map(|(status, headers, body)| {
-                format!(
-                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-            })
-            .collect();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (tx, requests) = mpsc::channel();
-        std::thread::spawn(move || {
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 4096];
-                let length = stream.read(&mut request).unwrap_or(0);
-                let _ = tx.send(String::from_utf8_lossy(&request[..length]).into_owned());
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        (url, requests)
-    }
-
-    /// A client that can reach the test servers, which do not use HTTPS
-    pub(crate) fn test_client() -> Client {
-        client_builder()
-            .https_only(false)
-            .no_proxy()
-            .build()
-            .unwrap()
-    }
+    use crate::test_server::{serve, test_client};
 
     async fn fetch(status: &str, body: &str) -> Result<Vec<i32>, HttpError> {
         let url = serve(status, "", body);

@@ -3,6 +3,9 @@
 use app::App;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+/// How far one key press shifts the balance between interests and popularity
+const VIRALITY_STEP: f64 = 0.1;
+
 /// Apply a key press to the application
 pub fn handle_key(app: &mut App, key: KeyEvent) {
     // Windows also reports key releases
@@ -56,6 +59,12 @@ fn handle_main_key(app: &mut App, code: KeyCode) {
         KeyCode::Char('l') if vim_mode => app.date_next(),
         KeyCode::Char('d') => app.date_today(),
 
+        // Order of the news
+        KeyCode::Char('m') => app.next_view(),
+        KeyCode::Char('c') => app.next_connector(),
+        KeyCode::Char('[') => app.shift_virality(-VIRALITY_STEP),
+        KeyCode::Char(']') => app.shift_virality(VIRALITY_STEP),
+
         // Headline selection
         KeyCode::Up => app.news_prev(),
         KeyCode::Down => app.news_next(),
@@ -69,12 +78,18 @@ fn handle_main_key(app: &mut App, code: KeyCode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use config::feed::ConnectorConfig;
     use config::settings::Config;
     use data::db::Database;
     use data::test_helpers::create_test_news_item;
+    use ranking::View;
 
     fn test_app() -> App {
-        App::new(Config::default(), Database::in_memory().unwrap())
+        let config = Config {
+            connectors: vec![ConnectorConfig::new("hackernews")],
+            ..Config::default()
+        };
+        App::new(config, Database::in_memory().unwrap())
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -156,7 +171,9 @@ mod tests {
     fn main_keys_do_what_the_help_says() {
         let mut app = test_app();
         app.config.general.vim_mode = true;
-        app.news = ["a", "b", "c"].map(create_test_news_item).into();
+        app.news = ["a", "b", "c"]
+            .map(|h| create_test_news_item(h).into())
+            .into();
 
         for (code, selected) in [
             (KeyCode::Down, 1),
@@ -179,6 +196,16 @@ mod tests {
             let shown = (today - app.effective_date()).num_days();
             assert_eq!(shown, days_back, "{code:?}");
         }
+
+        let percent = |app: &App| (app.virality() * 100.0).round();
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(percent(&app), 60.0);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(percent(&app), 50.0);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.view, View::Rising);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.connector.as_deref(), Some("hackernews"));
 
         for code in [KeyCode::Tab, KeyCode::BackTab] {
             let before = app.active_panel;

@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use config::ApiKey;
-use data::models::{clean_text, NewsItem};
+use data::models::{clean_text, Story};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use thiserror::Error;
@@ -78,31 +78,29 @@ impl NewsClient {
             .header("X-Api-Key", self.api_key.as_str())
             .query(&[("country", country), ("pageSize", &limit.to_string())])
     }
-}
 
-impl crate::NewsProvider for NewsClient {
-    async fn fetch_top_headlines(
+    /// Fetch the current top headlines
+    pub async fn fetch_top_headlines(
         &self,
         country: &str,
         limit: usize,
-    ) -> Result<Vec<NewsItem>, NewsApiError> {
+    ) -> Result<Vec<Story>, NewsApiError> {
         let response = fetch_json(self.headlines_request(country, limit)).await?;
         parse_headlines(response, limit)
     }
 }
 
-fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<NewsItem>, NewsApiError> {
+fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<Story>, NewsApiError> {
     if response.status != "ok" {
         let message = response.message.as_deref().unwrap_or("Unknown API error");
         return Err(NewsApiError::ApiError(clean_text(message)));
     }
 
-    let fetched_at = Utc::now();
     let articles = response.articles.unwrap_or_default();
     let received = articles.len();
-    let news: Vec<NewsItem> = articles
+    let news: Vec<Story> = articles
         .into_iter()
-        .filter_map(|article| to_news_item(article, fetched_at))
+        .filter_map(to_story)
         .take(limit)
         .collect();
     if news.len() < received.min(limit) {
@@ -115,7 +113,7 @@ fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<NewsIt
 }
 
 /// Convert an article, or skip it if it has no usable title or date
-fn to_news_item(article: NewsApiArticle, fetched_at: DateTime<Utc>) -> Option<NewsItem> {
+fn to_story(article: NewsApiArticle) -> Option<Story> {
     let source = article.source.and_then(|s| s.name).map(|s| clean_text(&s));
     let headline = clean_text(&article.title?);
     let headline = without_publisher(&headline, source.as_deref()).to_string();
@@ -127,13 +125,13 @@ fn to_news_item(article: NewsApiArticle, fetched_at: DateTime<Utc>) -> Option<Ne
         .with_timezone(&Utc);
     let location = extract_location_from_news(&headline, article.description.as_deref());
 
-    Some(NewsItem {
+    Some(Story {
         headline,
         source,
         url: article.url,
         location,
-        published_at,
-        fetched_at,
+        published_at: Some(published_at),
+        ..Story::default()
     })
 }
 
@@ -154,7 +152,7 @@ fn without_publisher<'a>(headline: &'a str, source: Option<&str>) -> &'a str {
 mod tests {
     use super::*;
 
-    fn parse(json: &str, limit: usize) -> Result<Vec<NewsItem>, NewsApiError> {
+    fn parse(json: &str, limit: usize) -> Result<Vec<Story>, NewsApiError> {
         parse_headlines(serde_json::from_str(json).unwrap(), limit)
     }
 
@@ -187,7 +185,7 @@ mod tests {
         assert_eq!(news[0].source.as_deref(), Some("CNN"));
         assert_eq!(news[0].location.as_deref(), Some("Miami, FL"));
         assert_eq!(
-            news[0].published_at.to_rfc3339(),
+            news[0].published_at.unwrap().to_rfc3339(),
             "2026-01-02T03:04:05+00:00"
         );
     }
@@ -217,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_shares_its_fetch_time_and_finds_cities_in_descriptions() {
+    fn cities_are_found_in_descriptions() {
         let news = parse(
             r#"{"status": "ok", "articles": [
                 {"title": "One", "description": "Crews in Seattle",
@@ -227,7 +225,6 @@ mod tests {
             10,
         )
         .unwrap();
-        assert_eq!(news[0].fetched_at, news[1].fetched_at);
         assert_eq!(news[0].location.as_deref(), Some("Seattle, WA"));
         assert_eq!(news[1].location, None);
     }

@@ -17,6 +17,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+# Local HTTP servers for the tests of other crates
+test-helpers = []
+
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }
 tokio = { workspace = true }

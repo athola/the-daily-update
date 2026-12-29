@@ -78,9 +78,9 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     // Keybindings
     let keybinds = if app.config.general.vim_mode {
-        "[h/l] Date  [j/k] Nav  [Tab] Switch  [r] Refresh  [?] Help  [q] Quit"
+        "[h/l] Date  [j/k] Nav  [m] View  [c] Source  [r] Refresh  [?] Help  [q] Quit"
     } else {
-        "[←/→] Date  [↑/↓] Nav  [Tab] Switch  [r] Refresh  [?] Help  [q] Quit"
+        "[←/→] Date  [↑/↓] Nav  [m] View  [c] Source  [r] Refresh  [?] Help  [q] Quit"
     };
 
     spans.push(Span::styled(keybinds, Style::default().fg(Color::DarkGray)));

@@ -21,16 +21,92 @@ pub fn clean_text(text: &str) -> String {
     cleaned
 }
 
-/// A news headline from NewsAPI
-#[derive(Debug, Clone)]
-pub struct NewsItem {
+/// A story as a connector delivers it
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Story {
+    /// The source's own name for the story. Left empty, its URL or headline is used.
+    pub id: String,
     pub headline: String,
     pub source: Option<String>,
     pub url: Option<String>,
     /// US city the story names, if any
     pub location: Option<String>,
+    pub tags: Vec<String>,
+    /// Points or votes, if the source counts them
+    pub score: Option<u32>,
+    pub comments: Option<u32>,
+    pub published_at: Option<DateTime<Utc>>,
+}
+
+/// A story in the feed
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewsItem {
+    /// Name of the connector that delivered it
+    pub connector: String,
+    /// Identifies the story within its connector
+    pub id: String,
+    pub headline: String,
+    pub source: Option<String>,
+    pub url: Option<String>,
+    /// US city the story names, if any
+    pub location: Option<String>,
+    pub tags: Vec<String>,
+    /// Points or votes, if the source counts them
+    pub score: Option<u32>,
+    pub comments: Option<u32>,
     pub published_at: DateTime<Utc>,
+    /// Whether the source gave the date. If not, it is when the story was first seen.
+    pub dated: bool,
     pub fetched_at: DateTime<Utc>,
+    /// How the story stood some time before `fetched_at`, if it was seen then
+    pub earlier: Option<Snapshot>,
+}
+
+/// A story's popularity at one moment
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Snapshot {
+    pub at: DateTime<Utc>,
+    pub engagement: f64,
+}
+
+/// Points plus half the comments, the share lobste.rs gives them. None if the source
+/// counts neither.
+pub fn engagement(score: Option<u32>, comments: Option<u32>) -> Option<f64> {
+    if score.is_none() && comments.is_none() {
+        return None;
+    }
+    let count = |n: Option<u32>| f64::from(n.unwrap_or(0));
+    Some(count(score) + count(comments) / 2.0)
+}
+
+impl NewsItem {
+    /// Add what the connector does not know: its name in the config, and the time
+    pub fn new(story: Story, connector: &str, fetched_at: DateTime<Utc>) -> Self {
+        let id = if story.id.is_empty() {
+            story.url.clone().unwrap_or_else(|| story.headline.clone())
+        } else {
+            story.id
+        };
+        Self {
+            connector: connector.to_string(),
+            id,
+            headline: story.headline,
+            source: story.source,
+            url: story.url,
+            location: story.location,
+            tags: story.tags,
+            score: story.score,
+            comments: story.comments,
+            published_at: story.published_at.unwrap_or(fetched_at),
+            dated: story.published_at.is_some(),
+            fetched_at,
+            earlier: None,
+        }
+    }
+
+    pub fn engagement(&self) -> Option<f64> {
+        engagement(self.score, self.comments)
+    }
 }
 
 /// Weather data from OpenWeatherMap

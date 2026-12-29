@@ -1,0 +1,27 @@
+[package]
+name = "connectors"
+description = "Sources of stories for the feed, built in and configured by the user"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log = { workspace = true }
+api = { workspace = true }
+chrono = { workspace = true }
+config = { workspace = true }
+data = { workspace = true }
+feed-rs = { workspace = true }
+futures = { workspace = true }
+process-wrap = { workspace = true }
+reqwest = { workspace = true }
+rmcp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+api = { path = "../api", features = ["test-helpers"] }

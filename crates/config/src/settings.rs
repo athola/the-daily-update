@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::feed::{ConnectorConfig, InterestsConfig, RankingConfig, NEWSAPI};
 use crate::ApiKey;
 
 /// Every key the config file may contain, by section
@@ -21,7 +22,15 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         "apis",
         &["news_api_key", "weather_api_key", "tiingo_api_key"],
     ),
+    ("interests", &["mute", "topics"]),
+    (
+        "ranking",
+        &["virality", "half_life_hours", "diversity", "explore"],
+    ),
 ];
+
+/// A list of tables, whose entries each connector checks for itself
+const CONNECTORS: &str = "connectors";
 
 /// Main configuration structure
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -31,6 +40,11 @@ pub struct Config {
     pub ui: UiConfig,
     /// Keys stored in the config file
     pub apis: ApiConfig,
+    pub interests: InterestsConfig,
+    pub ranking: RankingConfig,
+    /// Where stories come from. Empty by default, so that nothing is fetched unasked;
+    /// loading a file without this section gives the starter set.
+    pub connectors: Vec<ConnectorConfig>,
     /// Keys from environment variables. These are never written to disk.
     #[serde(skip)]
     pub env_apis: ApiConfig,
@@ -141,16 +155,23 @@ impl Config {
     }
 
     fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut config: Config = if path.exists() {
+        let mut config = if path.exists() {
             restrict_to_owner(path);
             let content = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config from {:?}", path))?;
             let parse_error = |e| parse_error(path, &content, &e);
             let mut config: Config = toml::from_str(&content).map_err(parse_error)?;
-            config.unknown_keys = unknown_keys(&content.parse().map_err(parse_error)?);
+            let file: toml::Table = content.parse().map_err(parse_error)?;
+            config.unknown_keys = unknown_keys(&file);
+            if !file.contains_key(CONNECTORS) {
+                config.connectors = ConnectorConfig::starter_set();
+            }
             config
         } else {
-            Config::default()
+            Config {
+                connectors: ConnectorConfig::starter_set(),
+                ..Config::default()
+            }
         };
 
         config.env_apis = ApiConfig {
@@ -202,16 +223,21 @@ impl Config {
         self.missing_api_keys().is_empty()
     }
 
-    /// Get the environment variable names of missing, blank or malformed API keys
+    /// Get the environment variable names of missing, blank or malformed API keys.
+    /// The news key is needed only while a NewsAPI connector is enabled.
     pub fn missing_api_keys(&self) -> Vec<&'static str> {
         let keys = self.api_keys();
+        let uses_newsapi = self
+            .connectors
+            .iter()
+            .any(|c| c.enabled && c.kind == NEWSAPI);
         [
-            ("NEWS_API_KEY", keys.news),
-            ("WEATHER_API_KEY", keys.weather),
-            ("TIINGO_API_KEY", keys.tiingo),
+            ("NEWS_API_KEY", uses_newsapi && keys.news.is_none()),
+            ("WEATHER_API_KEY", keys.weather.is_none()),
+            ("TIINGO_API_KEY", keys.tiingo.is_none()),
         ]
         .into_iter()
-        .filter(|(_, key)| key.is_none())
+        .filter(|(_, missing)| *missing)
         .map(|(name, _)| name)
         .collect()
     }
@@ -229,6 +255,7 @@ fn unknown_keys(file: &toml::Table) -> Vec<String> {
                     .filter(|key| !keys.contains(&key.as_str()))
                     .map(|key| format!("{section}.{key}")),
             ),
+            _ if section == CONNECTORS => {}
             _ => unknown.push(section.clone()),
         }
     }
@@ -428,9 +455,52 @@ mod tests {
         assert!(restored.apis.weather_api_key.is_none());
     }
 
+    fn with_newsapi() -> Config {
+        Config {
+            connectors: vec![ConnectorConfig::new(NEWSAPI)],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn the_news_key_is_needed_only_by_an_enabled_newsapi_connector() {
+        let mut config = with_newsapi();
+        config.connectors[0].enabled = false;
+        config.connectors.push(ConnectorConfig::new("hackernews"));
+        assert_eq!(
+            config.missing_api_keys(),
+            ["WEATHER_API_KEY", "TIINGO_API_KEY"]
+        );
+    }
+
+    #[test]
+    fn connectors_start_with_a_set_that_an_empty_list_turns_off() {
+        let dir = TempDir::new("connectors");
+        let path = dir.config();
+        let kinds = |config: &Config| -> Vec<String> {
+            config.connectors.iter().map(|c| c.kind.clone()).collect()
+        };
+        let starter = ["newsapi", "hackernews", "lobsters"];
+
+        // No file yet, a file from an earlier version, and one saved by the wizard
+        let config = Config::load_from(&path, |_| None).unwrap();
+        assert_eq!(kinds(&config), starter);
+        fs::write(&path, "[general]").unwrap();
+        let config = Config::load_from(&path, |_| None).unwrap();
+        assert_eq!(kinds(&config), starter);
+        config.save_to(&path).unwrap();
+        let config = Config::load_from(&path, |_| None).unwrap();
+        assert_eq!(kinds(&config), starter);
+        assert!(config.unknown_keys.is_empty(), "{config:?}");
+
+        fs::write(&path, "connectors = []").unwrap();
+        let config = Config::load_from(&path, |_| None).unwrap();
+        assert!(config.connectors.is_empty() && config.unknown_keys.is_empty());
+    }
+
     #[test]
     fn missing_keys_shrink_as_keys_are_set() {
-        let mut config = Config::default();
+        let mut config = with_newsapi();
         assert_eq!(
             config.missing_api_keys(),
             ["NEWS_API_KEY", "WEATHER_API_KEY", "TIINGO_API_KEY"]
@@ -448,7 +518,7 @@ mod tests {
 
     #[test]
     fn blank_and_malformed_keys_count_as_missing() {
-        let mut config = Config::default();
+        let mut config = with_newsapi();
         config.apis.news_api_key = Some(String::new());
         config.apis.weather_api_key = Some("  ".to_string());
         config.apis.tiingo_api_key = Some("\"quoted\"".to_string());

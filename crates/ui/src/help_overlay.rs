@@ -14,8 +14,8 @@ use super::layout::centered_rect;
 
 /// Render the help overlay
 pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
-    // Calculate modal area (60% width, 80% height)
-    let modal_area = centered_rect(60, 80, area);
+    // Calculate modal area (60% width, almost the full height)
+    let modal_area = centered_rect(60, 96, area);
 
     // Clear the background
     frame.render_widget(Clear, modal_area);
@@ -43,13 +43,20 @@ pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
     let sections = [
         (
             "Navigation",
-            vec![(nav_keys, "Select headline"), ("Tab", "Switch panels")],
-        ),
-        (
-            "Date Navigation",
             vec![
+                (nav_keys, "Select headline"),
                 (date_keys, "Navigate dates (past 7 days)"),
                 ("d", "Jump to today"),
+                ("Tab", "Switch panels"),
+            ],
+        ),
+        (
+            "News",
+            vec![
+                ("m", "For you, rising or latest"),
+                ("c", "One source, or all"),
+                ("[ / ]", "More interests / popularity"),
+                ("↑  ◇", "Rising / off your interests"),
             ],
         ),
         (

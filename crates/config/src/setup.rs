@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 use std::io::{self, BufRead, Write};
 
+use super::feed::NEWSAPI;
 use super::settings::Config;
 use super::ApiKey;
 
@@ -80,6 +81,7 @@ fn ask_questions(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
         if is_yes(&prompt(input, "Would you like to enter them now? (y/n): ")?) {
             prompt_for_api_keys(config, input, &missing)?;
         }
+        offer_to_drop_newsapi(config, input)?;
     }
 
     // Prompt for default location with format guidance
@@ -163,6 +165,23 @@ fn prompt_for_api_keys(
     Ok(())
 }
 
+/// The other connectors need no key, so a missing news key need not stop the app
+fn offer_to_drop_newsapi(config: &mut Config, input: &mut impl BufRead) -> Result<()> {
+    if !config.missing_api_keys().contains(&"NEWS_API_KEY") {
+        return Ok(());
+    }
+    println!();
+    println!("NewsAPI headlines need NEWS_API_KEY. Your other connectors work without it.");
+    if is_yes(&prompt(input, "Turn NewsAPI headlines off? (y/n): ")?) {
+        for connector in &mut config.connectors {
+            if connector.kind == NEWSAPI {
+                connector.enabled = false;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Normalize whitespace, and write "Austin TX" as "Austin, TX".
 ///
 /// Only a code typed as two capitals counts, so "Santa Fe" is left alone.
@@ -195,6 +214,7 @@ pub fn display_banner() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::ConnectorConfig;
 
     #[test]
     fn only_a_typed_state_code_gets_a_comma() {
@@ -216,7 +236,10 @@ mod tests {
 
     #[test]
     fn answers_are_stored() {
-        let mut config = Config::default();
+        let mut config = Config {
+            connectors: ConnectorConfig::starter_set(),
+            ..Config::default()
+        };
         config.env_apis.news_api_key = Some("env".to_string());
         answer(
             &mut config,
@@ -249,7 +272,20 @@ mod tests {
         assert!(config.general.vim_mode);
         assert_eq!(config.general.default_location, "Paris, France");
         assert_eq!(config.general.default_watchlist, ["SPY", "QQQ", "DIA"]);
-        assert_eq!(config.missing_api_keys().len(), 3);
+        assert_eq!(config.missing_api_keys().len(), 2);
+    }
+
+    #[test]
+    fn newsapi_can_be_turned_off_instead_of_giving_a_key() {
+        for (reply, enabled) in [("y", false), ("n", true)] {
+            let mut config = Config {
+                connectors: ConnectorConfig::starter_set(),
+                ..Config::default()
+            };
+            answer(&mut config, &["n", reply, "", "", ""]);
+            assert_eq!(config.connectors[0].enabled, enabled);
+            assert!(config.connectors[1].enabled);
+        }
     }
 
     #[test]

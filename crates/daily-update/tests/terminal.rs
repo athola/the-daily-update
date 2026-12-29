@@ -217,7 +217,7 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     assert!(home.has_config());
     session.wait_for("⚠");
     let log = home.read("daily-update.log").expect("a log file");
-    assert!(log.contains("News fetch: Could not connect"), "{log}");
+    assert!(log.contains("newsapi fetch: Could not connect"), "{log}");
     session.type_text("q");
     assert!(session.wait_for_exit().success());
     session.wait_for(LEAVE_ALTERNATE_SCREEN);
@@ -262,7 +262,12 @@ fn missing_keys_stop_the_program_after_setup() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"n\n\n\n\n").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"n\nn\n\n\n\n")
+        .unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let message = String::from_utf8_lossy(&output.stderr);

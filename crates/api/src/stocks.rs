@@ -166,7 +166,7 @@ fn name_or_symbol(meta: Option<TiingoMetaResponse>, symbol: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{serve, serve_each, test_client};
+    use crate::test_server::{serve, serve_each, test_client};
     use crate::StocksProvider;
     use data::test_helpers::create_test_stock_data;
 

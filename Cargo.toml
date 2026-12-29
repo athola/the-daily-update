@@ -6,6 +6,8 @@ members = [
     "crates/ui",
     "crates/data",
     "crates/api",
+    "crates/connectors",
+    "crates/ranking",
     "crates/config",
     "crates/fetch",
 ]
@@ -17,14 +19,19 @@ ratatui = "0.30"
 crossterm = "0.29"
 
 # Async runtime (minimal features needed: runtime, macros for select!/join!, sync for mpsc,
-# signal for a clean exit on SIGTERM)
-tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+# signal for a clean exit on SIGTERM, io-util, process and time for connector commands)
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "signal", "io-util", "process", "time"] }
 
 # Database
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 # HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "query", "system-proxy"] }
+
+# Connectors
+feed-rs = "3.1"
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group", "job-object"] }
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -46,6 +53,8 @@ app = { path = "crates/app" }
 ui = { path = "crates/ui" }
 data = { path = "crates/data" }
 api = { path = "crates/api" }
+connectors = { path = "crates/connectors" }
+ranking = { path = "crates/ranking" }
 config = { path = "crates/config" }
 fetch = { path = "crates/fetch" }
 
