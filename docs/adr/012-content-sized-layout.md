@@ -46,7 +46,9 @@ their content:
   panel, while that is open.
 
 The phone page follows the same idea: two equal columns of stories on an open phone, and the
-weather and stocks in one line above them.
+weather and stocks in one line above them. That line drifts to the left, so all of it is seen
+without a touch. A swipe moves it faster, a tap pauses it, and it stands still for readers who
+turned on reduced motion.
 
 ### Alternatives considered
 - **A sidebar for story, stocks and weather on wide terminals**: common for lists with details,

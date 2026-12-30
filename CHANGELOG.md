@@ -12,6 +12,7 @@
   config file
 - `daily-update phone` writes the news as a web page for a phone and as JSON for a widget.
   `make install-phone` keeps the page fresh and offers the app itself in a browser.
+  Weather and stocks drift past at the top: swipe to go faster, tap to pause.
   `contrib/phone/widget.js` is a widget for iPhone and iPad.
 - The selected story in full, with its address, where the terminal is large enough
 - Company names for any stock, looked up from Tiingo
