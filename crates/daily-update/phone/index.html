@@ -57,9 +57,11 @@ ol { list-style: none; margin: 0; padding: 0; }
 /* Weather and stocks in one line, which scrolls when it is too long */
 #facts {
   display: flex; gap: 6px 20px; overflow-x: auto; scrollbar-width: none; white-space: nowrap;
-  padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 15px; font-variant-numeric: tabular-nums;
+  padding: 10px 32px 10px 0; border-bottom: 1px solid var(--line); font-size: 15px; font-variant-numeric: tabular-nums;
 }
 #facts b { font-weight: 600; }
+/* The faded end says that there is more */
+#facts { mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
 .alert, #problems { color: var(--bad); font-size: 14px; overflow-wrap: anywhere; }
 .alert { padding: 8px 0; }
 summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
@@ -74,7 +76,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   h1 { flex: none; }
   .controls { margin: 0; }
   select { width: auto; max-width: 200px; }
-  #facts { flex-wrap: wrap; }
+  #facts { flex-wrap: wrap; padding-right: 0; mask-image: none; }
   #news { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; }
 }
 @media (min-width: 640px) and (max-width: 899px) { h1 { display: none; } }

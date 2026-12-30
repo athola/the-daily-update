@@ -14,7 +14,8 @@ use app::{App, Panel};
 use data::models::StockData;
 
 /// Cells for a symbol, a price and a change
-const COLUMN: u16 = 27;
+const COLUMN: u16 = 25;
+const GAP: u16 = 2;
 
 /// The width that shows the whole watchlist, or the company names if one column is enough
 pub(crate) fn stocks_width(app: &App, strip: Rect) -> u16 {
@@ -23,7 +24,7 @@ pub(crate) fn stocks_width(app: &App, strip: Rect) -> u16 {
     match count.div_ceil(rows) {
         0 | 1 if strip.width >= 160 => 60,
         0 | 1 => 42,
-        columns => (columns as u16).saturating_mul(COLUMN).saturating_add(2),
+        columns => (columns as u16).saturating_mul(COLUMN + GAP),
     }
 }
 
@@ -66,8 +67,10 @@ pub(crate) fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
     // Down first, then right, like a newspaper
     let rows = inner.height as usize;
     let columns = app.stocks.len().div_ceil(rows.max(1));
-    let columns = columns.clamp(1, (inner.width / COLUMN).max(1) as usize);
-    let areas = Layout::horizontal(vec![Constraint::Fill(1); columns]).split(inner);
+    let columns = columns.clamp(1, ((inner.width + GAP) / (COLUMN + GAP)).max(1) as usize);
+    let areas = Layout::horizontal(vec![Constraint::Fill(1); columns])
+        .spacing(GAP)
+        .split(inner);
     for (stocks, area) in app.stocks.chunks(rows.max(1)).zip(areas.iter()) {
         let lines: Vec<Line> = stocks.iter().map(stock_line).collect();
         frame.render_widget(Paragraph::new(lines), *area);

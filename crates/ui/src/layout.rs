@@ -22,14 +22,15 @@ use super::weather_widget::{
 /// From this width the selected story, stocks and weather are side by side
 const WIDE: u16 = 100;
 /// From this width the weather has its own panel beside the stocks
-const MEDIUM: u16 = 60;
+pub(crate) const MEDIUM: u16 = 60;
 /// From this height a screen that is not wide has room for the selected story
 const TALL: u16 = 30;
 
 /// News takes all the height that the other panels do not need.
 ///
 /// Sizes follow the terminal, the watchlist and what the user opened. They do not follow
-/// what was fetched or selected, so no panel moves by itself.
+/// what was fetched or selected, so panels do not move by themselves. The exception is a
+/// weather alert while the weather is open.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
@@ -51,7 +52,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     .areas(main);
 
     let weather_width = if area.width >= MEDIUM && !app.weather_expanded {
-        28
+        26
     } else {
         0
     };

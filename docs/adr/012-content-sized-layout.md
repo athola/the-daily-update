@@ -38,11 +38,12 @@ their content:
 - A story is a row of aligned columns. The headline is shortened, and what follows it stays.
   Wider terminals add points, source, comments and the reason, in that order.
 - The story panel has the whole headline, the numbers, the reason and the address. Where it
-  does not fit, one line under the news replaces it.
+  does not fit, one line under the news starts with the reason.
 - Stocks are rows that continue in a second column, so more than six are visible.
 - `w` opens the whole weather in a panel of its own, which covers nothing.
 - Sizes follow the terminal, the watchlist and `w`. They do not follow what was fetched or
-  selected, so no panel moves by itself.
+  selected, so panels do not move by themselves. Only a weather alert enlarges the weather
+  panel, while that is open.
 
 The phone page follows the same idea: two equal columns of stories on an open phone, and the
 weather and stocks in one line above them.
@@ -74,7 +75,8 @@ With 50 stories and 3 stocks:
 
 ### Negative
 - Long headlines are shortened in the list. Selecting one shows it in full.
-- Very wide terminals still have room beside short headlines
+- Very wide terminals still have much room beside short headlines
 
 ### Neutral
-- The tests check the number of visible stories and that no line of a panel is empty
+- The tests check the number of visible stories, and that each line of the screen shows
+  something. A panel beside a higher one can still have empty lines.

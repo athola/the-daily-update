@@ -39,12 +39,10 @@ pub(crate) fn render_news_panel(frame: &mut Frame, app: &App, area: Rect, descri
         if describe_selected && content.height >= MIN_HEIGHT_FOR_REASONS {
             let [list, reasons] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
-            let mut text = format!("  {}", details(selected));
-            let why = selected.reasons();
-            if !why.is_empty() {
-                text = format!("{text} · {why}");
-            }
-            let line = Line::styled(text, Color::DarkGray);
+            // The reason comes first, because the end can be cut off
+            let mut parts = vec![selected.reasons(), details(selected)];
+            parts.retain(|part| !part.is_empty());
+            let line = Line::styled(format!("  {}", parts.join(" · ")), Color::DarkGray);
             frame.render_widget(Paragraph::new(line), reasons);
             content = list;
         }
@@ -108,7 +106,8 @@ struct Columns {
 
 const MARKER: usize = 2;
 /// The eye loses the row when the details are too far from the headline
-const MAX_HEADLINE: usize = 100;
+const MAX_HEADLINE: usize = 90;
+const MAX_WHY: usize = 56;
 
 impl Columns {
     fn new(app: &App, width: u16) -> Self {
@@ -139,8 +138,9 @@ impl Columns {
         let taken: usize = taken.map(|width| width + GAP.len()).sum();
         columns.headline = (width as usize).saturating_sub(MARKER + taken);
         if columns.why > 0 && columns.headline > MAX_HEADLINE {
-            columns.why += columns.headline - MAX_HEADLINE;
+            let spare = columns.headline - MAX_HEADLINE;
             columns.headline = MAX_HEADLINE;
+            columns.why = MAX_WHY.min(columns.why + spare);
         }
         columns
     }

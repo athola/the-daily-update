@@ -220,8 +220,8 @@ fn stories_show_their_numbers_and_why_they_are_there() {
     );
     assert!(!output.contains("outside your interests"), "not selected");
     assert_shows(
-        &render_sized(&app, 99, 24),
-        &["just now · matches rust · 4.2x the usual pace"],
+        &render_sized(&app, 80, 24),
+        &["matches rust · 4.2x the usual pace · also on hackernews · lobsters"],
     );
 
     app.news_next();
@@ -401,7 +401,7 @@ fn most_of_the_height_goes_to_stories() {
 }
 
 #[test]
-fn no_panel_has_empty_lines() {
+fn no_line_across_the_screen_is_empty() {
     for (width, height) in SIZES {
         let output = render_sized(&full_app(), width, height);
         let empty = |row: &&str| row.chars().all(|c| c == ' ' || c == '│');
@@ -430,17 +430,13 @@ fn a_wide_screen_says_more_about_each_story() {
 }
 
 #[test]
-fn details_stay_near_the_headline_on_a_very_wide_screen() {
+fn details_stay_together_on_a_very_wide_screen() {
     let output = render_sized(&full_app(), 240, 60);
-    let row = output
-        .lines()
-        .find(|row| row.contains(" Story 01"))
-        .unwrap();
-    let place = |text| row[..row.find(text).unwrap()].chars().count();
-    // "popular" or a pace says why
-    let headline_end = place("for a site") + "for a site".len();
-    let why = row.chars().skip(headline_end).position(|c| c != ' ');
-    assert!(why.unwrap() < 50, "{row}");
+    let row = output.lines().find(|row| row.contains(" Story 01"));
+    let inside = row.unwrap().trim_matches('│').trim();
+    // Between any two parts of a row
+    let widest = inside.split(|c| c != ' ').map(str::len).max();
+    assert!(widest.unwrap() < 45, "{inside}");
 }
 
 #[test]
@@ -471,14 +467,21 @@ fn the_layout_changes_only_with_the_size() {
             .map(|(y, _)| y)
             .collect()
     };
-    let mut app = full_app();
-    let before = borders(&app);
-    app.news_next();
-    app.news[1].item.headline = "Short".to_string();
-    app.errors.stocks = Some("An error too long for the title of any panel here".to_string());
-    app.weather = None;
-    app.fetching = true;
-    assert_eq!(borders(&app), before);
+    for weather_expanded in [false, true] {
+        let mut app = full_app();
+        app.weather_expanded = weather_expanded;
+        let before = borders(&app);
+        app.news_next();
+        app.news[1].item.headline = "Short".to_string();
+        app.news[1].item.location = Some("Boston, MA".to_string());
+        let error = "An error too long for the title of any panel here".to_string();
+        app.errors.stocks = Some(error.clone());
+        app.errors.weather = Some(error);
+        app.fetching = true;
+        assert_eq!(borders(&app), before);
+        app.weather = None;
+        assert_eq!(borders(&app), before);
+    }
 }
 
 #[test]
@@ -599,7 +602,11 @@ fn collapsed_weather_fits_long_city_names() {
         alert_title: Some("Flood Warning".to_string()),
         ..weather("San Francisco", "Clear")
     });
-    assert_shows(&render(&app), &["San Francisco 72°F", "⚠"]);
+    assert_shows(&render(&app), &["San Francisco 72°F", "⚠ Flood Warning"]);
+
+    // An error must not hide that there is an alert
+    app.errors.weather = Some("An error that takes more than one line".to_string());
+    assert_shows(&render_sized(&app, 80, 24), &["⚠ ☀ San Francisco"]);
 }
 
 #[test]
@@ -608,6 +615,20 @@ fn stocks_without_room_are_counted() {
     app.stocks = (0..8).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
     assert_shows(&render(&app), &["S0", "S7"]);
     assert_shows(&render_sized(&app, 45, 16), &["S0", "+5 more"]);
+}
+
+#[test]
+fn stocks_in_two_columns_stay_apart() {
+    let mut app = empty_app();
+    let named = |i| StockData {
+        name: Some("A company with a very long name".to_string()),
+        ..stock(&format!("S{i}"), 1.0, 0.0)
+    };
+    app.stocks = (0..6).map(named).collect();
+    for (width, second_column) in [(80, "  S3 "), (90, "  S3 "), (120, "  S5 ")] {
+        let output = render_sized(&app, width, 24);
+        assert_shows(&output, &["S0", second_column, "S5"]);
+    }
 }
 
 #[test]
