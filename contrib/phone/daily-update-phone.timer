@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh The Daily Update's page for a phone
+
+[Timer]
+OnStartupSec=1min
+# NewsAPI allows 100 requests a day without payment, and this makes 48
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target

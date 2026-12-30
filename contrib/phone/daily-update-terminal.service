@@ -1,0 +1,15 @@
+[Unit]
+Description=The Daily Update in a browser, for Tailscale Serve
+
+[Service]
+# Listens on this computer only, and answers only requests that Tailscale says who sent
+ExecStart=/usr/bin/env ttyd --interface 127.0.0.1 --port 7682 --base-path /terminal \
+  --auth-header Tailscale-User-Login --check-origin --writable --client-option fontSize=13 \
+  --client-option rendererType=dom \
+  tmux -L daily-update -f %h/.config/daily-update/tmux.conf \
+  new-session -A -s news %h/.cargo/bin/daily-update
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

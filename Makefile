@@ -4,7 +4,7 @@
 # Uses Cargo workspace for modular compilation
 
 .PHONY: help lint test test-unit test-integration test-verbose test-crate \
-        build release clean check fmt fmt-check run all precommit ci install
+        build release clean check fmt fmt-check run all precommit ci install install-phone
 
 # Default target
 .DEFAULT_GOAL := help
@@ -68,6 +68,14 @@ release: ## Build the project in release mode
 
 install: ## Install the release binary via cargo
 	cargo install --locked --path crates/daily-update
+
+PHONE_UNITS := daily-update-phone.service daily-update-phone.timer daily-update-terminal.service
+
+install-phone: install ## Install the app and keep its phone page and terminal running (Linux, systemd)
+	install -Dm644 contrib/phone/tmux.conf $(HOME)/.config/daily-update/tmux.conf
+	install -Dm644 -t $(HOME)/.config/systemd/user $(addprefix contrib/phone/,$(PHONE_UNITS))
+	systemctl --user daemon-reload
+	systemctl --user enable --now daily-update-phone.timer daily-update-terminal.service
 
 clean: ## Clean build artifacts
 	cargo clean

@@ -1,0 +1,7 @@
+[Unit]
+Description=Write The Daily Update's page for a phone
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/daily-update phone
+TimeoutStartSec=5min
