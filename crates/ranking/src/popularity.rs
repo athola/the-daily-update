@@ -93,7 +93,7 @@ impl UsualPace {
 impl Popularity {
     /// The level given a second source. Sites copy links from each other, so the second
     /// one closes only part of the gap.
-    pub fn confirmed_by(&self, other: &Self) -> f64 {
+    pub(crate) fn confirmed_by(&self, other: &Self) -> f64 {
         self.level + (1.0 - self.level) * other.level / 2.0
     }
 }

@@ -77,7 +77,7 @@ impl Projects {
     }
 
     /// The projects a story concerns, given all its copies, each with the words that say so
-    pub fn in_story(&self, copies: &[&NewsItem]) -> Vec<String> {
+    pub(crate) fn in_story(&self, copies: &[&NewsItem]) -> Vec<String> {
         let texts: Vec<Text> = copies.iter().map(|i| Text::without_source(i)).collect();
         let matches = |word: &&Word| {
             let in_text = |spelling| texts.iter().any(|text| text.mentions(spelling));
