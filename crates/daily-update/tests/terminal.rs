@@ -364,3 +364,58 @@ fn closing_the_input_cancels_setup_without_saving() {
     assert!(message.contains("Setup cancelled"), "{message}");
     assert!(!home.has_config());
 }
+
+/// Neither a terminal nor keys are needed, so a timer can run it. Without a connection the
+/// page says what is wrong and keeps the stories saved before.
+#[test]
+fn the_phone_page_is_written_without_a_terminal_and_keeps_saved_stories() {
+    let home = Home::new("phone");
+    let folder = home.0.join("site");
+    let run = || {
+        let mut command = home.command(None);
+        command.arg("phone").arg(&folder).stdin(Stdio::null());
+        command.output().unwrap()
+    };
+    let today = || fs::read_to_string(folder.join("today.json")).unwrap();
+
+    let output = run();
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{message}");
+    assert!(
+        today().contains("hackernews: Could not connect"),
+        "{}",
+        today()
+    );
+    assert!(
+        today().contains("WEATHER_API_KEY is missing"),
+        "{}",
+        today()
+    );
+    let page = fs::read_to_string(folder.join("index.html")).unwrap();
+    assert!(page.contains("today.json"));
+
+    let db = Database::open(&home.find("data.db").unwrap()).unwrap();
+    db.store_news(&[NewsItem {
+        connector: "hackernews".to_string(),
+        ..create_test_news_item("Saved before")
+    }])
+    .unwrap();
+    drop(db);
+    assert!(run().status.success());
+    assert!(today().contains("Saved before"), "{}", today());
+    let unfinished = fs::read_dir(&folder).unwrap().filter(|entry| {
+        let name = entry.as_ref().unwrap().file_name();
+        name.to_string_lossy().contains("new")
+    });
+    assert_eq!(unfinished.count(), 0);
+}
+
+#[test]
+fn an_unknown_command_is_refused() {
+    let home = Home::new("usage");
+    let output = home.command(None).arg("fone").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("daily-update phone"), "{message}");
+    assert!(!home.has_config());
+}

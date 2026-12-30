@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#101010">
+<title>The Daily Update: terminal</title>
+<link rel="manifest" href="app.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+html, body { height: 100%; }
+body {
+  margin: 0; height: 100dvh; background: #101010; display: flex; flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  box-sizing: border-box;
+}
+iframe { flex: 1; min-height: 0; width: 100%; border: 0; }
+nav { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; padding: 6px; }
+button {
+  font: 600 12px -apple-system, system-ui, sans-serif; color: #f0f0f0; background: #333; border: 0; padding: 0;
+  border-radius: 8px; height: 44px; min-width: 0; touch-action: manipulation; -webkit-user-select: none; user-select: none;
+}
+button:active { background: #0b5c6b; }
+@media (min-width: 640px) { nav { grid-template-columns: repeat(16, 1fr); } }
+</style>
+</head>
+<body>
+<iframe id="screen" src="terminal/" title="The Daily Update in a terminal"></iframe>
+<nav aria-label="Keys"></nav>
+<script>
+"use strict";
+// The keyboard of an iPhone has no Esc, Tab or arrows
+const KEYS = [
+  ["↑", "\x1b[A", "Up"], ["↓", "\x1b[B", "Down"], ["←", "\x1b[D", "Day before"], ["→", "\x1b[C", "Day after"],
+  ["Tab", "\t", "Next panel"], ["Space", " ", "Space"], ["Enter", "\r", "Enter"], ["Esc", "\x1b", "Escape"],
+  ["View", "m", "Next view"], ["From", "c", "Next source"], ["Wthr", "w", "Weather"], ["Stock", "s", "Stock list"],
+  ["Today", "d", "Today"], ["Load", "r", "Refresh"], ["Help", "?", "Help"], ["Home", null, "Back to the page"],
+];
+const nav = document.querySelector("nav"), screen_ = document.getElementById("screen");
+for (const [name, keys, label] of KEYS) {
+  const button = document.createElement("button");
+  button.textContent = name;
+  button.setAttribute("aria-label", label);
+  // Taking the focus would close the keyboard
+  button.onpointerdown = event => event.preventDefault();
+  button.onclick = () => keys === null ? location.assign("./") : screen_.contentWindow.term?.input(keys, true);
+  nav.append(button);
+}
+</script>
+</body>
+</html>

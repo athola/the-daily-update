@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Headlines come from strangers, so nothing from elsewhere may load or run -->
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; connect-src 'self'; img-src 'self'; manifest-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1416" media="(prefers-color-scheme: dark)">
+<title>The Daily Update</title>
+<link rel="manifest" href="app.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f4f6f8, #0e1416);
+  --card: light-dark(#ffffff, #182124);
+  --ink: light-dark(#14201f, #e8eeee);
+  --quiet: light-dark(#5a6769, #98a6a8);
+  --line: light-dark(#dfe5e7, #283437);
+  --accent: light-dark(#0b5c6b, #6fcfdf);
+  --bad: light-dark(#a8321f, #ff9c8a);
+  --good: light-dark(#1e7b34, #7fd694);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 17px/1.35 -apple-system, system-ui, sans-serif;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+header {
+  background: var(--page); border-bottom: 1px solid var(--line); padding: 8px 16px;
+}
+.line { display: flex; align-items: center; gap: 12px; }
+h1 { font-size: 18px; margin: 0; flex: 1; white-space: nowrap; }
+h2 { font-size: 15px; margin: 0 0 8px; color: var(--quiet); font-weight: 600; }
+#age { font-size: 13px; color: var(--quiet); }
+#age.old { color: var(--bad); font-weight: 600; }
+.choices { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; margin-top: 8px; }
+button, .button {
+  font: inherit; font-size: 15px; color: var(--ink); background: var(--card); text-decoration: none;
+  border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 0 14px;
+  display: inline-flex; align-items: center; white-space: nowrap;
+}
+button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--page); }
+main { display: grid; gap: 20px; padding: 16px; max-width: 1100px; margin: auto; }
+ol { list-style: none; margin: 0; padding: 0; }
+#news li { border-bottom: 1px solid var(--line); }
+#news a, #news span.story { display: block; padding: 12px 0; color: inherit; text-decoration: none; }
+.title { font-weight: 600; overflow-wrap: anywhere; }
+.about { display: block; font-size: 14px; color: var(--quiet); margin-top: 2px; overflow-wrap: anywhere; }
+.rising { color: var(--accent); font-weight: 600; }
+aside { display: grid; gap: 20px; align-content: start; }
+section.box { background: var(--card); border-radius: 14px; padding: 14px 16px; }
+.big { font-size: 28px; font-weight: 600; }
+.alert, #problems { color: var(--bad); }
+#problems { font-size: 14px; margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
+#stocks li { display: grid; grid-template-columns: 1fr auto 72px; gap: 8px; padding: 5px 0; font-variant-numeric: tabular-nums; }
+#stocks li > * { text-align: right; } #stocks li > :first-child { text-align: left; }
+.up { color: var(--good); } .down { color: var(--bad); }
+[hidden] { display: none !important; }
+/* The open iPhone Duo is 669 wide upright and 951 on its side, the closed one 382 */
+@media (min-width: 640px) {
+  main { grid-template-columns: minmax(0, 1fr) 236px; }
+  aside { position: sticky; top: 16px; max-height: calc(100dvh - 32px); overflow-y: auto; }
+}
+@media (min-width: 900px) { main { grid-template-columns: minmax(0, 1fr) 300px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="line">
+    <h1>The Daily Update</h1><span id="age" role="status">Loading</span>
+    <a class="button" id="terminal" href="terminal.html" hidden>Terminal</a>
+  </div>
+  <div class="choices" id="views" role="group" aria-label="Order"></div>
+  <div class="choices" id="sources" role="group" aria-label="Source"></div>
+</header>
+<main>
+  <section aria-label="News"><ol id="news"></ol></section>
+  <aside>
+    <section class="box" id="weather-box" hidden><h2>Weather</h2><div id="weather"></div></section>
+    <section class="box" id="stocks-box" hidden><h2>Stocks</h2><ol id="stocks"></ol></section>
+    <section class="box" id="problems-box" hidden><h2>Problems</h2><ul id="problems"></ul></section>
+  </aside>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const MINUTE = 60_000, OLD = 2 * 60 * MINUTE;
+let today = null, view = "For you", source = null;
+
+// Text is only ever set as text: headlines can hold markup
+function make(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function age(since) {
+  const minutes = Math.floor((Date.now() - since) / MINUTE);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return minutes + "m ago";
+  if (minutes < 24 * 60) return Math.floor(minutes / 60) + "h ago";
+  return Math.floor(minutes / 60 / 24) + "d ago";
+}
+function counted(number, what) {
+  return number === null ? "" : `${number} ${what}${number === 1 ? "" : "s"}`;
+}
+function choices(box, names, chosen, choose) {
+  const left = box.scrollLeft;
+  box.replaceChildren(...names.map(([name, value]) => {
+    const button = make("button", "", name);
+    button.setAttribute("aria-pressed", value === chosen);
+    button.onclick = () => { choose(value); show(); scrollTo(0, 0); };
+    return button;
+  }));
+  box.scrollLeft = left;
+}
+function storyRow(story) {
+  const row = make("li"), body = make(story.url ? "a" : "span", story.url ? "" : "story");
+  if (story.url) { body.href = story.url; body.target = "_blank"; body.rel = "noopener noreferrer"; }
+  const counts = [
+    counted(story.score, "point"),
+    counted(story.comments, "comment"),
+  ];
+  const about = make("span", "about");
+  if (story.rising) about.append(make("span", "rising", "Rising"), " · ");
+  about.append([story.source, age(story.published), ...counts].filter(Boolean).join(" · "));
+  body.append(make("span", "title", story.title), about, make("span", "about", story.why));
+  row.append(body);
+  return row;
+}
+function show() {
+  if (!today) return;
+  const old = Date.now() - today.written > OLD;
+  $("age").textContent = (old ? "Out of date: " : "") + age(today.written);
+  $("age").className = old ? "old" : "";
+
+  const current = today.views.find(v => v.name === view) ?? today.views[0];
+  view = current.name;
+  const sources = [...new Set(today.views.flatMap(v => v.stories.map(s => s.from)))].sort();
+  if (!sources.includes(source)) source = null;
+  choices($("views"), today.views.map(v => [v.name, v.name]), view, name => view = name);
+  choices($("sources"), [["All sources", null], ...sources.map(s => [s, s])], source, name => source = name);
+  $("sources").hidden = sources.length < 2;
+
+  const stories = current.stories.filter(s => source === null || s.from === source);
+  $("news").replaceChildren(...stories.map(storyRow));
+  if (!stories.length) $("news").append(make("li", "about", "No stories here right now."));
+
+  const { weather, stocks, problems } = today;
+  $("weather-box").hidden = !weather;
+  if (weather) {
+    const degrees = weather.fahrenheit === null ? "" : Math.round(weather.fahrenheit) + "°F";
+    $("weather").replaceChildren(
+      make("div", "big", degrees),
+      make("div", "", [weather.condition, weather.place].filter(Boolean).join(" · ")),
+      make("div", "about", age(weather.fetched)));
+    if (weather.alert) $("weather").append(make("div", "alert", "⚠ " + weather.alert));
+    if (weather.alerts_unknown) $("weather").append(make("div", "alert", "Alerts could not be checked"));
+  }
+  $("stocks-box").hidden = !stocks.length;
+  $("stocks").replaceChildren(...stocks.map(stock => {
+    const row = make("li"), change = stock.change_percent;
+    const sign = change > 0 ? "+" : "";
+    row.append(
+      make("span", "", stock.symbol),
+      make("span", "", stock.price === null ? "–" : stock.price.toFixed(2)),
+      make("span", change < 0 ? "down" : "up", change === null ? "–" : sign + change.toFixed(2) + "%"));
+    if (stock.name) row.title = stock.name;
+    return row;
+  }));
+  $("problems-box").hidden = !problems.length;
+  $("problems").replaceChildren(...problems.map(problem => make("li", "", problem)));
+}
+async function load() {
+  try {
+    const answer = await fetch("today.json", { cache: "no-store" });
+    if (!answer.ok) throw new Error("HTTP " + answer.status);
+    today = await answer.json();
+    show();
+  } catch (error) {
+    // The stories on screen stay, but must not look current
+    $("age").textContent = "Not reachable. Is Tailscale on?";
+    $("age").className = "old";
+  }
+}
+load();
+setInterval(load, 5 * MINUTE);
+// iOS pauses a page in the background
+document.addEventListener("visibilitychange", () => document.hidden || load());
+// The terminal is optional
+fetch("terminal/").then(answer => $("terminal").hidden = !answer.ok, () => {});
+</script>
+</body>
+</html>

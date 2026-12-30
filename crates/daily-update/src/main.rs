@@ -2,8 +2,10 @@
 
 mod keys;
 mod logging;
+mod phone;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -53,7 +55,34 @@ fn stop(runtime: &SharedRuntime) {
     }
 }
 
+/// What the program was asked to do
+#[derive(Debug, PartialEq)]
+enum Task {
+    /// Show the news in the terminal
+    Show,
+    /// Fetch the news once and write a page for a phone, into this folder or the usual one
+    Phone(Option<PathBuf>),
+}
+
+const USAGE: &str = "Usage:
+  daily-update                  show the news in the terminal
+  daily-update phone [FOLDER]   fetch the news and write a web page for a phone";
+
+fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Task> {
+    let mut arguments = arguments.into_iter();
+    let task = match arguments.next() {
+        None => Task::Show,
+        Some(name) if name == "phone" => Task::Phone(arguments.next().map(PathBuf::from)),
+        Some(_) => bail!(USAGE),
+    };
+    match arguments.next() {
+        None => Ok(task),
+        Some(_) => bail!(USAGE),
+    }
+}
+
 async fn run(runtime: &SharedRuntime) -> Result<()> {
+    let task = parse_arguments(std::env::args_os().skip(1))?;
     let (zone, zone_problem) = local_zone(std::env::var_os("TZ").as_deref());
     // The interface covers anything printed, so problems go to a file as well
     if let Err(e) = Config::log_path().and_then(|path| logging::start(&path, zone.clone())) {
@@ -78,6 +107,19 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
         ));
     }
 
+    // A timer runs this, so there is nobody to ask for keys. The page says which are missing.
+    if let Task::Phone(folder) = task {
+        let folder = match folder {
+            Some(folder) => folder,
+            None => Config::database_path()?.with_file_name("phone"),
+        };
+        let mut app = open_app(config, zone)?;
+        fetch_once(&mut app, runtime).await?;
+        phone::write(&mut app, &folder)?;
+        println!("{}", folder.join("index.html").display());
+        return Ok(());
+    }
+
     // Run setup on first launch, and whenever a key is missing or malformed
     if first_run || !config.missing_api_keys().is_empty() {
         display_banner();
@@ -93,14 +135,7 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
         std::process::exit(1);
     }
 
-    let db_path = Config::database_path()?;
-    let db = Database::open(&db_path)?;
-
-    if let Err(e) = db.prune_news_older_than_days(app::NEWS_HISTORY_DAYS) {
-        log::warn!("Old news not deleted: {e}");
-    }
-
-    let mut app = App::new(config, db, zone);
+    let mut app = open_app(config, zone)?;
     app.start_fetch();
 
     // `try_init` also makes panics restore the terminal before printing
@@ -120,6 +155,32 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
             Err(e).context("Failed to set up the terminal")
         }
     }
+}
+
+fn open_app(config: Config, zone: TimeZone) -> Result<App> {
+    let db = Database::open(&Config::database_path()?)?;
+    if let Err(e) = db.prune_news_older_than_days(app::NEWS_HISTORY_DAYS) {
+        log::warn!("Old news not deleted: {e}");
+    }
+    Ok(App::new(config, db, zone))
+}
+
+/// Fetch everything and wait for it
+async fn fetch_once(app: &mut App, runtime: &SharedRuntime) -> Result<()> {
+    watch_for_panics();
+    let terminated = watch_for_termination(Arc::clone(runtime));
+    app.start_fetch();
+    while app.fetching {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if terminated.load(Ordering::Relaxed) {
+            bail!("Asked to stop before everything was fetched");
+        }
+        app.process_fetch_updates();
+    }
+    if PANICKED.load(Ordering::Relaxed) {
+        bail!("Stopped because a background task crashed");
+    }
+    Ok(())
 }
 
 /// The time zone to use, and what is wrong with the configured one. A typing error in `TZ`
@@ -237,6 +298,18 @@ fn watch_for_termination(_: SharedRuntime) -> Arc<AtomicBool> {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, buffer::Buffer};
+
+    #[test]
+    fn arguments_choose_the_task() {
+        let parse = |arguments: &[&str]| parse_arguments(arguments.iter().map(OsString::from));
+        assert_eq!(parse(&[]).unwrap(), Task::Show);
+        assert_eq!(parse(&["phone"]).unwrap(), Task::Phone(None));
+        let folder = Task::Phone(Some("site".into()));
+        assert_eq!(parse(&["phone", "site"]).unwrap(), folder);
+        for wrong in [&["--help"][..], &["phone", "a", "b"]] {
+            assert_eq!(parse(wrong).unwrap_err().to_string(), USAGE);
+        }
+    }
 
     #[test]
     fn an_unusable_time_zone_is_reported_and_the_computers_own_is_used() {
