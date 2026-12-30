@@ -12,6 +12,7 @@
   config file
 - `daily-update phone` writes the news as a web page for a phone and as JSON for a widget.
   `make install-phone` keeps the page fresh and offers the app itself in a browser.
+  `contrib/phone/widget.js` is a widget for iPhone and iPad.
 - Company names for any stock, looked up from Tiingo
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations

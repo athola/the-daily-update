@@ -20,13 +20,16 @@ minutes, which stays within NewsAPI's 100 requests a day.
 phone over HTTPS, inside the reader's private network.
 
 The app itself is reached through **`ttyd` and `tmux`**, on the same address under `/terminal`.
-`ttyd` listens on this computer only, and refuses requests without the header in which
-Tailscale names the sender. `tmux` keeps one app running, so opening the page again fetches
+`ttyd` listens on a socket that only the reader's account can open, and refuses requests
+without the header in which Tailscale names the sender. `tmux` keeps one app running, so opening the page again fetches
 nothing. All its keys are removed, so it opens no shell, and it ends with the app. The page
 around it has buttons for the missing keys.
 
-A widget reads `today.json`. It is not part of this repository, since it depends on the app
-that shows it.
+The widget is a **script for [Scriptable](https://scriptable.app/)**, a free app, and reads
+`today.json`. The reader enters the address on the phone, so it is in no file.
+
+The files can be read by their owner only. Error messages of the reader's own programs are
+left out of them, since such a message can hold anything.
 
 ### Alternatives considered
 - **An SSH app with `tmux`**: needs no code, but needs an SSH server that gives a whole shell,
@@ -38,6 +41,8 @@ that shows it.
   and a program that always runs.
 - **A native app with WidgetKit**: the best widget, but needs a Mac, and without a paid Apple
   account it [stops after 7 days](https://developer.apple.com/support/compare-memberships/).
+- **A widget in the Claude app**: needs no other app, but
+  fetches from port 443 only, which often belongs to another service already.
 - **Publishing the page on the internet**: works without Tailscale, but shows the reader's
   interests, location and stocks to anyone who finds the address.
 

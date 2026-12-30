@@ -267,11 +267,12 @@ starts two user services:
 - the app itself in a browser, with buttons for the keys that a phone lacks
 
 Services do not see the variables from your shell profile, so put the API keys in the config
-file. Then connect both to Tailscale, on a port that `tailscale serve status` does not list yet:
+file first: without them, the browser shows the setup wizard. Then connect both to Tailscale,
+on a port that `tailscale serve status` does not list yet. On Linux this can need `sudo`:
 
 ```bash
 tailscale serve --bg --https=8450 ~/.local/share/daily-update/phone
-tailscale serve --bg --https=8450 --set-path=/terminal http://127.0.0.1:7682/terminal
+tailscale serve --bg --https=8450 --set-path=/terminal unix:$XDG_RUNTIME_DIR/daily-update/terminal.sock
 ```
 
 Open the address that it prints in Safari, and add it to the Home Screen from the Share menu.
@@ -282,9 +283,18 @@ Open the address that it prints in Safari, and add it to the Home Screen from th
 - To undo it: `tailscale serve --https=8450 off`, then
   `systemctl --user disable --now daily-update-phone.timer daily-update-terminal.service`.
 
-An iPhone does not allow a web page as a widget. An app that runs widget scripts, such as
-[Scriptable](https://scriptable.app/), can read `today.json`.
-[ADR 011](docs/adr/011-phone.md) compares the ways.
+iOS does not allow a web page as a widget, but the free app
+[Scriptable](https://scriptable.app/) can show one on the Home and Lock Screen:
+
+1. Copy [`contrib/phone/widget.js`](contrib/phone/widget.js) into a new script and run it.
+   Enter the address of the page.
+2. Add a Scriptable widget and choose the script. Its parameter can name a view, such as
+   `Rising`.
+
+The bar beside a story fills with its pace, and is full where the app shows `↑`. If the
+computer does not answer, the widget keeps the last news and says how old it is.
+
+[ADR 011](docs/adr/011-phone.md) compares the ways to do this.
 
 ## Keybindings
 
