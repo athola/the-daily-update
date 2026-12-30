@@ -1403,25 +1403,22 @@ mod tests {
     }
 
     #[test]
-    fn a_past_day_is_ordered_as_it_was_when_it_ended() {
+    fn a_past_day_marks_what_was_rising_when_it_ended() {
         let db = Database::in_memory().unwrap();
         let end = midnight();
-        // At the end of the day the first was the faster one. By now both are old, and
-        // the second has more points.
-        for (headline, hours, score) in [("Fast", 1, 40), ("Slow", 20, 60)] {
-            let mut item = post("one", headline, 0, score);
-            item.published_at = end - SignedDuration::from_hours(hours);
+        let usual = (0..5).map(|n| (format!("Topic{n} number{n}"), 10));
+        for (headline, score) in usual.chain([("Fast".to_string(), 200)]) {
+            let mut item = post("one", &headline, 0, score);
+            item.published_at = end - SignedDuration::from_hours(4);
             item.fetched_at = end;
             db.store_news(&[item]).unwrap();
         }
         let mut app = two_site_app(db);
         app.now = evening;
         app.date_prev();
-        app.next_view();
-        assert_eq!(
-            (app.view, shown(&app)),
-            (View::Rising, vec!["Fast", "Slow"])
-        );
+        let rising: Vec<_> = app.news.iter().filter(|story| story.rising).collect();
+        assert_eq!(rising.len(), 1);
+        assert_eq!(rising[0].item.headline, "Fast");
     }
 
     #[test]
