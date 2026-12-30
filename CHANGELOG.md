@@ -10,6 +10,8 @@
   view, the source and the balance. The selected story says why it is there.
 - A view of only the stories that fit your GitHub projects, set up as `[github]` in the
   config file
+- `daily-update phone` writes the news as a web page for a phone and as JSON for a widget.
+  `make install-phone` keeps the page fresh and offers the app itself in a browser.
 - Company names for any stock, looked up from Tiingo
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations

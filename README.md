@@ -24,6 +24,7 @@ alongside weather and stock market data.
   temperature, conditions, and the most severe active NWS alert for US
   locations; expanded, it also shows the weather in the selected
   NewsAPI headline's city when it names one
+- **On your phone** as a web page, as the app itself in a browser, and as data for a widget
 - **Works offline** with the data saved before
 - **Separate errors**: a source that fails does not affect the others
 
@@ -246,6 +247,45 @@ Or after adding to PATH:
 daily-update
 ```
 
+### On a Phone
+
+```bash
+daily-update phone [FOLDER]
+```
+
+This fetches the news once and writes a web page into the folder, by default `phone` beside
+`data.db`. The page shows the same views, weather and stocks as the app, and adapts to small,
+large and folding screens. `today.json` in the same folder holds the same data for a widget
+or a script. A missing key does not stop it: the page says which one is missing.
+
+To reach it from a phone, use [Tailscale](https://tailscale.com/), a private network between
+your own devices. On Linux with systemd, and with `tmux` and
+[`ttyd`](https://github.com/tsl0922/ttyd) installed, `make install-phone` installs the app and
+starts two user services:
+
+- a timer that writes the page every 30 minutes
+- the app itself in a browser, with buttons for the keys that a phone lacks
+
+Services do not see the variables from your shell profile, so put the API keys in the config
+file. Then connect both to Tailscale, on a port that `tailscale serve status` does not list yet:
+
+```bash
+tailscale serve --bg --https=8450 ~/.local/share/daily-update/phone
+tailscale serve --bg --https=8450 --set-path=/terminal http://127.0.0.1:7682/terminal
+```
+
+Open the address that it prints in Safari, and add it to the Home Screen from the Share menu.
+
+- Everyone in your Tailscale network whose access rules allow it can read the page and use the
+  app, including its watchlist. The app in the browser has no way to a shell.
+- `tailscale funnel` makes a port public. Do not use it for this one: the page has no password.
+- To undo it: `tailscale serve --https=8450 off`, then
+  `systemctl --user disable --now daily-update-phone.timer daily-update-terminal.service`.
+
+An iPhone does not allow a web page as a widget. An app that runs widget scripts, such as
+[Scriptable](https://scriptable.app/), can read `today.json`.
+[ADR 011](docs/adr/011-phone.md) compares the ways.
+
 ## Keybindings
 
 ### Date Navigation
@@ -316,6 +356,7 @@ the-daily-update/
 │   ├── ranking/        # Order of the feed
 │   ├── config/         # Configuration and setup wizard
 │   └── fetch/          # Background data fetcher
+├── contrib/phone/      # Services for the page and the app on a phone
 └── docs/adr/           # Architecture Decision Records
 ```
 
@@ -335,6 +376,7 @@ The reasons for the design are in `docs/adr/`:
 | [008](docs/adr/008-story-connectors.md) | Story connectors, built in and custom |
 | [009](docs/adr/009-feed-ranking.md) | Ranking by interests and popularity |
 | [010](docs/adr/010-github-projects.md) | News for the reader's GitHub projects |
+| [011](docs/adr/011-phone.md) | The news on a phone |
 
 ## Development
 
