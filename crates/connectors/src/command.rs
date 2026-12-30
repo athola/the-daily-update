@@ -1,17 +1,18 @@
 //! A program that prints stories
 
 use std::collections::BTreeMap;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 use api::http::{HttpError, MAX_BODY_BYTES};
-use data::models::{clean_text, Story};
+use config::settings::API_KEY_VARIABLES;
+use data::models::Story;
 use futures::future::{BoxFuture, FutureExt};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::parse::{stories, Fields, Mapping};
-use crate::{options, Connector, ConnectorError, Context};
+use crate::{options, short_text, Connector, ConnectorError, Context};
 
 /// The end of the error output that is kept, in bytes
 const MAX_ERROR_BYTES: usize = 4096;
@@ -55,24 +56,47 @@ impl Program {
         Ok(Self { command, args, env })
     }
 
-    pub(crate) fn to_command(&self) -> CommandWrap {
+    /// Start it with its input and output connected to the app, never to the terminal,
+    /// which belongs to the interface
+    pub(crate) fn start(&self, input: Stdio) -> Result<Running, ConnectorError> {
+        let mut command = self.to_command();
+        command
+            .command_mut()
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(windows)]
+        command.wrap(process_wrap::tokio::JobObject);
+        let running = command.spawn().map_err(|error| {
+            ConnectorError::Failed(format!("Could not start {}: {error}", self.command))
+        })?;
+        Ok(Running(running))
+    }
+
+    fn to_command(&self) -> CommandWrap {
         CommandWrap::with_new(&self.command, |command| {
             command.args(&self.args);
             // The app's own keys are none of its business, unless `env` passes them on
-            for key in ["NEWS_API_KEY", "WEATHER_API_KEY", "TIINGO_API_KEY"] {
+            for key in API_KEY_VARIABLES {
                 command.env_remove(key);
             }
             command.envs(self.env.iter().map(|(name, value)| (name, value)));
         })
     }
-
-    pub(crate) fn start_error(&self, error: &std::io::Error) -> ConnectorError {
-        ConnectorError::Failed(format!("Could not start {}: {error}", self.command))
-    }
 }
 
-/// Stops the program and everything it started when the fetch ends or is given up
-struct Running(Box<dyn ChildWrapper>);
+/// A started program. It is stopped with everything it started when this is dropped, also
+/// when the app quits, which leaves no time for a task to do it.
+pub(crate) struct Running(pub Box<dyn ChildWrapper>);
+
+impl Running {
+    /// Wait until the program ends, but not for programs that it leaves running
+    pub(crate) async fn ended(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.inner_mut().wait().await
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -98,25 +122,16 @@ pub(crate) fn build(
 
 impl Command {
     async fn run(&self) -> Result<Vec<Story>, ConnectorError> {
-        let mut command = self.program.to_command();
-        // The terminal belongs to the interface, so the program gets none of it
-        command
-            .command_mut()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        command.wrap(process_wrap::tokio::ProcessGroup::leader());
-        #[cfg(windows)]
-        command.wrap(process_wrap::tokio::JobObject);
-        let start_error = |e| self.program.start_error(&e);
-        let mut running = Running(command.spawn().map_err(start_error)?);
-
-        let output = running.0.stdout().take();
-        let errors = running.0.stderr().take();
-        let (output, errors) = tokio::join!(read_output(output), last_error(errors));
-        let output = output?;
-        let status = running.0.wait().await.map_err(start_error)?;
+        let mut running = self.program.start(Stdio::null())?;
+        let output = read_output(running.0.stdout().take());
+        let errors = last_error(running.0.stderr().take());
+        let status = async {
+            let status = running.ended().await;
+            // What it leaves running would keep the output open
+            let _ = running.0.start_kill();
+            status.map_err(|e| ConnectorError::Failed(e.to_string()))
+        };
+        let (status, output, errors) = tokio::try_join!(status, output, errors.map(Ok))?;
         if !status.success() {
             let reason = errors.unwrap_or_else(|| "no reason given".to_string());
             return Err(ConnectorError::Failed(format!(
@@ -161,15 +176,16 @@ pub(crate) async fn last_error(errors: Option<impl AsyncRead + Unpin>) -> Option
     }
     String::from_utf8_lossy(&end)
         .lines()
-        .map(clean_text)
+        .map(short_text)
         .rfind(|line| !line.is_empty())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::test_processes::{assert_stopped, sleeper};
     use std::ffi::OsStr;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn shell(script: &str, env: &[(&str, &str)]) -> Command {
         let env = env
@@ -240,24 +256,27 @@ mod tests {
     /// A shell passes work on to other programs, which must not outlive the fetch
     #[tokio::test]
     async fn giving_up_stops_the_whole_process_tree() {
-        let marker = std::env::temp_dir().join(format!("connector-pid-{}", std::process::id()));
-        let script = format!("sleep 60 & echo $! > '{}'; wait", marker.display());
+        let (script, marker) = sleeper("command");
         let command = shell(&script, &[]);
         let fetch = command.fetch();
-        assert!(tokio::time::timeout(Duration::from_millis(500), fetch)
+        assert!(tokio::time::timeout(Duration::from_secs(1), fetch)
             .await
             .is_err());
+        assert_stopped(&marker);
+    }
 
-        let pid = std::fs::read_to_string(&marker).unwrap();
-        std::fs::remove_file(&marker).unwrap();
-        let alive = || {
-            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-                .is_ok_and(|stat| !stat.contains(") Z "))
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while alive() {
-            assert!(Instant::now() < deadline, "process {pid} is still running");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    /// What is left running holds the output open
+    #[tokio::test]
+    async fn a_program_is_done_when_it_ends_whatever_it_leaves_running() {
+        let command = shell(r#"sleep 60 & echo '{"title": "Story"}'"#, &[]);
+        let stories = tokio::time::timeout(Duration::from_secs(10), command.fetch()).await;
+        assert_eq!(stories.unwrap().unwrap()[0].headline, "Story");
+    }
+
+    #[tokio::test]
+    async fn web_addresses_are_left_out_of_the_error_output() {
+        let script = "echo 'GET https://h.example/sse?token=SECRET: 401' >&2; exit 1";
+        let error = shell(script, &[]).fetch().await.unwrap_err().to_string();
+        assert!(error.ends_with(": GET [address]: 401"), "{error}");
     }
 }

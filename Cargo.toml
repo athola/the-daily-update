@@ -31,7 +31,7 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 # Connectors
 feed-rs = "3.1"
 process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group", "job-object"] }
-rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

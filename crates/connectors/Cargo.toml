@@ -25,3 +25,4 @@ toml = { workspace = true }
 
 [dev-dependencies]
 api = { path = "../api", features = ["test-helpers"] }
+tokio = { workspace = true, features = ["net"] }

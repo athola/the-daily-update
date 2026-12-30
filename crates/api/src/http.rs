@@ -1,5 +1,6 @@
 //! HTTP plumbing shared by all providers
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use data::models::clean_text;
@@ -86,13 +87,23 @@ pub(crate) fn client_builder() -> ClientBuilder {
 /// is followed unless `private` headers would go along.
 pub fn client_for(url: &Url, private: bool) -> Result<Client, HttpError> {
     let plain = url.scheme() == "http";
-    let builder = client_builder().https_only(!plain);
+    let mut builder = client_builder().https_only(!plain);
+    if is_this_computer(url) {
+        builder = builder.no_proxy();
+    }
     let builder = if private {
         builder
     } else {
         builder.redirect(redirect::Policy::limited(MAX_REDIRECTS))
     };
     Ok(builder.build()?)
+}
+
+/// A proxy cannot reach a server that runs next to the app
+fn is_this_computer(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_matches(['[', ']']).parse::<IpAddr>();
+    host == "localhost" || address.is_ok_and(|address| address.is_loopback())
 }
 
 /// API keys travel in custom headers and query strings, which reqwest would pass on
@@ -237,5 +248,29 @@ mod tests {
         let url = serve("302 Found", &format!("Location: {target}\r\n"), "");
         let result: Result<Vec<i32>, _> = fetch_json(test_client().get(url)).await;
         assert!(matches!(result, Err(HttpError::Status { .. })));
+    }
+
+    #[tokio::test]
+    async fn private_headers_stay_with_the_host_the_user_chose() {
+        for private in [true, false] {
+            let target = serve("200 OK", "", "[1]").replace("127.0.0.1", "localhost");
+            let url = serve("302 Found", &format!("Location: {target}\r\n"), "");
+            let client = client_for(&url.parse().unwrap(), private).unwrap();
+            let result: Result<Vec<i32>, _> = fetch_json(client.get(url)).await;
+            assert_eq!(result.is_err(), private, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn only_this_computer_is_asked_without_a_proxy() {
+        for (url, local) in [
+            ("http://localhost:3000/mcp", true),
+            ("http://127.0.0.2/", true),
+            ("http://[::1]:80/", true),
+            ("http://192.168.1.5/", false),
+            ("https://localhost.example/", false),
+        ] {
+            assert_eq!(is_this_computer(&url.parse().unwrap()), local, "{url}");
+        }
     }
 }

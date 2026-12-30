@@ -30,6 +30,9 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The environment variables that can hold an API key: news, weather and stocks
+pub const API_KEY_VARIABLES: [&str; 3] = ["NEWS_API_KEY", "WEATHER_API_KEY", "TIINGO_API_KEY"];
+
 /// A list of tables, whose entries each connector checks for itself
 const CONNECTORS: &str = "connectors";
 
@@ -51,7 +54,7 @@ pub struct Config {
     #[serde(skip)]
     pub env_apis: ApiConfig,
     /// Names in the config file that mean nothing to this version. Saving drops them,
-    /// after copying the file to `config.toml.bak`.
+    /// as it does comments, after copying the file to `config.toml.bak`.
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
 }
@@ -176,10 +179,11 @@ impl Config {
             }
         };
 
+        let [news_api_key, weather_api_key, tiingo_api_key] = API_KEY_VARIABLES.map(env);
         config.env_apis = ApiConfig {
-            news_api_key: env("NEWS_API_KEY"),
-            weather_api_key: env("WEATHER_API_KEY"),
-            tiingo_api_key: env("TIINGO_API_KEY"),
+            news_api_key,
+            weather_api_key,
+            tiingo_api_key,
         };
         Ok(config)
     }
@@ -191,10 +195,10 @@ impl Config {
 
     fn save_to(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
-        if !self.unknown_keys.is_empty() {
+        let old = fs::read_to_string(path);
+        if !self.unknown_keys.is_empty() || old.as_deref().is_ok_and(has_comments) {
             let backup = path.with_extension("toml.bak");
-            fs::read_to_string(path)
-                .map_err(Into::into)
+            old.map_err(Into::into)
                 .and_then(|old| write_private(&backup, &old))
                 .with_context(|| format!("Failed to back up config to {:?}", backup))?;
         }
@@ -228,15 +232,17 @@ impl Config {
             .connectors
             .iter()
             .any(|c| c.enabled && c.kind == NEWSAPI);
-        [
-            ("NEWS_API_KEY", uses_newsapi && keys.news.is_none()),
-            ("WEATHER_API_KEY", keys.weather.is_none()),
-            ("TIINGO_API_KEY", keys.tiingo.is_none()),
-        ]
-        .into_iter()
-        .filter(|(_, missing)| *missing)
-        .map(|(name, _)| name)
-        .collect()
+        let missing = [
+            uses_newsapi && keys.news.is_none(),
+            keys.weather.is_none(),
+            keys.tiingo.is_none(),
+        ];
+        API_KEY_VARIABLES
+            .into_iter()
+            .zip(missing)
+            .filter(|(_, missing)| *missing)
+            .map(|(name, _)| name)
+            .collect()
     }
 }
 
@@ -259,13 +265,24 @@ fn unknown_keys(file: &toml::Table) -> Vec<String> {
     unknown
 }
 
+/// Whether a config file has notes that saving would lose
+fn has_comments(content: &str) -> bool {
+    let mut lines = content.lines();
+    lines.any(|line| line.trim_start().starts_with('#') || line.contains(" #"))
+}
+
 /// Describe a parse error by line only: TOML errors quote the line, which may hold a key
 fn parse_error(path: &Path, content: &str, error: &toml::de::Error) -> anyhow::Error {
     let line = error
         .span()
         .and_then(|span| content.get(..span.start))
         .map_or(1, |before| before.matches('\n').count() + 1);
-    anyhow!("Failed to parse {:?}, line {}", path, line)
+    let hint = if error.message().contains("duplicate key") {
+        ". It is already set in this file, so change it there"
+    } else {
+        ""
+    };
+    anyhow!("Failed to parse {:?}, line {}{}", path, line, hint)
 }
 
 /// Tighten a config file written by hand or by an earlier version, as it may hold keys.
@@ -554,6 +571,32 @@ mod tests {
         let config = Config::load_from(&path, |_| None).unwrap();
         config.save_to(&path).unwrap();
         assert!(fs::read_to_string(&backup).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn a_file_with_comments_is_kept_when_saving_loses_them() {
+        for (content, kept) in [
+            ("# mine\n[general]\n", true),
+            ("[general] # mine\n", true),
+            ("[general]\ndefault_location = 'Rome'\n", false),
+        ] {
+            let dir = TempDir::new("comments");
+            let path = dir.config();
+            fs::write(&path, content).unwrap();
+            let config = Config::load_from(&path, |_| None).unwrap();
+            config.save_to(&path).unwrap();
+            let backup = fs::read_to_string(dir.0.join("config.toml.bak")).ok();
+            assert_eq!(backup.as_deref(), kept.then_some(content));
+        }
+    }
+
+    #[test]
+    fn a_section_that_is_there_twice_is_explained() {
+        let dir = TempDir::new("twice");
+        let path = dir.config();
+        fs::write(&path, "[ranking]\n[ui]\n[ranking]\nvirality = 1\n").unwrap();
+        let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
+        assert!(error.contains("line 3. It is already set"), "{error}");
     }
 
     #[test]

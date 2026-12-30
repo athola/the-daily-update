@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use api::http::{client_for, HttpError};
-use data::models::{clean_text, Story};
+use data::models::Story;
 use futures::future::{BoxFuture, FutureExt};
 use reqwest::Client;
 use rmcp::model::{
@@ -16,16 +16,19 @@ use rmcp::service::{ClientInitializeError, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
-use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde::Deserialize;
 
 use crate::command::{last_error, Program};
 use crate::options::{self, settings};
 use crate::parse::{stories, Fields, Mapping};
-use crate::{Connector, ConnectorError, Context};
+use crate::{short_text, Connector, ConnectorError, Context};
 
-/// How long to wait for the error output of a server that failed
+/// How long a server may take to end by itself after the session
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// How long to wait for the error output of a server that was stopped
 const ERROR_OUTPUT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
@@ -175,45 +178,30 @@ fn failed(error: &impl std::fmt::Display) -> ConnectorError {
     ConnectorError::Failed(short_text(&error.to_string()))
 }
 
-/// Text for an error message. Web addresses can hold a token, also those that a server
-/// redirects to, so they are left out before the text is shortened.
-fn short_text(text: &str) -> String {
-    let mut shown = String::new();
-    let mut rest = text;
-    while let Some(start) = [rest.find("http://"), rest.find("https://")]
-        .into_iter()
-        .flatten()
-        .min()
-    {
-        let (before, from_address) = rest.split_at(start);
-        let end = from_address
-            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
-            .unwrap_or(from_address.len());
-        let address = from_address[..end].trim_end_matches([')', ',', '.', ':', ';']);
-        shown.push_str(before);
-        shown.push_str("[address]");
-        rest = &from_address[address.len()..];
-    }
-    shown.push_str(rest);
-    clean_text(&shown)
-}
-
 impl Mcp {
     async fn ask_program(&self, program: &Program) -> Result<Vec<Story>, ConnectorError> {
-        // Its error output would otherwise be printed over the interface
-        let (transport, errors) = TokioChildProcess::builder(program.to_command())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| program.start_error(&e))?;
-        let errors = tokio::spawn(last_error(errors));
-        let answer = match ().serve_with_lifecycle(transport, lifecycle()).await {
+        let mut running = program.start(Stdio::piped())?;
+        let output = running.0.stdout().take();
+        let input = running.0.stdin().take();
+        let (Some(output), Some(input)) = (output, input) else {
+            return Err(ConnectorError::Failed(
+                "The server has no output".to_string(),
+            ));
+        };
+        let errors = tokio::spawn(last_error(running.0.stderr().take()));
+        let answer = match ().serve_with_lifecycle((output, input), lifecycle()).await {
             Ok(session) => self.ask(session).await,
             Err(e) => Err(start_failed(e)),
         };
+        // The session is over, which tells the server to end. The stories need not wait.
+        let stopped = tokio::spawn(async move {
+            let _ = tokio::time::timeout(STOP_WAIT, running.ended()).await;
+        });
         let Err(ConnectorError::Failed(message)) = answer else {
             return answer;
         };
         // What the server printed usually says more than "connection closed"
+        let _ = stopped.await;
         let printed = tokio::time::timeout(ERROR_OUTPUT_WAIT, errors).await;
         Err(ConnectorError::Failed(match printed {
             Ok(Ok(Some(line))) => format!("{message}: {line}"),
@@ -221,7 +209,7 @@ impl Mcp {
         }))
     }
 
-    /// Ends the session, and with it a server that was started for it, on return
+    /// Ends the session on return
     async fn ask(
         &self,
         session: RunningService<RoleClient, ()>,
@@ -279,6 +267,7 @@ impl Mcp {
 mod tests {
     use super::*;
     use crate::build as build_connector;
+    use crate::test_processes::{assert_stopped, sleeper, wait_until};
     use api::test_server::serve_each;
     use config::settings::Config;
 
@@ -374,6 +363,35 @@ mod tests {
         assert!(error.ends_with(": TOKEN is not set"), "{error}");
     }
 
+    #[test]
+    fn quitting_stops_a_server_that_does_not_answer() {
+        let (script, marker) = sleeper("mcp-quit");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(async move { ask_script(&script, false, "", TOOL).await });
+        wait_until("the server has started", || {
+            std::fs::read_to_string(&marker).is_ok_and(|pid| pid.ends_with('\n'))
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert_stopped(&marker);
+    }
+
+    /// The server is not in the way of the stories, but it has to go
+    #[tokio::test]
+    async fn a_server_that_ignores_the_end_of_the_session_is_stopped() {
+        let (sleeper, marker) = sleeper("mcp-end");
+        let answer = r#""result":{"content":[{"type":"text","text":"{\"title\":\"One\"}"}]}"#;
+        let script = format!("{SERVER}\n{sleeper}");
+        let started = std::time::Instant::now();
+        assert!(ask_script(&script, false, answer, TOOL).await.is_ok());
+        assert!(started.elapsed() < STOP_WAIT, "{:?}", started.elapsed());
+        while !std::fs::read_to_string(&marker).is_ok_and(|pid| pid.ends_with('\n')) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(STOP_WAIT).await;
+        assert_stopped(&marker);
+    }
+
     #[tokio::test]
     async fn a_server_on_the_web_is_asked_without_showing_its_address() {
         let (url, requests) = serve_each(&[("401 Unauthorized", "", "no")]);
@@ -383,17 +401,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(!error.contains("SECRET"), "{error}");
-        let request = requests.recv().unwrap().to_lowercase();
+        let request = requests.recv_timeout(Duration::from_secs(10));
+        let request = request.unwrap().to_lowercase();
         assert!(request.starts_with("post /mcp?token=secret "), "{request}");
         assert!(request.contains("x-token: abc"), "{request}");
     }
 
     #[tokio::test]
     async fn a_server_that_is_not_running_is_reported_plainly() {
-        // The port is free again as soon as the listener is dropped
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap();
+        // Held but not listening, so that no server of another test can get the port
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = closed.local_addr().unwrap();
         let error = ask(&format!("url = 'http://{address}/mcp'\ntool = 'top'"))
             .await
             .unwrap_err();
@@ -414,16 +433,6 @@ mod tests {
             assert!(!error.contains("SECRET"), "{error}");
             assert!(!error.contains("rmcp"), "{error}");
         }
-    }
-
-    #[test]
-    fn every_web_address_is_left_out_of_messages() {
-        assert_eq!(
-            short_text("for url (https://a.b/c?t=S(1)S), then \"http://d/S\". See https://e/S."),
-            "for url ([address]), then \"[address]\". See [address]."
-        );
-        assert_eq!(short_text("https://"), "[address]");
-        assert_eq!(short_text("no http here"), "no http here");
     }
 
     #[tokio::test]

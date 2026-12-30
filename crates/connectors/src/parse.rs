@@ -101,7 +101,18 @@ fn from_xml(body: &[u8]) -> Result<(usize, Vec<Story>), ConnectorError> {
     if start.starts_with(b"<!doctype html") || start.starts_with(b"<html") {
         return Err(content("This is a web page, not a feed"));
     }
-    let feed = feed_rs::parser::parse(body)
+    let feed = feed_rs::parser::Builder::new()
+        .id_generator(|links, title, uri| {
+            // The library would make up another id at every fetch. Without one, the
+            // headline tells stories apart.
+            if links.is_empty() {
+                String::new()
+            } else {
+                feed_rs::parser::generate_id(links, title, uri)
+            }
+        })
+        .build()
+        .parse(body)
         .map_err(|_| content("The answer is not an RSS or Atom feed"))?;
     let source = feed.title.map(|title| headline(&title.content));
     let received = feed.entries.len();
@@ -543,5 +554,14 @@ mod tests {
         assert_eq!(stories.len(), 1);
         assert_eq!(stories[0].headline, "a [2Jb & c &unknown; d");
         assert_eq!(stories[0].tags, ["x"]);
+    }
+
+    #[test]
+    fn an_entry_with_neither_id_nor_link_is_the_same_at_every_fetch() {
+        let feed = "<rss version='2.0'><channel><title>S</title>\
+            <item><title>One</title></item><item><title>Two</title></item></channel></rss>";
+        let ids = || -> Vec<String> { parse(feed).unwrap().into_iter().map(|s| s.id).collect() };
+        assert_eq!(ids().len(), 2);
+        assert_eq!(ids(), ids());
     }
 }

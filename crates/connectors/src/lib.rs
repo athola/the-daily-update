@@ -12,11 +12,13 @@ mod mcp;
 mod newsapi;
 mod options;
 mod parse;
+#[cfg(all(test, unix))]
+mod test_processes;
 
 use api::http::HttpError;
 use config::feed::ConnectorConfig;
 use config::settings::ApiKeys;
-use data::models::Story;
+use data::models::{clean_text, Story};
 use futures::future::BoxFuture;
 use thiserror::Error;
 
@@ -43,6 +45,30 @@ pub enum ConnectorError {
     /// A command or server did not do its work
     #[error("{0}")]
     Failed(String),
+}
+
+/// Text for an error message. Web addresses can hold a token, also those that a server
+/// redirects to, so they are left out before the text is shortened.
+pub(crate) fn short_text(text: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("http") {
+        let (before, from_address) = rest.split_at(start);
+        shown.push_str(before);
+        if !from_address.starts_with("http://") && !from_address.starts_with("https://") {
+            shown.push_str("http");
+            rest = &from_address["http".len()..];
+            continue;
+        }
+        let end = from_address
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
+            .unwrap_or(from_address.len());
+        let address = from_address[..end].trim_end_matches([')', ',', '.', ':', ';']);
+        shown.push_str("[address]");
+        rest = &from_address[address.len()..];
+    }
+    shown.push_str(rest);
+    clean_text(&shown)
 }
 
 /// What the app tells every connector
@@ -155,5 +181,23 @@ mod tests {
             assert!(error.contains(problem), "{entry}: {error}");
             assert!(!error.contains("SECRET"), "{entry}: {error}");
         }
+    }
+
+    #[test]
+    fn every_web_address_is_left_out_of_messages() {
+        assert_eq!(
+            short_text("for url (https://a.b/c?t=S(1)S), then \"http://d/S\". See https://e/S."),
+            "for url ([address]), then \"[address]\". See [address]."
+        );
+        assert_eq!(short_text("https://"), "[address]");
+        assert_eq!(short_text("no http here"), "no http here");
+    }
+
+    /// No deadline can interrupt it, and other sources wait meanwhile
+    #[test]
+    fn a_message_full_of_addresses_is_read_quickly() {
+        let started = std::time::Instant::now();
+        assert!(short_text(&"http://a ".repeat(100_000)).starts_with("[address] [address]"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

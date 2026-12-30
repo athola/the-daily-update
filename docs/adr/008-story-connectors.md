@@ -27,10 +27,13 @@ Rules that keep connectors apart:
   own name. One that fails keeps its previous stories.
 - Stories are stored under the connector's name, so two enabled entries need different
   names.
-- Error messages name an option but never show its value, which can be a token. Values can
-  refer to environment variables as `${NAME}`.
+- Error messages never show addresses, headers or `env` values, which can hold a token.
+  Those options can refer to environment variables as `${NAME}`.
 - Programs are started without a shell, do not receive this app's API keys, and are killed
-  with everything they started when the fetch ends. The size of an answer is limited.
+  with everything they started when the fetch ends or the app exits. An MCP server first
+  gets two seconds to end by itself. The app starts MCP servers itself instead of through
+  the client library, which cannot stop them while the app is quitting.
+- The size of an answer and the number of tags of a story are limited.
 
 ### Alternatives considered
 - **A list of RSS addresses only**: simple, but RSS carries no points or comments, which

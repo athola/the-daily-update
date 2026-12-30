@@ -50,8 +50,13 @@ impl Home {
         self.read("config.toml").is_some()
     }
 
-    /// Read a file by name, wherever it is: the directories differ between systems
     fn read(&self, name: &str) -> Option<String> {
+        self.find(name)
+            .map(|path| fs::read_to_string(path).unwrap())
+    }
+
+    /// Find a file by name, wherever it is: the directories differ between systems
+    fn find(&self, name: &str) -> Option<PathBuf> {
         fn find(dir: &Path, name: &str) -> Option<PathBuf> {
             fs::read_dir(dir).unwrap().find_map(|entry| {
                 let path = entry.unwrap().path();
@@ -62,7 +67,7 @@ impl Home {
                 }
             })
         }
-        find(&self.0, name).map(|path| fs::read_to_string(path).unwrap())
+        find(&self.0, name)
     }
 }
 
@@ -229,7 +234,8 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
 }
 
 /// Reading from a closed terminal never returns and printing to one fails, so neither the
-/// main loop nor an error message can be relied on
+/// main loop nor an error message can be relied on. Whichever of the main loop and the
+/// signal handler is first ends the program.
 #[test]
 fn closing_the_terminal_ends_the_program() {
     let home = Home::new("close");
@@ -245,6 +251,45 @@ fn closing_the_terminal_ends_the_program() {
         session.close_terminal();
         let status = session.wait_for_exit();
         assert!(status.code().is_some(), "crashed: {status}");
+    }
+}
+
+/// They are in process groups of their own, which are not told that the terminal closed
+#[test]
+fn closing_the_terminal_stops_the_programs_that_fetch_stories() {
+    let home = Home::new("programs");
+    let mut session = Session::start(home.command(Some("key")), true);
+    session.wait_for("Welcome to The Daily Update!");
+    session.type_text("\n\n\n");
+    session.wait_for("STOCKS");
+    session.type_text("q");
+    assert!(session.wait_for_exit().success());
+
+    let config = home.find("config.toml").unwrap();
+    let entry = "\n[[connectors]]\ntype = 'command'\ncommand = 'sh'\n\
+                 args = ['-c', 'echo $$ > \"$HOME/pid\"; exec sleep 60']\n";
+    let content = fs::read_to_string(&config).unwrap() + entry;
+    fs::write(&config, content).unwrap();
+
+    let mut session = Session::start(home.command(Some("key")), true);
+    session.wait_for("STOCKS");
+    let start = Instant::now();
+    let pid = loop {
+        match home.read("pid") {
+            Some(pid) if pid.ends_with('\n') => break pid,
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+        assert!(start.elapsed() < TIMEOUT, "the program was not started");
+    };
+    session.close_terminal();
+    session.wait_for_exit();
+    let running = || {
+        fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    while running() {
+        assert!(start.elapsed() < TIMEOUT, "{pid} is still running");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

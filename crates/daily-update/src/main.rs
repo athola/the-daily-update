@@ -4,12 +4,13 @@ mod keys;
 mod logging;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use crossterm::event::{self, Event};
 use ratatui::DefaultTerminal;
+use tokio::runtime::Runtime;
 
 use app::App;
 use config::settings::Config;
@@ -29,14 +30,28 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("Failed to start the async runtime")?;
-    let result = runtime.block_on(run());
-
-    // Dropping the runtime would wait for blocking work such as a stalled DNS lookup
-    runtime.shutdown_timeout(Duration::from_secs(1));
+    let handle = runtime.handle().clone();
+    let runtime = Arc::new(Mutex::new(Some(runtime)));
+    let result = handle.block_on(run(&runtime));
+    stop(&runtime);
     result
 }
 
-async fn run() -> Result<()> {
+/// The runtime, until it is stopped
+type SharedRuntime = Arc<Mutex<Option<Runtime>>>;
+
+/// End all tasks, and with them the programs that connectors started. Exiting the process
+/// would leave those running.
+fn stop(runtime: &SharedRuntime) {
+    // Held until the end, so that a second caller waits for the first
+    let mut runtime = runtime.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = runtime.take() {
+        // Dropping it would wait for blocking work such as a stalled DNS lookup
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+}
+
+async fn run(runtime: &SharedRuntime) -> Result<()> {
     // The interface covers anything printed, so problems go to a file as well
     if let Err(e) = Config::log_path().and_then(|path| logging::start(&path)) {
         eprintln!("Warning: no log will be kept: {e:#}");
@@ -81,10 +96,11 @@ async fn run() -> Result<()> {
     match ratatui::try_init() {
         Ok(mut terminal) => {
             watch_for_panics();
-            let result = run_app(&mut terminal, &mut app).await;
+            let result = run_app(&mut terminal, &mut app, runtime).await;
             if ratatui::try_restore().is_err() {
-                // The terminal is gone. Dropping `terminal` would print to it and panic.
-                std::process::exit(1);
+                // Dropping `terminal` would print to it and panic
+                std::mem::forget(terminal);
+                return result.and(Err(anyhow!("The terminal is gone")));
             }
             result
         }
@@ -104,8 +120,12 @@ fn watch_for_panics() {
     }));
 }
 
-async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
-    let terminated = watch_for_termination();
+async fn run_app(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    runtime: &SharedRuntime,
+) -> Result<()> {
+    let terminated = watch_for_termination(Arc::clone(runtime));
 
     while app.is_running() {
         app.process_fetch_updates();
@@ -132,7 +152,7 @@ async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
 
 /// Set when the process is asked to stop or its terminal closes
 #[cfg(unix)]
-fn watch_for_termination() -> Arc<AtomicBool> {
+fn watch_for_termination(runtime: SharedRuntime) -> Arc<AtomicBool> {
     use tokio::signal::unix::{signal, SignalKind};
 
     let requested = Arc::new(AtomicBool::new(false));
@@ -154,13 +174,17 @@ fn watch_for_termination() -> Arc<AtomicBool> {
         // Once the terminal is gone, `event::poll` never returns and the main loop
         // cannot leave by itself
         tokio::time::sleep(EXIT_GRACE).await;
-        let _ = ratatui::try_restore();
-        std::process::exit(1);
+        // A task cannot stop the runtime that it runs on
+        std::thread::spawn(move || {
+            let _ = ratatui::try_restore();
+            stop(&runtime);
+            std::process::exit(1);
+        });
     });
     requested
 }
 
 #[cfg(not(unix))]
-fn watch_for_termination() -> Arc<AtomicBool> {
+fn watch_for_termination(_: SharedRuntime) -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
