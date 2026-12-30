@@ -2,7 +2,6 @@
 
 use api::http::{fetch_json, HttpError};
 use api::location::extract_location_from_news;
-use chrono::{DateTime, Utc};
 use config::ApiKey;
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
@@ -140,9 +139,7 @@ fn to_story(article: NewsApiArticle) -> Option<Story> {
     if headline.is_empty() {
         return None;
     }
-    let published_at = DateTime::parse_from_rfc3339(&article.published_at?)
-        .ok()?
-        .with_timezone(&Utc);
+    let published_at = article.published_at?.parse().ok()?;
     let location = extract_location_from_news(&headline, article.description.as_deref());
 
     Some(Story {
@@ -212,8 +209,8 @@ mod tests {
         assert_eq!(news[0].source.as_deref(), Some("CNN"));
         assert_eq!(news[0].location.as_deref(), Some("Miami, FL"));
         assert_eq!(
-            news[0].published_at.unwrap().to_rfc3339(),
-            "2026-01-02T03:04:05+00:00"
+            news[0].published_at.unwrap().to_string(),
+            "2026-01-02T03:04:05Z"
         );
     }
 

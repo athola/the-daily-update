@@ -3,10 +3,10 @@
 use std::time::Duration;
 
 use api::http::{fetch_json, HttpError};
-use chrono::DateTime;
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, StreamExt};
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -139,7 +139,7 @@ fn to_story(item: Item) -> Option<Story> {
         url: Some(item.url.unwrap_or(discussion)),
         score: item.score,
         comments: item.descendants,
-        published_at: item.time.and_then(|time| DateTime::from_timestamp(time, 0)),
+        published_at: item.time.and_then(|time| Timestamp::from_second(time).ok()),
         ..Story::default()
     })
 }
@@ -181,7 +181,7 @@ mod tests {
                 url: Some("http://www.getdropbox.com/u/2/screencast.html".to_string()),
                 score: Some(104),
                 comments: Some(71),
-                published_at: DateTime::from_timestamp(1175714200, 0),
+                published_at: Timestamp::from_second(1175714200).ok(),
                 ..Story::default()
             }]
         );

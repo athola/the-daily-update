@@ -20,6 +20,16 @@ too, so the ranking can see its pace (ADR-009). Date navigation reads past days 
 because NewsAPI's `top-headlines` endpoint has no date parameter. Weather is stored under
 the location that was requested, since the provider's name for a place can differ.
 
+Times are stored as UTC text with the ending `+00:00`, such as
+`2026-12-28T09:00:00+00:00`. SQLite compares them as text, so order, pruning and finding the
+latest batch all depend on this form. `stored_time` in `data` writes it, and the SQL that
+prunes news builds the same. Another form needs a migration of the existing rows, as `Z`
+sorts after `+`.
+
+The date library is `jiff`. It replaced `chrono`, which is no longer maintained, and it finds
+the start of a day whose midnight a clock change skips without code of our own. The time zone
+is read once at startup, so a change of the computer's zone counts from the next start.
+
 An earlier version of this ADR also specified per-domain staleness thresholds
 (`CacheConfig`, `is_stale`) for skipping API calls while cached data was fresh. The
 helpers were never called outside tests, so they were removed. Reintroduce them together

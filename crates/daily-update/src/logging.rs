@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
+use jiff::{tz::TimeZone, Timestamp};
 use log::{LevelFilter, Log, Metadata, Record};
 
 /// At this size a new log is started. One older log is kept.
@@ -25,7 +26,10 @@ const OWN_CRATES: &[&str] = &[
     "ranking",
 ];
 
-struct FileLog(Mutex<File>);
+struct FileLog {
+    file: Mutex<File>,
+    zone: TimeZone,
+}
 
 impl Log for FileLog {
     fn enabled(&self, metadata: &Metadata) -> bool {
@@ -35,8 +39,9 @@ impl Log for FileLog {
 
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
-            let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            let time = self.zone.to_datetime(Timestamp::now());
+            let time = time.strftime("%Y-%m-%d %H:%M:%S");
             // A failure to log has nowhere to be reported
             let _ = writeln!(file, "{time} {} {}", record.level(), record.args());
         }
@@ -45,7 +50,7 @@ impl Log for FileLog {
     fn flush(&self) {}
 }
 
-fn open(path: &Path) -> Result<FileLog> {
+fn open(path: &Path, zone: TimeZone) -> Result<FileLog> {
     if fs::metadata(path).is_ok_and(|log| log.len() >= MAX_BYTES) {
         fs::rename(path, path.with_extension("log.old"))
             .with_context(|| format!("Failed to rename {path:?}"))?;
@@ -57,12 +62,15 @@ fn open(path: &Path) -> Result<FileLog> {
     let file = options
         .open(path)
         .with_context(|| format!("Failed to open {path:?}"))?;
-    Ok(FileLog(Mutex::new(file)))
+    Ok(FileLog {
+        file: Mutex::new(file),
+        zone,
+    })
 }
 
-/// Append this program's messages to the log file from now on
-pub fn start(path: &Path) -> Result<()> {
-    log::set_boxed_logger(Box::new(open(path)?)).context("A log was already started")?;
+/// Append this program's messages to the log file from now on, with the time in `zone`
+pub fn start(path: &Path, zone: TimeZone) -> Result<()> {
+    log::set_boxed_logger(Box::new(open(path, zone)?)).context("A log was already started")?;
     log::set_max_level(LevelFilter::Info);
     Ok(())
 }
@@ -79,14 +87,14 @@ mod tests {
         let path = dir.join("test.log");
         fs::write(&path, vec![b'x'; MAX_BYTES as usize]).unwrap();
 
-        let log = open(&path).unwrap();
+        let log = open(&path, TimeZone::UTC).unwrap();
         for (target, text) in [("api::weather", "ours"), ("reqwest::connect", "SECRET")] {
             let mut record = Record::builder();
             record.target(target).level(log::Level::Warn);
             log.log(&record.args(format_args!("{text}")).build());
         }
         // A second start continues the same file
-        let again = open(&path).unwrap();
+        let again = open(&path, TimeZone::UTC).unwrap();
         let mut record = Record::builder();
         record.target("app").level(log::Level::Error);
         again.log(&record.args(format_args!("later")).build());

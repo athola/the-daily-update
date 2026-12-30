@@ -84,6 +84,7 @@ mod tests {
     use config::settings::Config;
     use data::db::Database;
     use data::test_helpers::create_test_news_item;
+    use jiff::tz::TimeZone;
     use ranking::View;
 
     /// Without an API key this connector is never built, so a refresh started here makes
@@ -93,7 +94,7 @@ mod tests {
             connectors: vec![ConnectorConfig::new("newsapi")],
             ..Config::default()
         };
-        App::new(config, Database::in_memory().unwrap())
+        App::new(config, Database::in_memory().unwrap(), TimeZone::UTC)
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -212,7 +213,7 @@ mod tests {
             (KeyCode::Char('l'), 0),
         ] {
             press(&mut app, code);
-            let shown = (today - app.effective_date()).num_days();
+            let shown = (today - app.effective_date()).get_days();
             assert_eq!(shown, days_back, "{code:?}");
         }
 

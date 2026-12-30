@@ -9,6 +9,7 @@ use config::feed::ConnectorConfig;
 use config::settings::Config;
 use data::db::Database;
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
+use jiff::tz::TimeZone;
 use ratatui::{backend::TestBackend, Terminal};
 
 #[test]
@@ -33,7 +34,7 @@ fn cached_data_survives_restart_and_is_displayed() {
     }
 
     // Second session shows it before any fetch
-    let app = App::new(config, Database::open(&path).unwrap());
+    let app = App::new(config, Database::open(&path).unwrap(), TimeZone::UTC);
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal
         .draw(|frame| ui::layout::render(frame, &app))

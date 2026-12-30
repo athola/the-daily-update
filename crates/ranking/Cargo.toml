@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-chrono = { workspace = true }
+jiff = { workspace = true }
 config = { workspace = true }
 data = { workspace = true }
 

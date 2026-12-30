@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use data::db::Database;
 use data::models::NewsItem;
 use data::test_helpers::create_test_news_item;
+use jiff::{SignedDuration, Timestamp};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::process::{kill_process, Pid, Signal};
@@ -212,6 +212,18 @@ impl Drop for Session {
 }
 
 #[test]
+fn a_wrong_time_zone_is_reported_at_startup() {
+    let home = Home::new("zone");
+    let mut command = home.command(Some("key"));
+    command.env("TZ", "America/New_Yrok");
+    let session = Session::start(command, true);
+    session.wait_for("is not a usable time zone and is ignored");
+    session.wait_for("Welcome to The Daily Update!");
+    let log = home.read("daily-update.log").expect("a log file");
+    assert!(log.contains("not a usable time zone"), "{log}");
+}
+
+#[test]
 fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     let home = Home::new("run");
     let mut session = Session::start(home.command(Some("key")), true);
@@ -230,20 +242,20 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     let database = home.find("data.db").unwrap();
     let old = NewsItem {
         connector: "gone".to_string(),
-        published_at: Utc::now() - chrono::Duration::days(8),
-        fetched_at: Utc::now() - chrono::Duration::days(8),
+        published_at: Timestamp::now() - SignedDuration::from_hours(24 * 8),
+        fetched_at: Timestamp::now() - SignedDuration::from_hours(24 * 8),
         ..create_test_news_item("Old")
     };
     let stored = || {
         let db = Database::open(&database).unwrap();
-        let news = db.get_news_between(DateTime::UNIX_EPOCH, Utc::now(), 100);
+        let news = db.get_news_between(Timestamp::UNIX_EPOCH, Timestamp::now(), 100);
         news.unwrap().len()
     };
     let db = Database::open(&database).unwrap();
     db.store_news(&[old]).unwrap();
     assert_eq!(stored(), 1);
     // A later fetch of that connector, so that the story is not among its latest
-    db.set_batch_time("gone", Utc::now()).unwrap();
+    db.set_batch_time("gone", Timestamp::now()).unwrap();
     drop(db);
 
     // Set up now, so it starts at once. Being asked to stop is a normal exit.

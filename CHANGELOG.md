@@ -37,6 +37,8 @@
 - Unknown settings in the config file are named at startup. If setup rewrites a file with
   comments or unknown settings, the old one is kept as `config.toml.bak`.
 - API keys set in the environment are never written to the config file
+- A `TZ` that is not a usable time zone is reported at startup. The computer's own time zone
+  is used instead.
 - Help and quit come first in the status bar, so they are visible on a narrow terminal
 
 ### Fixed

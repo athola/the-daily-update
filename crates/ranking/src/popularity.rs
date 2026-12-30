@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use data::models::NewsItem;
+use jiff::Timestamp;
 
 use crate::hours;
 
@@ -101,7 +101,7 @@ impl Popularity {
 /// The age of a story in hours that count less and less as attention moves on. Dividing by
 /// the real age would punish old stories twice, as `freshness` already fades them.
 /// A story without a date counts as finished, which compares it by its total.
-fn attention(item: &NewsItem, at: DateTime<Utc>) -> f64 {
+fn attention(item: &NewsItem, at: Timestamp) -> f64 {
     if !item.dated {
         return ATTENTION_HOURS;
     }

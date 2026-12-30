@@ -13,9 +13,9 @@ mod same_story;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
 use config::settings::Config;
 use data::models::{NewsItem, Project};
+use jiff::{SignedDuration, Timestamp};
 
 use interest::Interests;
 use popularity::{Popularity, UsualPace};
@@ -172,7 +172,7 @@ impl Profile {
     }
 
     /// 1 for a new story, and half as much after each half-life
-    fn freshness(&self, item: &NewsItem, now: DateTime<Utc>) -> f64 {
+    fn freshness(&self, item: &NewsItem, now: Timestamp) -> f64 {
         0.5_f64.powf(hours(now - item.published_at) / self.half_life_hours)
     }
 }
@@ -186,8 +186,8 @@ fn within(value: f64, min: f64, max: f64, if_nan: f64) -> f64 {
 }
 
 /// Length in hours. A date in the future, from a clock that is wrong, counts as now.
-fn hours(duration: chrono::Duration) -> f64 {
-    duration.num_seconds().max(0) as f64 / 3600.0
+fn hours(duration: SignedDuration) -> f64 {
+    duration.as_secs().max(0) as f64 / 3600.0
 }
 
 struct Candidate {
@@ -210,7 +210,7 @@ pub fn rank(
     view: View,
     source: Option<&str>,
     limit: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<Ranked> {
     // Muted stories still show what is usual at their source
     let usual = UsualPace::of(items);
@@ -255,7 +255,7 @@ fn candidate(
     view: View,
     source: Option<&str>,
     usual: &UsualPace,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Candidate {
     let mut rated: Vec<(&NewsItem, Popularity)> = copies
         .iter()

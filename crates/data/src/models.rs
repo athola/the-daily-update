@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Longest remote text kept, in characters
 const MAX_TEXT_CHARS: usize = 500;
@@ -44,7 +44,7 @@ pub struct Story {
     /// Points or votes, if the source counts them
     pub score: Option<u32>,
     pub comments: Option<u32>,
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<Timestamp>,
 }
 
 /// A project of the reader's
@@ -71,10 +71,10 @@ pub struct NewsItem {
     /// Points or votes, if the source counts them
     pub score: Option<u32>,
     pub comments: Option<u32>,
-    pub published_at: DateTime<Utc>,
+    pub published_at: Timestamp,
     /// Whether the source gave the date. If not, it is when the story was first seen.
     pub dated: bool,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     /// How the story stood some time before `fetched_at`, if it was seen then
     pub earlier: Option<Snapshot>,
 }
@@ -82,7 +82,7 @@ pub struct NewsItem {
 /// A story's popularity at one moment
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Snapshot {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub score: Option<u32>,
     pub comments: Option<u32>,
 }
@@ -93,7 +93,7 @@ pub(crate) const MAX_TAGS: usize = 20;
 impl NewsItem {
     /// Add what the connector does not know, its name in the config and the time, and make
     /// the text safe
-    pub fn new(story: Story, connector: &str, fetched_at: DateTime<Utc>) -> Self {
+    pub fn new(story: Story, connector: &str, fetched_at: Timestamp) -> Self {
         let headline = clean_text(&story.headline);
         // Shortened or changed, a link would lead elsewhere
         let is_usable =
@@ -129,7 +129,7 @@ impl NewsItem {
 
     /// The items for all stories of one fetch. Entries that share an id, such as those of
     /// one page of release notes, are told apart by their headlines.
-    pub fn batch(stories: Vec<Story>, connector: &str, fetched_at: DateTime<Utc>) -> Vec<Self> {
+    pub fn batch(stories: Vec<Story>, connector: &str, fetched_at: Timestamp) -> Vec<Self> {
         let mut items: Vec<Self> = stories
             .into_iter()
             .map(|story| Self::new(story, connector, fetched_at))
@@ -163,7 +163,7 @@ pub struct WeatherData {
     pub alert_severity: Option<String>,
     /// The alert check failed, so a missing alert does not mean there is none
     pub alerts_unavailable: bool,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 /// Stock/index data from Tiingo
@@ -173,7 +173,7 @@ pub struct StockData {
     pub name: Option<String>,
     pub price: Option<f64>,
     pub change_percent: Option<f64>,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 impl StockData {
@@ -224,7 +224,7 @@ mod tests {
             tags: vec!["x\u{1b}".to_string(), " ".to_string()],
             ..crate::test_helpers::create_test_story("a\u{1b}[2Jb")
         };
-        let item = NewsItem::new(story, "feed", Utc::now());
+        let item = NewsItem::new(story, "feed", Timestamp::now());
         assert_eq!(item.id, "a b");
         assert_eq!(item.headline, "a [2Jb");
         assert_eq!(item.source.as_deref(), Some("Site"));
@@ -236,7 +236,7 @@ mod tests {
             ..crate::test_helpers::create_test_story("Long link")
         };
         for (length, kept) in [(MAX_LINK_CHARS, true), (MAX_LINK_CHARS + 1, false)] {
-            let item = NewsItem::new(story(length), "feed", Utc::now());
+            let item = NewsItem::new(story(length), "feed", Timestamp::now());
             assert_eq!(item.url.is_some(), kept, "{length}");
             assert!(item.id.chars().count() <= MAX_LINK_CHARS + 1);
         }
@@ -249,7 +249,7 @@ mod tests {
             ..crate::test_helpers::create_test_story(headline)
         };
         let ids = |stories: &[Story]| -> Vec<String> {
-            let items = NewsItem::batch(stories.to_vec(), "feed", Utc::now());
+            let items = NewsItem::batch(stories.to_vec(), "feed", Timestamp::now());
             items.into_iter().map(|item| item.id).collect()
         };
         let stories = [
@@ -269,7 +269,7 @@ mod tests {
             tags: (0..1000).map(|n| n.to_string()).collect(),
             ..crate::test_helpers::create_test_story("Tagged")
         };
-        let item = NewsItem::new(story, "feed", Utc::now());
+        let item = NewsItem::new(story, "feed", Timestamp::now());
         assert_eq!(item.tags.len(), MAX_TAGS);
         assert_eq!(item.tags[0], "0");
     }

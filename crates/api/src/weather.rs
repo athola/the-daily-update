@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
 use config::ApiKey;
 use data::models::{clean_text, WeatherData};
+use jiff::Timestamp;
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 
@@ -308,7 +308,7 @@ fn to_weather_data(weather: WeatherApiResponse, alerts: AlertCheck) -> WeatherDa
         alert_description,
         alert_severity,
         alerts_unavailable,
-        fetched_at: Utc::now(),
+        fetched_at: Timestamp::now(),
     }
 }
 

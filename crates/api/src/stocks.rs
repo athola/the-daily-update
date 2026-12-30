@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
 use config::ApiKey;
 use data::models::{clean_text, StockData};
+use jiff::Timestamp;
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 
@@ -152,7 +152,7 @@ fn to_stock_data(quote: TiingoResponse) -> StockData {
         name: None,
         price: quote.last_price,
         change_percent,
-        fetched_at: Utc::now(),
+        fetched_at: Timestamp::now(),
     }
 }
 

@@ -1,8 +1,8 @@
 //! Finding stories in whatever a source sends: RSS, Atom, JSON Feed or other JSON
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use data::models::{clean_text, Story};
 use feed_rs::model::{Entry, Text};
+use jiff::{civil, fmt::rfc2822, tz::TimeZone, Timestamp, ZonedDateTime};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -220,7 +220,7 @@ fn from_entry(entry: Entry, source: Option<String>) -> Option<Story> {
         published_at: entry
             .published
             .or(entry.updated)
-            .and_then(|date| DateTime::from_timestamp(date.timestamp().as_second(), 0)),
+            .map(|date| date.timestamp()),
         ..Story::default()
     })
 }
@@ -420,8 +420,10 @@ fn tags(value: &Value) -> Option<Vec<String>> {
     }
 }
 
+const UNPADDED_FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d"];
+
 /// Read a date written as text or as seconds or milliseconds since 1970
-fn date(value: &Value) -> Option<DateTime<Utc>> {
+fn date(value: &Value) -> Option<Timestamp> {
     let text = match value {
         Value::Number(number) => return unix_time(number.as_f64()?),
         Value::String(text) => text.trim(),
@@ -430,30 +432,29 @@ fn date(value: &Value) -> Option<DateTime<Utc>> {
     if let Ok(number) = text.parse::<f64>() {
         return unix_time(number).filter(|_| number >= FIRST_SECONDS_AS_TEXT);
     }
-    DateTime::parse_from_rfc3339(text)
-        .or_else(|_| DateTime::parse_from_rfc2822(text))
-        .map(|date| date.to_utc())
-        .ok()
-        .or_else(|| {
-            // Without a time zone, UTC is the best guess
-            ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
-                .iter()
-                .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
-                .or_else(|| {
-                    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-                    Some(date.and_time(NaiveTime::MIN))
-                })
-                .map(|date| date.and_utc())
+    // A zone's name that is not known counts as no time zone, and without one UTC is the
+    // best guess
+    text.parse()
+        .or_else(|_| text.parse::<ZonedDateTime>().map(|date| date.timestamp()))
+        .or_else(|_| rfc2822::DateTimeParser::new().parse_timestamp(text))
+        .or_else(|_| {
+            let date = text.parse::<civil::DateTime>();
+            // For months, days and hours of one digit
+            let date = UNPADDED_FORMATS.iter().fold(date, |date, format| {
+                date.or_else(|_| civil::DateTime::strptime(format, text))
+            });
+            TimeZone::UTC.to_timestamp(date?)
         })
+        .ok()
 }
 
-fn unix_time(number: f64) -> Option<DateTime<Utc>> {
+fn unix_time(number: f64) -> Option<Timestamp> {
     let milliseconds = if number.abs() < FIRST_MILLISECONDS {
         number * 1000.0
     } else {
         number
     };
-    DateTime::from_timestamp_millis(milliseconds as i64)
+    Timestamp::from_millisecond(milliseconds as i64).ok()
 }
 
 fn web_url(url: &str) -> Option<String> {
@@ -578,8 +579,8 @@ mod tests {
         assert_eq!(rss[0].url.as_deref(), Some("https://lwn.net/1"));
         assert_eq!(rss[0].tags, ["kernel"]);
         assert_eq!(
-            rss[0].published_at.unwrap().to_rfc3339(),
-            "2026-12-28T09:00:00+00:00"
+            rss[0].published_at.unwrap().to_string(),
+            "2026-12-28T09:00:00Z"
         );
         assert_eq!(rss[1].headline, "Untitled post");
         assert_eq!(rss[1].url, None);
@@ -633,7 +634,7 @@ mod tests {
                 source: Some("Notes".to_string()),
                 url: Some("https://a.example/1".to_string()),
                 tags: vec!["a".to_string()],
-                published_at: DateTime::from_timestamp(1798470000, 0),
+                published_at: Timestamp::from_second(1798470000).ok(),
                 ..Story::default()
             }]
         );
@@ -752,7 +753,7 @@ mod tests {
         assert_eq!(found[0].tags, ["news", " tech"]);
         assert_eq!(
             found[0].published_at,
-            DateTime::from_timestamp(1798470000, 0)
+            Timestamp::from_second(1798470000).ok()
         );
 
         let error = fetch(body, &mapping("children")).unwrap_err();
@@ -761,7 +762,7 @@ mod tests {
 
     #[test]
     fn dates_come_in_many_forms() {
-        let expected = DateTime::from_timestamp(1798470000, 0);
+        let expected = Timestamp::from_second(1798470000).ok();
         for text in [
             "1798470000",
             "1798470000000",
@@ -776,7 +777,31 @@ mod tests {
                 "{text}"
             );
         }
-        assert!(date(&Value::from("2026-12-28")).is_some());
+        for text in ["2026-1-5", "2026-01-05"] {
+            let midnight = "2026-01-05T00:00:00Z".parse().ok();
+            assert_eq!(date(&Value::from(text)), midnight, "{text}");
+        }
+        for (text, expected) in [
+            ("2026-1-5 3:04:05", "2026-01-05T03:04:05Z"),
+            ("2026-1-5T3:04:05", "2026-01-05T03:04:05Z"),
+            ("2026-1-5 3:04:05.25", "2026-01-05T03:04:05.25Z"),
+            ("2026-12-28 9:03:04", "2026-12-28T09:03:04Z"),
+            (
+                "2026-12-28T10:00:00-05:00[America/New_York]",
+                "2026-12-28T15:00:00Z",
+            ),
+            (
+                "2026-12-28T10:00:00[America/New_York]",
+                "2026-12-28T15:00:00Z",
+            ),
+            ("2026-12-28T10:00:00[-05:00]", "2026-12-28T15:00:00Z"),
+            ("Mon, 28 Dec 2026 15:00:00 EST", "2026-12-28T20:00:00Z"),
+            // Not among the names that mail and RSS define
+            ("Mon, 28 Dec 2026 15:00:00 CET", "2026-12-28T15:00:00Z"),
+        ] {
+            let expected = expected.parse().ok();
+            assert_eq!(date(&Value::from(text)), expected, "{text}");
+        }
         for text in ["yesterday", "2026", "20261228", "NaN"] {
             assert_eq!(date(&Value::from(text)), None, "{text}");
         }
