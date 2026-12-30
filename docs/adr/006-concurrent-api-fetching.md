@@ -9,7 +9,8 @@ them sequentially serializes network latency, resulting in a total wait time equ
 the sum of all three round trips.
 
 ## Decision
-Fetch all three concurrently using `tokio::join!`. News is itself a group of connectors
+Fetch all three, and the reader's GitHub projects (ADR-010), concurrently using
+`tokio::join!`. News is itself a group of connectors
 that run together, each with a deadline (ADR-008). None needs another's result: weather is
 for the user's default location, and stocks for the watchlist.
 

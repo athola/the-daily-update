@@ -9,10 +9,10 @@ advice from a timeout. Elsewhere errors are mostly passed up and shown to the us
 adding context matters more than matching on variants.
 
 ## Decision
-- **api**: Use `thiserror`. All clients return `HttpError` for transport failures and
-  unexpected responses.
+- **api**: Use `thiserror`. Clients return `HttpError` for transport failures and
+  unexpected responses. `GithubError` wraps it to add a missing user and the request limit.
 - **connectors**: Use `thiserror`. Every connector returns `ConnectorError`, whose messages
-  name an option but never show its value.
+  never show addresses, headers or `env` values.
 - **data, config, daily-update**: Use `anyhow::Result` for ergonomic error propagation
   with `.context()`.
 - **fetch, app**: Turn failures into per-panel messages (`FetchUpdate::Error`,

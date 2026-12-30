@@ -22,6 +22,20 @@ jobs:
       - run: rustup default stable
       - run: make ci
 
+  other-platforms:
+    name: Compiles on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable check --workspace --all-targets --locked
+
   minimum-rust:
     name: Oldest supported Rust
     runs-on: ubuntu-latest

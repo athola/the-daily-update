@@ -24,7 +24,7 @@ Cargo workspace of 9 crates for modular compilation.
 - **Weather widget** (collapsible) for your default location, with
   temperature, conditions, and the most severe active NWS alert for US
   locations; expanded, it also shows the weather in the selected
-  headline's city when it names one
+  NewsAPI headline's city when it names one
 - **Offline capable** shows cached data when network unavailable
 - **Graceful degradation** each panel handles errors independently
 
@@ -33,6 +33,8 @@ Cargo workspace of 9 crates for modular compilation.
 ### Prerequisites
 
 - Rust 1.89+ (install via [rustup](https://rustup.rs/))
+- On Linux: a C compiler, `pkg-config` and the OpenSSL headers (`libssl-dev` or
+  `openssl-devel`)
 - API keys from:
   - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day), optional: Hacker
     News, Lobsters and your own sources need no key
@@ -93,10 +95,15 @@ vim_mode = false
 theme = "dark"
 ```
 
-Unknown settings are ignored, with a warning at startup. If the setup wizard
-rewrites the file, the old one is kept beside it as `config.toml.bak`.
+The setup wizard writes every section, including the three default sources. Edit those
+instead of adding a second section of the same name.
 
-Keys you type into the setup prompt are saved in this file. On Linux and macOS
+Unknown settings are ignored, with a warning at startup. A mistake in a `[[connectors]]`
+entry stops only that source and is shown in the news panel. If the setup wizard rewrites a
+file with comments or unknown settings, the old one is kept beside it as `config.toml.bak`.
+
+Keys you type into the setup prompt are saved in this file, as `news_api_key`,
+`weather_api_key` and `tiingo_api_key` under `[apis]`. Environment variables come first. On Linux and macOS
 only you can read it. Keys from environment variables are never written to disk. `theme` is
 reserved and has no effect yet.
 
@@ -107,7 +114,8 @@ in `daily-update.log`, without API keys.
 ### Sources
 
 Each `[[connectors]]` entry in the config file is a source of stories. Without any, the app
-uses `newsapi`, `hackernews` and `lobsters`. `connectors = []` turns all of them off.
+uses `newsapi`, `hackernews` and `lobsters`. To turn all of them off, replace the entries
+with `connectors = []` at the top of the file.
 
 ```toml
 [[connectors]]
@@ -148,6 +156,8 @@ Every type also takes:
 | `weight` | How much its stories count: 2 doubles their score | `1` |
 | `limit` | Most stories to take, up to 100 | `30` |
 
+Lobsters gives at most 25 stories. The panel shows the best 50 of all sources.
+
 `newsapi` takes a `country` (default `us`), and `feed` takes `headers`. In web addresses,
 `headers` and `env`, `${NAME}` is replaced by that environment variable, so tokens can stay
 out of the file.
@@ -156,7 +166,7 @@ out of the file.
 
 JSON can be a list of stories or an object that holds one, and JSON lines work too. Common
 names such as `title`, `url`, `score` or `points`, `comments` and `published_at` are found
-by themselves. For others, say where they are. A path with a slash is a
+by themselves. For others, say where they are. A path that starts with a slash is a
 [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901):
 
 ```toml
@@ -187,7 +197,7 @@ crypto = -1                     # below zero pushes stories down
 virality = 0.5                  # 0: only interests, 1: only popularity
 half_life_hours = 24            # a story loses half its score in this time
 diversity = 0.3                 # 0 to 1: spread similar stories and sources
-explore = 0.1                   # share of places for stories outside your topics
+explore = 0.1                   # 0 to 0.5: share of places for stories outside your topics
 ```
 
 Popularity means how fast a story gathers points and comments compared with what is usual at
@@ -252,7 +262,7 @@ app saved while it was running.
 | Key | Action |
 |-----|--------|
 | `Up/Down` | Select headline |
-| `Tab` | Switch to next panel |
+| `Tab` | Highlight the next panel |
 
 ### Actions
 

@@ -14,7 +14,7 @@
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations
 - A log file, `daily-update.log`, beside the database
-- The weather in the selected headline's city, in the expanded weather widget
+- The weather in the selected NewsAPI headline's city, in the expanded weather widget
 
 ### Changed
 
@@ -32,9 +32,10 @@
 - Databases from 0.1.0 are upgraded when they are opened. No action is needed.
 - On Linux and macOS, only the owner can read the config file. The permissions of an
   existing file are tightened when the app starts.
-- Unknown settings in the config file are named at startup. If setup rewrites the file, the
-  old one is kept as `config.toml.bak`.
+- Unknown settings in the config file are named at startup. If setup rewrites a file with
+  comments or unknown settings, the old one is kept as `config.toml.bak`.
 - API keys set in the environment are never written to the config file
+- Help and quit come first in the status bar, so they are visible on a narrow terminal
 
 ### Fixed
 
@@ -48,6 +49,8 @@
 - The app no longer crashes in short terminals, and restores the terminal when it crashes
   or is told to stop
 - Closing the terminal window ends the app
+- The stock browser's filter accepts punctuation, as in "S&P"
+- Dates work in time zones where the clock skips midnight
 
 ## 0.1.0
 

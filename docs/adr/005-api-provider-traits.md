@@ -24,7 +24,7 @@ defaults to the concrete clients.
 
 ## Consequences
 ### Positive
-- The whole fetch sequence is tested with fake providers
+- The whole fetch sequence is tested with fake providers, and GitHub with a local server
 - Satisfies the Dependency Inversion Principle; high-level modules depend on abstractions
 - Swapping a provider (e.g., replacing OpenWeatherMap) requires
   a new trait implementation, plus the default type and `BackgroundFetcher::new`.

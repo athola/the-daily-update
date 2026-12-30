@@ -30,7 +30,7 @@ acyclic graph:
 - Leaf crates (config, data) can be tested in isolation
 
 ### Negative
-- Nine `Cargo.toml` files to maintain, although versions are set once in the root manifest
+- Nine `Cargo.toml` files to maintain, although shared versions are set once in the root manifest
 - New contributors must understand the crate graph before making cross-cutting changes
 
 ### Neutral
