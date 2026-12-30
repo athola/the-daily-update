@@ -14,7 +14,7 @@ deadline (ADR-008). None needs another's result: weather is for the user's defau
 location, and stocks for the watchlist.
 
 Two kinds of request follow later, each on its own: a stock newly named in a headline, and
-the weather in the selected headline's city once the expanded weather widget shows it.
+the weather in the selected headline's city once the expanded weather panel shows it.
 
 An earlier version fetched news first, because the lead story chose the weather location.
 

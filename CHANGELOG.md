@@ -13,20 +13,24 @@
 - `daily-update phone` writes the news as a web page for a phone and as JSON for a widget.
   `make install-phone` keeps the page fresh and offers the app itself in a browser.
   `contrib/phone/widget.js` is a widget for iPhone and iPad.
+- The selected story in full, with its address, where the terminal is large enough
 - Company names for any stock, looked up from Tiingo
 - A starting watchlist, set in the setup wizard or as `default_watchlist` in the config file
 - The most severe active National Weather Service alert for US locations
 - A log file, `daily-update.log`, beside the database
-- The weather in the selected NewsAPI headline's city, in the expanded weather widget
+- The weather in the selected NewsAPI headline's city, in the expanded weather panel
 
 ### Changed
 
+- News fills the space that stocks and weather do not need, which shows about 30 to 80 percent
+  more stories. Points, age and other details are in columns and are no longer cut off.
+- Stocks are rows instead of at most six cards, and the weather no longer covers them
 - `NEWS_API_KEY` is needed only while the NewsAPI connector is enabled. The setup wizard
   offers to turn it off.
 - Without `[[connectors]]` in the config file, news comes from NewsAPI, Hacker News and
   Lobsters
 - Building needs Rust 1.89 or later, for a SQLite version without a known vulnerability
-- The weather widget always shows your default location. It used to follow the lead story.
+- The weather panel always shows your default location. It used to follow the lead story.
 - Places are found with OpenWeatherMap's Geocoding API instead of its deprecated city lookup
 - News, weather and stocks are fetched at the same time
 - Past days show the headlines saved while the app was running

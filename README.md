@@ -20,7 +20,7 @@ alongside weather and stock market data.
 - **Stock watchlist** with configurable default symbols and a modal
   browser for adding/removing tickers; companies named in NewsAPI headlines are added
   automatically unless you removed them
-- **Weather widget** (collapsible) for your default location, with
+- **Weather** (`w` for more) for your default location, with
   temperature, conditions, and the most severe active NWS alert for US
   locations; expanded, it also shows the weather in the selected
   NewsAPI headline's city when it names one
@@ -330,7 +330,7 @@ app saved while it was running.
 | Key | Action |
 |-----|--------|
 | `r` | Refresh all data |
-| `w` | Toggle weather widget expand/collapse |
+| `w` | Show more or less about the weather |
 | `s` | Open stock browser modal |
 | `?` | Show help overlay |
 | `q` | Quit application |
@@ -389,6 +389,7 @@ The reasons for the design are in `docs/adr/`:
 | [009](docs/adr/009-feed-ranking.md) | Ranking by interests and popularity |
 | [010](docs/adr/010-github-projects.md) | News for the reader's GitHub projects |
 | [011](docs/adr/011-phone.md) | The news on a phone |
+| [012](docs/adr/012-content-sized-layout.md) | Panels as large as their content |
 
 ## Development
 
