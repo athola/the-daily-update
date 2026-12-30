@@ -13,7 +13,7 @@ use data::models::{AvailableStock, NewsItem, StockData, WeatherData};
 use fetch::background::{
     BackgroundFetcher, FetchRequest, FetchSource, FetchUpdate, SharedDatabase,
 };
-use jiff::{civil::Date, tz::TimeZone, SignedDuration, Timestamp, ZonedDateTime};
+use jiff::{civil::Date, tz::TimeZone, SignedDuration, Timestamp};
 use ranking::{rank, same_page, Profile, Ranked, View};
 use tokio::task::JoinHandle;
 
@@ -79,7 +79,9 @@ pub struct App {
     /// Selected date for news filtering (None = today)
     pub selected_date: Option<Date>,
     /// The clock, which tests replace
-    today: fn() -> Date,
+    now: fn() -> Timestamp,
+    /// Where days begin and end
+    zone: TimeZone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +135,7 @@ impl PanelErrors {
 }
 
 impl App {
-    pub fn new(config: Config, db: Database) -> Self {
+    pub fn new(config: Config, db: Database, zone: TimeZone) -> Self {
         let mut errors = PanelErrors::default();
         let latest_news = or_report(db.get_latest_news(), &mut errors.news, "Saved news");
         let mut profile = Profile::new(&config);
@@ -213,7 +215,8 @@ impl App {
             start,
             pending_symbols: Vec::new(),
             selected_date: None,
-            today: || ZonedDateTime::now().date(),
+            now: Timestamp::now,
+            zone,
         };
         app.order_news();
         app
@@ -463,12 +466,9 @@ impl App {
     /// Order the stories to show by the current view, filter and balance
     fn order_news(&mut self) {
         let (stories, now) = match self.selected_date {
-            None => (&self.latest_news, Timestamp::now()),
+            None => (&self.latest_news, (self.now)()),
             // A past day looks as it did when it ended
-            Some(date) => (
-                &self.past_news,
-                start_of_day(date + ONE_DAY, TimeZone::system()),
-            ),
+            Some(date) => (&self.past_news, self.start_of_day(date + ONE_DAY)),
         };
         // Stories of connectors that were removed stay stored, but are not shown
         let shown: Vec<NewsItem> = stories
@@ -643,15 +643,26 @@ impl App {
         };
     }
 
+    fn today(&self) -> Date {
+        self.zone.to_datetime((self.now)()).date()
+    }
+
+    /// The moment a date begins, which is later than midnight where a clock change skips it
+    fn start_of_day(&self, date: Date) -> Timestamp {
+        let start = self.zone.to_timestamp(date.into());
+        // Fails only at the end of the calendar
+        start.unwrap_or(Timestamp::MAX)
+    }
+
     /// Get the date whose news is shown (today if None)
     pub fn effective_date(&self) -> Date {
-        self.selected_date.unwrap_or_else(self.today)
+        self.selected_date.unwrap_or_else(|| self.today())
     }
 
     /// Show the previous day's stored news (up to `NEWS_HISTORY_DAYS`, including today)
     pub fn date_prev(&mut self) {
         let date = self.effective_date() - ONE_DAY;
-        if date > (self.today)() - ONE_DAY * NEWS_HISTORY_DAYS as i32 {
+        if date > self.today() - ONE_DAY * NEWS_HISTORY_DAYS as i32 {
             self.show_date(date);
         }
     }
@@ -666,7 +677,7 @@ impl App {
     /// Return to today's news
     pub fn date_today(&mut self) {
         if self.selected_date.is_some() {
-            self.show_date((self.today)());
+            self.show_date(self.today());
         }
     }
 
@@ -674,7 +685,7 @@ impl App {
     fn show_date(&mut self, date: Date) {
         self.errors.past_news = None;
         self.past_news.clear();
-        self.selected_date = (date < (self.today)()).then_some(date);
+        self.selected_date = (date < self.today()).then_some(date);
         self.load_past_news();
         self.show_from_top();
     }
@@ -685,8 +696,8 @@ impl App {
             return;
         };
         let stored = self.db().get_news_between(
-            start_of_day(date, TimeZone::system()),
-            start_of_day(date + ONE_DAY, TimeZone::system()),
+            self.start_of_day(date),
+            self.start_of_day(date + ONE_DAY),
             MAX_PAST_NEWS_ITEMS,
         );
         match stored {
@@ -764,14 +775,6 @@ fn or_report<T: Default, E: std::fmt::Display>(
         *error = Some(logged(format!("{what} not loaded: {e}")));
         T::default()
     })
-}
-
-/// The moment a date begins in a time zone, which is later than midnight where a clock
-/// change skips it
-fn start_of_day(date: Date, zone: TimeZone) -> Timestamp {
-    let start = date.to_zoned_datetime(zone);
-    // Fails only at the end of the calendar
-    start.map_or(Timestamp::MAX, |start| start.timestamp())
 }
 
 /// Watchlist for a first run: the configured one, else the built-in one
@@ -866,7 +869,7 @@ mod tests {
     }
 
     fn app_with_db(db: Database) -> App {
-        App::new(test_config(), db)
+        App::new(test_config(), db, zone())
     }
 
     fn make_test_app() -> App {
@@ -925,7 +928,7 @@ mod tests {
         ] {
             let mut config = Config::default();
             config.general.default_watchlist = configured.into_iter().map(String::from).collect();
-            let app = App::new(config, Database::in_memory().unwrap());
+            let app = App::new(config, Database::in_memory().unwrap(), zone());
 
             assert_eq!(app.watchlist, expected);
             assert_eq!(app.db().get_watchlist().unwrap(), expected);
@@ -936,7 +939,7 @@ mod tests {
     fn configured_symbols_are_normalized() {
         let mut config = Config::default();
         config.general.default_watchlist = ["aapl", " MSFT ", "", "AAPL"].map(String::from).into();
-        let app = App::new(config, Database::in_memory().unwrap());
+        let app = App::new(config, Database::in_memory().unwrap(), zone());
         assert_eq!(app.watchlist, ["AAPL", "MSFT"]);
     }
 
@@ -1037,15 +1040,16 @@ mod tests {
     #[test]
     fn date_navigation_stays_within_the_week() {
         let mut app = make_test_app();
-        app.today = fixed_today;
-        assert_eq!(app.effective_date(), fixed_today());
+        app.now = evening;
+        let today = jiff::civil::date(2026, 1, 15);
+        assert_eq!(app.effective_date(), today);
         app.date_next();
         assert_eq!(app.selected_date, None);
 
         for _ in 0..10 {
             app.date_prev();
         }
-        assert_eq!(app.selected_date, Some(fixed_today() - ONE_DAY * 6));
+        assert_eq!(app.selected_date, Some(today - ONE_DAY * 6));
 
         app.date_today();
         assert_eq!(app.selected_date, None);
@@ -1055,36 +1059,32 @@ mod tests {
         assert_eq!(app.selected_date, None);
     }
 
-    fn fixed_today() -> Date {
-        jiff::civil::date(2026, 1, 15)
+    /// Chicago. In UTC it is already the next day.
+    fn evening() -> Timestamp {
+        "2026-01-15T21:00:00-06:00".parse().unwrap()
     }
 
-    #[test]
-    fn days_begin_at_midnight_in_the_given_zone() {
-        let date = jiff::civil::date(2026, 1, 15);
-        for (offset_hours, expected) in [
-            (-6, "2026-01-15T06:00:00Z"),
-            (0, "2026-01-15T00:00:00Z"),
-            (9, "2026-01-14T15:00:00Z"),
-        ] {
-            let zone = jiff::tz::offset(offset_hours).to_time_zone();
-            assert_eq!(start_of_day(date, zone).to_string(), expected);
-        }
+    fn zone() -> TimeZone {
+        TimeZone::posix("CST6CDT,M3.2.0,M11.1.0").unwrap()
+    }
+
+    /// The end of the day before the one of `evening`
+    fn midnight() -> Timestamp {
+        "2026-01-15T00:00:00-06:00".parse().unwrap()
     }
 
     #[test]
     fn past_days_show_stored_news_without_fetching() {
         let db = Database::in_memory().unwrap();
         let yesterday = NewsItem {
-            published_at: start_of_day(fixed_today(), TimeZone::system())
-                - SignedDuration::from_hours(1),
+            published_at: midnight() - SignedDuration::from_hours(1),
             id: "yesterday".to_string(),
             ..create_test_news_item("Yesterday")
         };
         db.store_news(&[yesterday]).unwrap();
         db.store_news(&news(&["Today"])).unwrap();
         let mut app = app_with_db(db);
-        app.today = fixed_today;
+        app.now = evening;
         assert_eq!(app.news[0].item.headline, "Today");
 
         app.date_prev();
@@ -1104,8 +1104,7 @@ mod tests {
 
         // Unless the refresh brought stories of that day
         let late = NewsItem {
-            published_at: start_of_day(fixed_today(), TimeZone::system())
-                - SignedDuration::from_hours(30),
+            published_at: midnight() - SignedDuration::from_hours(30),
             ..post(NEWSAPI, "Late", 0, 1)
         };
         app.db().store_news(std::slice::from_ref(&late)).unwrap();
@@ -1176,7 +1175,7 @@ mod tests {
                       [[connectors]]\ntype = 'x'\nname = 'two'\n\
                       [[connectors]]\ntype = 'x'\nname = 'off'\nenabled = false\n\
                       [interests.topics]\nrust = 2";
-        App::new(toml::from_str(config).unwrap(), db)
+        App::new(toml::from_str(config).unwrap(), db, zone())
     }
 
     fn post(connector: &str, headline: &str, minutes_old: i64, score: u32) -> NewsItem {
@@ -1286,11 +1285,12 @@ mod tests {
     #[test]
     fn a_day_whose_midnight_is_skipped_starts_an_hour_later() {
         // Santiago, where clocks go from 24:00 to 01:00 on 6 September 2026
-        let zone = TimeZone::posix("<-04>4<-03>,M9.1.6/24,M4.1.6/24").unwrap();
+        let mut app = make_test_app();
+        app.zone = TimeZone::posix("<-04>4<-03>,M9.1.6/24,M4.1.6/24").unwrap();
         let date = jiff::civil::date(2026, 9, 6);
-        let start = start_of_day(date, zone.clone());
+        let start = app.start_of_day(date);
         assert_eq!(start.to_string(), "2026-09-06T04:00:00Z");
-        let start = start_of_day(date + ONE_DAY, zone.clone());
+        let start = app.start_of_day(date + ONE_DAY);
         assert_eq!(start.to_string(), "2026-09-07T03:00:00Z");
     }
 
@@ -1342,7 +1342,7 @@ mod tests {
         .unwrap();
         db.set_projects("ana", &[project("rust")]).unwrap();
         let config = "github.user = 'ana'\n[[connectors]]\ntype = 'x'\nname = 'one'";
-        let mut app = App::new(toml::from_str(config).unwrap(), db);
+        let mut app = App::new(toml::from_str(config).unwrap(), db, zone());
 
         // What was saved is used until GitHub answers, and if it does not
         for _ in 0..3 {
@@ -1386,7 +1386,7 @@ mod tests {
     #[test]
     fn past_days_are_ordered_by_interest_too() {
         let db = Database::in_memory().unwrap();
-        let day = start_of_day(fixed_today(), TimeZone::system()) - SignedDuration::from_hours(6);
+        let day = midnight() - SignedDuration::from_hours(6);
         for (headline, hours) in [("Learning Rust", 0), ("Something else", 1)] {
             let mut item = post("one", headline, 0, 1);
             item.published_at = day + SignedDuration::from_hours(hours);
@@ -1394,7 +1394,7 @@ mod tests {
             db.store_news(&[item]).unwrap();
         }
         let mut app = two_site_app(db);
-        app.today = fixed_today;
+        app.now = evening;
         app.date_prev();
         assert_eq!(shown(&app), ["Learning Rust", "Something else"]);
         app.view = View::Rising;
@@ -1405,7 +1405,7 @@ mod tests {
     #[test]
     fn a_past_day_is_ordered_as_it_was_when_it_ended() {
         let db = Database::in_memory().unwrap();
-        let end = start_of_day(fixed_today(), TimeZone::system());
+        let end = midnight();
         // At the end of the day the first was the faster one. By now both are old, and
         // the second has more points.
         for (headline, hours, score) in [("Fast", 1, 40), ("Slow", 20, 60)] {
@@ -1415,7 +1415,7 @@ mod tests {
             db.store_news(&[item]).unwrap();
         }
         let mut app = two_site_app(db);
-        app.today = fixed_today;
+        app.now = evening;
         app.date_prev();
         app.next_view();
         assert_eq!(
@@ -1464,7 +1464,7 @@ mod tests {
     fn a_newsapi_connector_with_another_name_adds_stocks_too() {
         let config = "[[connectors]]\ntype = 'newsapi'\nname = 'Headlines'";
         let db = Database::in_memory().unwrap();
-        let mut app = App::new(toml::from_str(config).unwrap(), db);
+        let mut app = App::new(toml::from_str(config).unwrap(), db, zone());
         let story = vec![post("Headlines", "Tesla opens factory", 5, 1)];
         deliver(&mut app, vec![posts("Headlines", story)]);
         assert!(app.watchlist.contains(&"TSLA".to_string()));

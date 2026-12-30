@@ -3,12 +3,14 @@
 mod keys;
 mod logging;
 
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use crossterm::event::{self, Event};
+use jiff::tz::TimeZone;
 use ratatui::{backend::Backend, Terminal};
 use tokio::runtime::Runtime;
 
@@ -52,9 +54,13 @@ fn stop(runtime: &SharedRuntime) {
 }
 
 async fn run(runtime: &SharedRuntime) -> Result<()> {
+    let (zone, zone_problem) = local_zone(std::env::var_os("TZ").as_deref());
     // The interface covers anything printed, so problems go to a file as well
-    if let Err(e) = Config::log_path().and_then(|path| logging::start(&path)) {
+    if let Err(e) = Config::log_path().and_then(|path| logging::start(&path, zone.clone())) {
         eprintln!("Warning: no log will be kept: {e:#}");
+    }
+    if let Some(problem) = zone_problem {
+        warn(&problem);
     }
 
     let first_run = !Config::config_path()?.exists();
@@ -94,7 +100,7 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
         log::warn!("Old news not deleted: {e}");
     }
 
-    let mut app = App::new(config, db);
+    let mut app = App::new(config, db, zone);
     app.start_fetch();
 
     // `try_init` also makes panics restore the terminal before printing
@@ -112,6 +118,27 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
         Err(e) => {
             let _ = ratatui::try_restore();
             Err(e).context("Failed to set up the terminal")
+        }
+    }
+}
+
+/// The time zone to use, and what is wrong with the configured one. A typing error in `TZ`
+/// must not silently move every day to UTC.
+fn local_zone(configured: Option<&OsStr>) -> (TimeZone, Option<String>) {
+    if let Some(name) = configured {
+        if let Ok(zone) = TimeZone::try_system_with_tz_env(Some(name.as_encoded_bytes())) {
+            return (zone, None);
+        }
+        let (zone, problem) = local_zone(None);
+        let ignored = format!("TZ={name:?} is not a usable time zone and is ignored");
+        let problems: Vec<String> = [ignored].into_iter().chain(problem).collect();
+        return (zone, Some(problems.join("; ")));
+    }
+    match TimeZone::try_system_with_tz_env(None) {
+        Ok(zone) => (zone, None),
+        Err(e) => {
+            let problem = format!("the computer's time zone is unknown, so UTC is used: {e}");
+            (TimeZone::UTC, Some(problem))
         }
     }
 }
@@ -211,9 +238,28 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, buffer::Buffer};
 
+    #[test]
+    fn an_unusable_time_zone_is_reported_and_the_computers_own_is_used() {
+        let (own, _) = local_zone(None);
+        let (zone, problem) = local_zone(Some("America/New_Yrok".as_ref()));
+        assert_eq!(zone, own);
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("TZ=\"America/New_Yrok\" is not"),
+            "{problem}"
+        );
+
+        let tokyo = TimeZone::get("Asia/Tokyo").unwrap();
+        assert_eq!(local_zone(Some("Asia/Tokyo".as_ref())), (tokyo, None));
+    }
+
     #[tokio::test]
     async fn a_crash_in_the_background_ends_the_program_without_drawing() {
-        let mut app = App::new(Config::default(), Database::in_memory().unwrap());
+        let mut app = App::new(
+            Config::default(),
+            Database::in_memory().unwrap(),
+            TimeZone::UTC,
+        );
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let empty = Buffer::empty(*terminal.backend().buffer().area());
 

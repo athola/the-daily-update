@@ -26,6 +26,8 @@ mod tests {
     #[test]
     fn formats_each_unit_and_truncates_at_boundaries() {
         let cases = [
+            // The computer's clock can be behind
+            (SignedDuration::from_hours(-2), "just now"),
             (SignedDuration::ZERO, "just now"),
             (SignedDuration::from_secs(59), "just now"),
             (SignedDuration::from_mins(1), "1m ago"),
@@ -33,7 +35,8 @@ mod tests {
             (SignedDuration::from_hours(1), "1h ago"),
             (SignedDuration::from_mins(90), "1h ago"),
             (SignedDuration::from_hours(23), "23h ago"),
-            (SignedDuration::from_hours(25), "1d ago"),
+            (SignedDuration::from_hours(24), "1d ago"),
+            (SignedDuration::from_hours(47), "1d ago"),
             (SignedDuration::from_hours(24 * 30), "30d ago"),
         ];
         for (age, expected) in cases {

@@ -2,7 +2,7 @@
 
 use data::models::{clean_text, Story};
 use feed_rs::model::{Entry, Text};
-use jiff::{civil, fmt::rfc2822, tz::TimeZone, Timestamp};
+use jiff::{civil, fmt::rfc2822, tz::TimeZone, Timestamp, ZonedDateTime};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -420,6 +420,8 @@ fn tags(value: &Value) -> Option<Vec<String>> {
     }
 }
 
+const UNPADDED_FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d"];
+
 /// Read a date written as text or as seconds or milliseconds since 1970
 fn date(value: &Value) -> Option<Timestamp> {
     let text = match value {
@@ -430,14 +432,18 @@ fn date(value: &Value) -> Option<Timestamp> {
     if let Ok(number) = text.parse::<f64>() {
         return unix_time(number).filter(|_| number >= FIRST_SECONDS_AS_TEXT);
     }
-    let time = text.parse();
-    time.or_else(|_| rfc2822::DateTimeParser::new().parse_timestamp(text))
+    // A zone's name that is not known counts as no time zone, and without one UTC is the
+    // best guess
+    text.parse()
+        .or_else(|_| text.parse::<ZonedDateTime>().map(|date| date.timestamp()))
+        .or_else(|_| rfc2822::DateTimeParser::new().parse_timestamp(text))
         .or_else(|_| {
-            // Without a time zone, UTC is the best guess
             let date = text.parse::<civil::DateTime>();
-            date.or_else(|_| civil::DateTime::strptime("%Y-%m-%d", text))?
-                .to_zoned_datetime(TimeZone::UTC)
-                .map(|date| date.timestamp())
+            // For months, days and hours of one digit
+            let date = UNPADDED_FORMATS.iter().fold(date, |date, format| {
+                date.or_else(|_| civil::DateTime::strptime(format, text))
+            });
+            TimeZone::UTC.to_timestamp(date?)
         })
         .ok()
 }
@@ -774,6 +780,27 @@ mod tests {
         for text in ["2026-1-5", "2026-01-05"] {
             let midnight = "2026-01-05T00:00:00Z".parse().ok();
             assert_eq!(date(&Value::from(text)), midnight, "{text}");
+        }
+        for (text, expected) in [
+            ("2026-1-5 3:04:05", "2026-01-05T03:04:05Z"),
+            ("2026-1-5T3:04:05", "2026-01-05T03:04:05Z"),
+            ("2026-1-5 3:04:05.25", "2026-01-05T03:04:05.25Z"),
+            ("2026-12-28 9:03:04", "2026-12-28T09:03:04Z"),
+            (
+                "2026-12-28T10:00:00-05:00[America/New_York]",
+                "2026-12-28T15:00:00Z",
+            ),
+            (
+                "2026-12-28T10:00:00[America/New_York]",
+                "2026-12-28T15:00:00Z",
+            ),
+            ("2026-12-28T10:00:00[-05:00]", "2026-12-28T15:00:00Z"),
+            ("Mon, 28 Dec 2026 15:00:00 EST", "2026-12-28T20:00:00Z"),
+            // Not among the names that mail and RSS define
+            ("Mon, 28 Dec 2026 15:00:00 CET", "2026-12-28T15:00:00Z"),
+        ] {
+            let expected = expected.parse().ok();
+            assert_eq!(date(&Value::from(text)), expected, "{text}");
         }
         for text in ["yesterday", "2026", "20261228", "NaN"] {
             assert_eq!(date(&Value::from(text)), None, "{text}");

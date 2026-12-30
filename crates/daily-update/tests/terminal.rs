@@ -212,6 +212,18 @@ impl Drop for Session {
 }
 
 #[test]
+fn a_wrong_time_zone_is_reported_at_startup() {
+    let home = Home::new("zone");
+    let mut command = home.command(Some("key"));
+    command.env("TZ", "America/New_Yrok");
+    let session = Session::start(command, true);
+    session.wait_for("is not a usable time zone and is ignored");
+    session.wait_for("Welcome to The Daily Update!");
+    let log = home.read("daily-update.log").expect("a log file");
+    assert!(log.contains("not a usable time zone"), "{log}");
+}
+
+#[test]
 fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     let home = Home::new("run");
     let mut session = Session::start(home.command(Some("key")), true);

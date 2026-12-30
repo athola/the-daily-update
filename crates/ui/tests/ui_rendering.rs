@@ -11,6 +11,7 @@ use config::settings::Config;
 use data::db::Database;
 use data::models::{NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
+use jiff::tz::TimeZone;
 use ranking::{Ranked, View};
 
 // ── Test Helpers ──
@@ -45,7 +46,7 @@ fn empty_app() -> App {
         connectors: ConnectorConfig::starter_set(),
         ..Config::default()
     };
-    App::new(config, Database::in_memory().unwrap())
+    App::new(config, Database::in_memory().unwrap(), TimeZone::UTC)
 }
 
 fn news(headline: &str, source: &str) -> NewsItem {
@@ -243,7 +244,11 @@ fn the_projects_view_says_which_project_a_story_fits() {
     };
     let words = vec!["ratatui".to_string()];
     config.github.projects.insert("my-app".to_string(), words);
-    let mut app = App::new(config.clone(), Database::in_memory().unwrap());
+    let mut app = App::new(
+        config.clone(),
+        Database::in_memory().unwrap(),
+        TimeZone::UTC,
+    );
     app.view = View::Latest;
     app.next_view();
     assert_shows(
@@ -257,7 +262,7 @@ fn the_projects_view_says_which_project_a_story_fits() {
     let db = Database::in_memory().unwrap();
     db.store_news(&[news("Ratatui 1.0", "example.com")])
         .unwrap();
-    let mut app = App::new(config, db);
+    let mut app = App::new(config, db, TimeZone::UTC);
     app.view = View::Latest;
     app.next_view();
     assert_shows(&render(&app), &["Ratatui 1.0", "fits my-app (ratatui)"]);
@@ -268,10 +273,9 @@ fn the_projects_view_says_which_project_a_story_fits() {
 #[test]
 fn status_bar_shows_selected_date() {
     let mut app = empty_app();
-    let date = app.effective_date() - jiff::SignedDuration::from_hours(24 * 2);
-    app.selected_date = Some(date);
+    app.selected_date = Some(jiff::civil::date(2026, 1, 5));
     let output = render(&app);
-    assert_shows(&output, &[&date.strftime("%a %b %d").to_string()]);
+    assert_shows(&output, &["Mon Jan 05"]);
     assert!(!output.contains("Today"));
 }
 

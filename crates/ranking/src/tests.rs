@@ -1,7 +1,6 @@
 use super::*;
 use config::feed::ConnectorConfig;
 use data::models::{Snapshot, Story};
-use jiff::SignedDuration;
 
 fn now() -> Timestamp {
     Timestamp::from_second(1_800_000_000).unwrap()
