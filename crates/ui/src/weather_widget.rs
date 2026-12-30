@@ -13,7 +13,6 @@ use super::relative_time::format_relative_time;
 use app::App;
 use data::models::WeatherData;
 
-/// Render the weather widget (floating in bottom-left of parent area)
 pub fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
     if app.weather_expanded {
         render_expanded_weather(frame, app, parent_area);
@@ -22,7 +21,6 @@ pub fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
     }
 }
 
-/// Render collapsed weather widget (small floating box)
 fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
     let content = match &app.weather {
         Some(weather) => {
@@ -32,25 +30,25 @@ fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
 
             // The alert comes first so a narrow terminal cannot cut it off
             if weather.alert_title.is_some() {
-                spans.push(Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+                spans.push(Span::styled("⚠ ", Color::Yellow));
             } else if weather.alerts_unavailable {
-                spans.push(Span::styled("alerts? ", Style::default().fg(Color::Yellow)));
+                spans.push(Span::styled("alerts? ", Color::Yellow));
             }
             spans.extend([
                 Span::raw(icon),
                 Span::raw(" "),
-                Span::styled(&weather.location, Style::default().fg(Color::White)),
+                Span::styled(&weather.location, Color::White),
                 Span::raw(" "),
-                Span::styled(temp, Style::default().fg(Color::Cyan)),
+                Span::styled(temp, Color::Cyan),
             ]);
             Line::from(spans)
         }
-        None => Line::styled("Weather unavailable", Style::default().fg(Color::DarkGray)),
+        None => Line::styled("Weather unavailable", Color::DarkGray),
     };
 
-    let mut title = vec![Span::styled("[w]", Style::default().fg(Color::DarkGray))];
+    let mut title = vec![Span::styled("[w]", Color::DarkGray)];
     if app.errors.weather.is_some() {
-        title.push(Span::styled(" error ", Style::default().fg(Color::Yellow)));
+        title.push(Span::styled(" error ", Color::Yellow));
     }
 
     // Position in bottom-left, as wide as the content needs
@@ -66,7 +64,7 @@ fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
+        .border_style(Color::DarkGray)
         .title(Line::from(title));
 
     // Clear the area behind the widget
@@ -74,13 +72,12 @@ fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
     frame.render_widget(Paragraph::new(content).block(block), area);
 }
 
-/// Render expanded weather panel (full width)
 fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
     let mut lines = match &app.weather {
         Some(weather) => weather_lines(weather),
         None => vec![Line::styled(
             "Weather unavailable. Press 'r' to refresh.",
-            Style::default().fg(Color::DarkGray),
+            Color::DarkGray,
         )],
     };
     // The selected story comes before the alert text, which is the part to lose if the
@@ -97,8 +94,8 @@ fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
     let area = Rect::new(parent_area.x, y, parent_area.width, height).intersection(parent_area);
     frame.render_widget(Clear, area);
 
-    let title = vec![Span::styled(" WEATHER ", Style::default().fg(Color::Cyan))];
-    let content = render_panel(frame, area, title, app.errors.weather.as_deref(), true);
+    let title = vec![Span::styled(" WEATHER ", Color::Cyan)];
+    let content = render_panel(frame, area, title, app.errors.weather.as_slice(), true);
     frame.render_widget(Paragraph::new(lines), content);
 }
 
@@ -121,22 +118,22 @@ fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
             Span::raw("Temperature: "),
             Span::styled(
                 format_or_na(weather.temperature, |t| format!("{:.0}°F", t)),
-                Style::default().fg(Color::Cyan),
+                Color::Cyan,
             ),
             Span::raw("  │  Humidity: "),
             Span::styled(
                 format_or_na(weather.humidity, |h| format!("{}%", h)),
-                Style::default().fg(Color::Blue),
+                Color::Blue,
             ),
             Span::raw("  │  Wind: "),
             Span::styled(
                 format_or_na(weather.wind_speed, |w| format!("{:.1} mph", w)),
-                Style::default().fg(Color::Green),
+                Color::Green,
             ),
         ]),
         Line::styled(
             format!("Updated: {}", format_relative_time(weather.fetched_at)),
-            Style::default().fg(Color::DarkGray),
+            Color::DarkGray,
         ),
     ];
     lines.extend(alert_lines(weather));
@@ -144,7 +141,7 @@ fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
 }
 
 fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
-    let warning = Style::default().fg(Color::Yellow);
+    let warning = Color::Yellow;
     let Some(title) = &weather.alert_title else {
         return if weather.alerts_unavailable {
             vec![
@@ -167,7 +164,7 @@ fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
         Line::default(),
         Line::styled(
             format!("⚠ ALERT{severity}: {title}"),
-            warning.add_modifier(Modifier::BOLD),
+            Style::from(warning).add_modifier(Modifier::BOLD),
         ),
     ];
     if let Some(description) = &weather.alert_description {
@@ -181,21 +178,21 @@ fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
 /// The weather where the selected story takes place
 fn story_line<'a>(location: &'a str, weather: Option<&'a Result<WeatherData, String>>) -> Line<'a> {
     let mut spans = vec![
-        Span::styled("Story: ", Style::default().fg(Color::Magenta)),
-        Span::styled(location, Style::default().fg(Color::White)),
+        Span::styled("Story: ", Color::Magenta),
+        Span::styled(location, Color::White),
         Span::raw(" "),
     ];
-    let quiet = Style::default().fg(Color::DarkGray);
+    let quiet = Color::DarkGray;
     match weather {
         None => spans.push(Span::styled("loading...", quiet)),
         Some(Err(e)) => spans.push(Span::styled(format!("unavailable: {e}"), quiet)),
         Some(Ok(weather)) => {
             let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
-            spans.push(Span::styled(temp, Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled(temp, Color::Cyan));
             if let Some(condition) = &weather.condition {
                 spans.push(Span::raw(format!(", {condition}")));
             }
-            let warning = Style::default().fg(Color::Yellow);
+            let warning = Color::Yellow;
             if let Some(alert) = &weather.alert_title {
                 spans.push(Span::styled(format!("  ⚠ {alert}"), warning));
             } else if weather.alerts_unavailable {

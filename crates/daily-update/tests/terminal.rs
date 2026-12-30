@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use data::db::Database;
+use data::models::NewsItem;
+use data::test_helpers::create_test_news_item;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::process::{kill_process, Pid, Signal};
@@ -223,6 +227,25 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     assert!(session.wait_for_exit().success());
     session.wait_for(LEAVE_ALTERNATE_SCREEN);
 
+    let database = home.find("data.db").unwrap();
+    let old = NewsItem {
+        connector: "gone".to_string(),
+        published_at: Utc::now() - chrono::Duration::days(8),
+        fetched_at: Utc::now() - chrono::Duration::days(8),
+        ..create_test_news_item("Old")
+    };
+    let stored = || {
+        let db = Database::open(&database).unwrap();
+        let news = db.get_news_between(DateTime::UNIX_EPOCH, Utc::now(), 100);
+        news.unwrap().len()
+    };
+    let db = Database::open(&database).unwrap();
+    db.store_news(&[old]).unwrap();
+    assert_eq!(stored(), 1);
+    // A later fetch of that connector, so that the story is not among its latest
+    db.set_batch_time("gone", Utc::now()).unwrap();
+    drop(db);
+
     // Set up now, so it starts at once. Being asked to stop is a normal exit.
     for signal in [Signal::TERM, Signal::HUP] {
         let mut session = Session::start(home.command(Some("key")), true);
@@ -231,6 +254,7 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
         assert!(session.wait_for_exit().success(), "{signal:?}");
         session.wait_for(LEAVE_ALTERNATE_SCREEN);
     }
+    assert_eq!(stored(), 0, "old news is deleted at startup");
 }
 
 /// Reading from a closed terminal never returns and printing to one fails, so neither the
@@ -284,8 +308,11 @@ fn closing_the_terminal_stops_the_programs_that_fetch_stories() {
     session.close_terminal();
     session.wait_for_exit();
     let running = || {
-        fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-            .is_ok_and(|stat| !stat.contains(") Z "))
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output();
+        let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
     };
     while running() {
         assert!(start.elapsed() < TIMEOUT, "{pid} is still running");
