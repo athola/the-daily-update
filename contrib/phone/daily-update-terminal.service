@@ -10,7 +10,7 @@ ExecStart=/usr/bin/env ttyd --interface %t/daily-update/terminal.sock \
   --auth-header Tailscale-User-Login --check-origin --writable --client-option fontSize=13 \
   --client-option rendererType=dom \
   tmux -L daily-update -f %h/.config/daily-update/tmux.conf \
-  new-session -A -s news %h/.cargo/bin/daily-update
+  new-session -A -s news %h/.cargo/bin/daily-update --no-setup
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 

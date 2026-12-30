@@ -247,6 +247,8 @@ Or after adding to PATH:
 daily-update
 ```
 
+With `--no-setup` it starts without the wizard, and missing keys are shown in the panels.
+
 ### On a Phone
 
 ```bash
@@ -267,8 +269,8 @@ starts two user services:
 - the app itself in a browser, with buttons for the keys that a phone lacks
 
 Services do not see the variables from your shell profile, so put the API keys in the config
-file first: without them, the browser shows the setup wizard. Then connect both to Tailscale,
-on a port that `tailscale serve status` does not list yet. On Linux this can need `sudo`:
+file. The app in the browser never asks for keys. Then connect both to Tailscale, on a port that
+`tailscale serve status` does not list yet. On Linux this can need `sudo`:
 
 ```bash
 tailscale serve --bg --https=8450 ~/.local/share/daily-update/phone

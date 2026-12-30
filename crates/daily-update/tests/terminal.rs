@@ -355,6 +355,19 @@ fn missing_keys_stop_the_program_after_setup() {
     assert!(home.has_config());
 }
 
+/// Whoever reaches the app in a browser must not be able to enter keys
+#[test]
+fn without_setup_missing_keys_are_shown_and_not_asked_for() {
+    let home = Home::new("no-setup");
+    let mut command = home.command(None);
+    command.arg("--no-setup");
+    let mut session = Session::start(command, false);
+    session.wait_for("TIINGO_API_KEY");
+    session.type_text("q");
+    assert!(session.wait_for_exit().success());
+    assert!(!home.has_config());
+}
+
 #[test]
 fn closing_the_input_cancels_setup_without_saving() {
     let home = Home::new("cancel");

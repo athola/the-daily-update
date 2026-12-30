@@ -58,20 +58,22 @@ fn stop(runtime: &SharedRuntime) {
 /// What the program was asked to do
 #[derive(Debug, PartialEq)]
 enum Task {
-    /// Show the news in the terminal
-    Show,
+    /// Show the news in the terminal, and first ask for keys that are missing if `setup`
+    Show { setup: bool },
     /// Fetch the news once and write a page for a phone, into this folder or the usual one
     Phone(Option<PathBuf>),
 }
 
 const USAGE: &str = "Usage:
   daily-update                  show the news in the terminal
+  daily-update --no-setup       the same, but never ask for missing keys
   daily-update phone [FOLDER]   fetch the news and write a web page for a phone";
 
 fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Task> {
     let mut arguments = arguments.into_iter();
     let task = match arguments.next() {
-        None => Task::Show,
+        None => Task::Show { setup: true },
+        Some(name) if name == "--no-setup" => Task::Show { setup: false },
         Some(name) if name == "phone" => Task::Phone(arguments.next().map(PathBuf::from)),
         Some(_) => bail!(USAGE),
     };
@@ -120,19 +122,8 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
         return Ok(());
     }
 
-    // Run setup on first launch, and whenever a key is missing or malformed
-    if first_run || !config.missing_api_keys().is_empty() {
-        display_banner();
-        run_setup_wizard(&mut config)?;
-    }
-
-    let missing = config.missing_api_keys();
-    if !missing.is_empty() {
-        eprintln!("Error: Missing or invalid API keys. Please set environment variables:");
-        for key in missing {
-            eprintln!("  export {}=\"your-key\"", key);
-        }
-        std::process::exit(1);
+    if task == (Task::Show { setup: true }) {
+        ensure_keys(&mut config, first_run)?;
     }
 
     let mut app = open_app(config, zone)?;
@@ -155,6 +146,23 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
             Err(e).context("Failed to set up the terminal")
         }
     }
+}
+
+/// Run setup on first launch, and whenever a key is missing or malformed
+fn ensure_keys(config: &mut Config, first_run: bool) -> Result<()> {
+    if first_run || !config.missing_api_keys().is_empty() {
+        display_banner();
+        run_setup_wizard(config)?;
+    }
+    let missing = config.missing_api_keys();
+    if !missing.is_empty() {
+        eprintln!("Error: Missing or invalid API keys. Please set environment variables:");
+        for key in missing {
+            eprintln!("  export {}=\"your-key\"", key);
+        }
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn open_app(config: Config, zone: TimeZone) -> Result<App> {
@@ -302,11 +310,13 @@ mod tests {
     #[test]
     fn arguments_choose_the_task() {
         let parse = |arguments: &[&str]| parse_arguments(arguments.iter().map(OsString::from));
-        assert_eq!(parse(&[]).unwrap(), Task::Show);
+        assert_eq!(parse(&[]).unwrap(), Task::Show { setup: true });
+        let shown = parse(&["--no-setup"]).unwrap();
+        assert_eq!(shown, Task::Show { setup: false });
         assert_eq!(parse(&["phone"]).unwrap(), Task::Phone(None));
         let folder = Task::Phone(Some("site".into()));
         assert_eq!(parse(&["phone", "site"]).unwrap(), folder);
-        for wrong in [&["--help"][..], &["phone", "a", "b"]] {
+        for wrong in [&["--help"][..], &["phone", "a", "b"], &["--no-setup", "a"]] {
             assert_eq!(parse(wrong).unwrap_err().to_string(), USAGE);
         }
     }
