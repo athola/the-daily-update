@@ -208,6 +208,10 @@ fn sources_without_points_are_not_shut_out() {
     let result = ranked(&items, &config(&[]), View::ForYou);
     assert_eq!(headlines(&result)[0], "blog post");
     assert_eq!((result[0].pace, result[0].rising), (None, false));
+    assert_eq!(
+        result[0].reasons(),
+        "by age: no topic matches, no pace to compare"
+    );
 }
 
 #[test]
@@ -234,6 +238,14 @@ fn a_connector_can_count_more_or_less() {
         config.connectors = vec![b];
         assert_eq!(for_you(&items, &config)[0], first, "{weight}");
     }
+
+    // Only the entry in use counts
+    let mut b = ConnectorConfig::new("b");
+    b.weight = 3.0;
+    let mut disabled = ConnectorConfig::new("b");
+    disabled.enabled = false;
+    config.connectors = vec![b, disabled];
+    assert_eq!(for_you(&items, &config)[0], "two");
 }
 
 #[test]
@@ -352,4 +364,236 @@ fn extreme_settings_and_stories_are_harmless() {
     }
     let profile = Profile::new(&config);
     assert_eq!(rank(&[], &profile, View::ForYou, 0, now()).len(), 0);
+}
+
+fn find<'a>(ranked: &'a [Ranked], headline: &str) -> &'a Ranked {
+    let mut found = ranked.iter().filter(|r| r.item.headline == headline);
+    found.next().unwrap()
+}
+
+/// A copy of a story from another connector
+fn copy(of: &NewsItem, connector: &str, hours_old: i64, score: Option<u32>) -> NewsItem {
+    NewsItem {
+        url: of.url.clone(),
+        ..story(connector, &format!("copy on {connector}"), hours_old, score)
+    }
+}
+
+#[test]
+fn an_old_copy_does_not_bury_a_story_that_takes_off() {
+    let mut items = usual("site", 4, 100);
+    items.push(story("site", "hit", 4, Some(1000)));
+    items.push(copy(&items[5], "blog", 240, None));
+    for view in [View::ForYou, View::Rising] {
+        let result = ranked(&items, &config(&[]), view);
+        assert_eq!(headlines(&result)[0], "hit", "{view:?}");
+    }
+}
+
+#[test]
+fn entries_of_one_connector_stay_apart() {
+    let mut items = [
+        story("notes", "version 2", 1, None),
+        story("notes", "version 1", 700, None),
+        story("blog", "about the notes", 2, None),
+    ];
+    for (item, part) in items.iter_mut().zip(["#v2", "#v1", ""]) {
+        item.url = Some(format!("https://notes.example/changes{part}"));
+    }
+    let result = ranked(&items, &config(&[]), View::Latest);
+    assert_eq!(headlines(&result), ["version 2", "version 1"]);
+    assert_eq!(result[0].also_on, ["blog"]);
+}
+
+#[test]
+fn the_same_copy_is_shown_whichever_source_answers_first() {
+    let mut items = vec![
+        story("news", "newer copy", 1, None),
+        story("site", "between", 5, None),
+    ];
+    items.push(copy(&items[0], "feed", 9, None));
+    for _ in 0..2 {
+        let result = ranked(&items, &config(&[]), View::Latest);
+        assert_eq!(headlines(&result), ["newer copy", "between"]);
+        items.reverse();
+    }
+}
+
+#[test]
+fn a_story_without_a_date_is_compared_by_its_total() {
+    let undated = |headline: &str, hours_old, score| NewsItem {
+        dated: false,
+        ..story("site", headline, hours_old, Some(score))
+    };
+    let mut items: Vec<_> = (0..5)
+        .map(|n| undated(&format!("usual {n}"), 10, 100))
+        .collect();
+    items.push(undated("just seen", 0, 100));
+    items.push(NewsItem {
+        earlier: Some(Snapshot {
+            at: now() - Duration::hours(1),
+            engagement: 300.0,
+        }),
+        ..undated("many points", 0, 400)
+    });
+    let result = ranked(&items, &config(&[]), View::Latest);
+    assert_eq!(find(&result, "just seen").pace, Some(1.0));
+    let many = find(&result, "many points");
+    assert!(many.pace.unwrap() > 3.0);
+    // They may have taken years to gather
+    assert!(!many.rising);
+}
+
+#[test]
+fn a_story_rises_from_three_times_the_usual_pace_until_it_is_a_day_old() {
+    // The two hours at the usual pace count too: (2 + attention × n) / (2 + attention)
+    let mut items = usual("site", 4, 1000);
+    items.push(story("site", "slower", 4, Some(4100)));
+    items.push(story("site", "faster", 4, Some(4250)));
+    let mut old = usual("old", 24, 1000);
+    old.push(story("old", "a day old", 24, Some(9000)));
+    old.push(story("old", "older", 25, Some(9000)));
+    items.extend(old);
+
+    let profile = Profile::new(&config(&[]));
+    let at = |later| {
+        rank(
+            &items,
+            &profile,
+            View::Latest,
+            50,
+            now() + Duration::hours(later),
+        )
+    };
+    let result = at(0);
+    for (headline, rising) in [
+        ("slower", false),
+        ("faster", true),
+        ("a day old", true),
+        ("older", false),
+    ] {
+        let story = find(&result, headline);
+        assert_eq!(story.rising, rising, "{headline}: {:?}", story.pace);
+    }
+    // Shown again before the next fetch
+    assert!(find(&at(20), "faster").rising);
+    assert!(!find(&at(21), "faster").rising);
+}
+
+#[test]
+fn a_second_site_closes_part_of_the_gap_but_a_second_list_does_not() {
+    let mut config = config(&[]);
+    config.ranking.virality = 1.0;
+    let first = story("a", "one", 0, None);
+    let mut items = [first.clone(), copy(&first, "b", 0, None)];
+    let popular = |items: &[NewsItem]| {
+        let copies: Vec<_> = items.iter().collect();
+        let usual = UsualPace::of(items);
+        let profile = Profile::new(&config);
+        candidate(&copies, &profile, View::Rising, &usual, now()).popular
+    };
+    assert_eq!(popular(&items), 0.625);
+    for item in &mut items {
+        item.source = Some("Hacker News".to_string());
+    }
+    assert_eq!(popular(&items), 0.5);
+}
+
+#[test]
+fn a_muted_word_on_one_copy_hides_the_story() {
+    let first = story("hn", "election", 1, None);
+    let mut second = copy(&first, "lobsters", 1, None);
+    second.tags = vec!["politics".to_string()];
+    let mut config = config(&[]);
+    config.interests.mute = vec!["politics".to_string()];
+    assert!(ranked(&[first, second], &config, View::Latest).is_empty());
+}
+
+#[test]
+fn the_share_of_places_for_discovery_is_kept() {
+    let items: Vec<_> = (0..200)
+        .map(|n| {
+            let topic = if n < 100 { "rust" } else { "other" };
+            story("site", &format!("{topic} {n}"), 4, None)
+        })
+        .collect();
+    let mut config = config(&[("rust", 3.0)]);
+    for (explore, places) in [(0.0, 0), (0.1, 5), (0.3, 15), (0.4, 20), (0.5, 25)] {
+        config.ranking.explore = explore;
+        let result = ranked(&items, &config, View::ForYou);
+        let kept = result.iter().filter(|r| r.discovery).count();
+        assert_eq!(kept, places, "{explore}");
+    }
+}
+
+#[test]
+fn more_matching_topics_count_more() {
+    let items = [
+        story("site", "rust compilers", 2, None),
+        story("site", "rust gardens", 1, None),
+    ];
+    let config = config(&[("compilers", 1.0), ("rust", 1.0)]);
+    assert_eq!(for_you(&items, &config), ["rust compilers", "rust gardens"]);
+}
+
+#[test]
+fn rising_stories_fade_and_count_the_weight_of_their_best_connector() {
+    let mut items = vec![
+        story("a", "older", 20, Some(200)),
+        story("a", "newer", 2, None),
+        story("b", "weighty", 20, None),
+    ];
+    items.push(copy(&items[2], "a", 20, None));
+    items.extend(usual("a", 20, 100));
+    let mut config = config(&[]);
+    let mut b = ConnectorConfig::new("b");
+    b.weight = 5.0;
+    config.connectors = vec![ConnectorConfig::new("a"), b];
+    let result = ranked(&items, &config, View::Rising);
+    assert_eq!(headlines(&result)[1..3], ["newer", "older"]);
+    assert_eq!(result[0].item.url, items[2].url);
+}
+
+#[test]
+fn the_usual_pace_is_the_middle_one_or_the_mean_if_most_have_nothing() {
+    let pace = |scores: &[u32]| {
+        let items: Vec<_> = (0..)
+            .zip(scores)
+            .map(|(n, score)| story("site", &format!("{n}"), 4, Some(*score)))
+            .collect();
+        ranked(&items, &config(&[]), View::Latest)
+            .iter()
+            .find(|r| r.item.headline == "0")
+            .and_then(|r| r.pace)
+    };
+    for (scores, usual) in [
+        (&[20, 10, 10, 10, 30, 30, 30][..], 20.0),
+        (&[20, 10, 10, 10, 30, 30], 15.0),
+        (&[20, 0, 0, 0, 30], 10.0),
+    ] {
+        let attention = 12.0 * (1.0 - (-4.0_f64 / 12.0).exp());
+        let expected = (2.0 + attention * 20.0 / usual) / (2.0 + attention);
+        let pace = pace(scores).unwrap();
+        assert!((pace - expected).abs() < 1e-9, "{scores:?}: {pace}");
+    }
+    assert_eq!(pace(&[0, 0, 0, 0, 0]), None);
+}
+
+#[test]
+fn votes_of_the_first_minutes_do_not_set_a_high_usual_pace() {
+    // Counted as half an hour: (2 + 0.5) / 2
+    let result = ranked(&usual("site", 0, 10), &config(&[]), View::Latest);
+    assert_eq!(result[0].pace, Some(1.25));
+}
+
+#[test]
+fn each_story_of_a_run_lets_other_connectors_catch_up() {
+    let mut items: Vec<_> = (0..8)
+        .map(|n| story("a", &format!("n {n}"), 0, None))
+        .collect();
+    // Worth 0.65 of a new one. The fifth in a run is worth 0.6.
+    items.push(story("b", "other", 15, None));
+    let mut config = config(&[]);
+    config.ranking.diversity = 1.0;
+    assert_eq!(for_you(&items, &config)[4], "other");
 }

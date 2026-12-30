@@ -20,12 +20,19 @@ use data::models::{NewsItem, Project};
 use interest::Interests;
 use popularity::{Popularity, UsualPace};
 use projects::Projects;
+pub use same_story::same_page;
 
 /// The reasons name this many projects and count the rest
 const MAX_NAMED_PROJECTS: usize = 2;
 
 /// The last places in which a repeated connector counts against a story
 const RECENT_PLACES: usize = 5;
+
+/// A story this many times as fast as usual is rising
+const RISING_PACE: f64 = 3.0;
+
+/// Most of the attention is spent by this age, so an older story has already risen
+const RISING_MAX_AGE_HOURS: f64 = 24.0;
 
 /// How much a full run of one connector counts, compared with a repeated headline
 const SAME_CONNECTOR: f64 = 0.5;
@@ -106,6 +113,9 @@ impl Ranked {
         if !self.also_on.is_empty() {
             reasons.push(format!("also on {}", self.also_on.join(", ")));
         }
+        if reasons.is_empty() {
+            return "by age: no topic matches, no pace to compare".to_string();
+        }
         reasons.join(" · ")
     }
 }
@@ -132,6 +142,7 @@ impl Profile {
             weights: config
                 .connectors
                 .iter()
+                .filter(|c| c.enabled)
                 .map(|c| (c.name().to_string(), within(c.weight, 0.0, 100.0, 1.0)))
                 .collect(),
             virality: within(ranking.virality, 0.0, 1.0, 0.5),
@@ -195,19 +206,14 @@ pub fn rank(
 ) -> Vec<Ranked> {
     // Muted stories still show what is usual at their source
     let usual = UsualPace::of(items);
-    let shown = items.iter().filter(|item| !profile.interests.mutes(item));
-    let mut candidates: Vec<Candidate> = same_story::group(shown)
+    let mut candidates: Vec<Candidate> = same_story::group(items)
         .into_iter()
+        .filter(|copies| !copies.iter().any(|item| profile.interests.mutes(item)))
         .map(|copies| candidate(&copies, profile, view, &usual, now))
         .collect();
 
     // Later steps keep this order among equals, so the list never flickers
-    candidates.sort_by(|a, b| {
-        let (a, b) = (&a.ranked.item, &b.ranked.item);
-        b.published_at
-            .cmp(&a.published_at)
-            .then_with(|| (&a.connector, &a.id).cmp(&(&b.connector, &b.id)))
-    });
+    candidates.sort_by(|a, b| newest_first(&a.ranked.item, &b.ranked.item));
     match view {
         View::Latest => {}
         View::Rising => candidates.sort_by(|a, b| b.popular.total_cmp(&a.popular)),
@@ -222,6 +228,13 @@ pub fn rank(
     candidates.into_iter().map(|c| c.ranked).collect()
 }
 
+fn newest_first(a: &NewsItem, b: &NewsItem) -> Ordering {
+    b.published_at
+        .cmp(&a.published_at)
+        .then_with(|| (&a.connector, &a.id).cmp(&(&b.connector, &b.id)))
+}
+
+/// Judge a story by its most popular copy, which is the one shown
 fn candidate(
     copies: &[&NewsItem],
     profile: &Profile,
@@ -233,33 +246,29 @@ fn candidate(
         .iter()
         .map(|item| (*item, usual.popularity(item)))
         .collect();
-    rated.sort_by(|(_, a), (_, b)| b.level.total_cmp(&a.level));
+    rated.sort_by(|(item, a), (other, b)| {
+        let by_level = b.level.total_cmp(&a.level);
+        by_level.then_with(|| newest_first(item, other))
+    });
     let (best, popularity) = rated[0];
 
-    let mut also_on: Vec<String> = Vec::new();
-    for item in copies {
-        if item.connector != best.connector && !also_on.contains(&item.connector) {
-            also_on.push(item.connector.clone());
-        }
-    }
-    let level = match rated.iter().find(|(i, _)| i.connector != best.connector) {
+    let others = &rated[1..];
+    let also_on = others.iter().map(|(i, _)| i.connector.clone()).collect();
+    // Two lists of one site count the same votes
+    let elsewhere = |i: &NewsItem| i.source.is_none() || i.source != best.source;
+    let level = match others.iter().find(|(item, _)| elsewhere(item)) {
         Some((_, second)) => popularity.confirmed_by(second),
         None => popularity.level,
     };
 
     let interest = profile.interests.in_story(copies);
-    // A story is as fresh as its first copy, and as important as its best connector
-    let freshness = copies
-        .iter()
-        .map(|item| profile.freshness(item, now))
-        .fold(1.0, f64::min);
     let weight = copies
         .iter()
         .filter_map(|item| profile.weights.get(&item.connector).copied())
         .reduce(f64::max)
         .unwrap_or(1.0);
 
-    let scale = weight * freshness;
+    let scale = weight * profile.freshness(best, now);
     let blend = (1.0 - profile.virality) * interest.level + profile.virality * level;
     let mut item = best.clone();
     for tag in copies.iter().flat_map(|copy| &copy.tags) {
@@ -280,7 +289,9 @@ fn candidate(
                 _ => Vec::new(),
             },
             pace: popularity.pace,
-            rising: popularity.rising,
+            rising: best.dated
+                && popularity.pace.is_some_and(|pace| pace >= RISING_PACE)
+                && hours(now - best.published_at) <= RISING_MAX_AGE_HOURS,
             ..Ranked::from(item)
         },
     }
@@ -295,11 +306,13 @@ fn place(
     explore: f64,
     limit: usize,
 ) -> Vec<Ranked> {
-    let explore_every = if explore > 0.0 && profile.interests.has_topics() {
-        (1.0 / explore).round() as usize
+    // Without topics nothing is outside them
+    let explore = if profile.interests.has_topics() {
+        explore
     } else {
-        usize::MAX
+        0.0
     };
+    let kept_among_first = |places: usize| (places as f64 * explore).floor();
     let mut placed: Vec<Ranked> = Vec::new();
     while placed.len() < limit && !candidates.is_empty() {
         let recent = &placed[placed.len().saturating_sub(RECENT_PLACES)..];
@@ -312,7 +325,8 @@ fn place(
             score * (1.0 - profile.diversity * run.max(c.repetition))
         };
         let best = position_of_max(&candidates, |c| Some(value(c, c.score)));
-        let kept_for_discovery = (placed.len() + 1).is_multiple_of(explore_every);
+        let kept_for_discovery =
+            kept_among_first(placed.len() + 1) > kept_among_first(placed.len());
         let discovery = kept_for_discovery
             .then(|| {
                 position_of_max(&candidates, |c| {

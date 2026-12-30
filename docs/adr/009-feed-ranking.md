@@ -23,10 +23,14 @@ Each part lies between 0 and 1, except the connector's `weight`.
   and many on Lobsters.
   The usual pace gives 0.5, and so does a source without points. Two hours at the usual
   pace are added to every story, so that a few early votes prove little. If an earlier
-  fetch saw the story, what it gained since then counts more than its total. With fewer
-  than five stories nothing is called usual.
-- A story on **several connectors** is shown once, and the second source raises its
-  popularity.
+  fetch saw the story, what it gained since then counts too: more the longer ago that was,
+  and more than its total after two hours of attention. With fewer than five stories
+  nothing is called usual. If most stories have no points yet, the mean replaces the median.
+  Stories without a date are compared by their totals, and are never marked as rising.
+- A story on **several connectors** is shown once, as its most popular copy, whose date
+  counts. A second source raises its popularity, unless both are lists of one site. One
+  connector's own entries stay apart, even if they link to parts of one page. A muted word
+  on any copy hides the story.
 
 An hour of attention is an hour at first, and less and less as a story ages:
 `attention = 12 × (1 - e^(-age / 12))`. Votes dry up within a day or two, so a story's total

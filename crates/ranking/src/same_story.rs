@@ -4,22 +4,26 @@ use std::collections::HashMap;
 
 use data::models::NewsItem;
 
-/// Group stories that link to the same page, in order of first appearance
-pub(crate) fn group<'a>(items: impl Iterator<Item = &'a NewsItem>) -> Vec<Vec<&'a NewsItem>> {
+/// Group stories from different connectors that link to the same page, in order of first
+/// appearance. One connector's entries stay apart: release notes often share a page.
+pub(crate) fn group(items: &[NewsItem]) -> Vec<Vec<&NewsItem>> {
     let mut groups: Vec<Vec<&NewsItem>> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
     for item in items {
         let page = item.url.as_deref().and_then(page);
-        let index = match page {
-            Some(page) => *known.entry(page).or_insert(groups.len()),
-            None => groups.len(),
-        };
-        match groups.get_mut(index) {
-            Some(group) => group.push(item),
-            None => groups.push(vec![item]),
+        let index = page.map(|page| *known.entry(page).or_insert(groups.len()));
+        match index.and_then(|index| groups.get_mut(index)) {
+            Some(group) if group.iter().all(|i| i.connector != item.connector) => group.push(item),
+            _ => groups.push(vec![item]),
         }
     }
     groups
+}
+
+/// Whether two stories link to the same page
+pub fn same_page(a: &NewsItem, b: &NewsItem) -> bool {
+    let page = |item: &NewsItem| item.url.as_deref().and_then(page);
+    page(a).is_some_and(|a| Some(a) == page(b))
 }
 
 /// Reduce an address to the page it names, without the parts that differ between sites.

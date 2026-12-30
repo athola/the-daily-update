@@ -22,12 +22,6 @@ const MIN_AGE_HOURS: f64 = 0.5;
 /// With fewer stories there is no telling what is usual at a source
 const MIN_STORIES: usize = 5;
 
-/// A story this many times as fast as usual is rising
-const RISING_PACE: f64 = 3.0;
-
-/// Most of the attention is spent by this age, so an older story has already risen
-const RISING_MAX_AGE_HOURS: f64 = 24.0;
-
 /// The usual engagement per hour of attention at each connector
 pub(crate) struct UsualPace(HashMap<String, f64>);
 
@@ -36,7 +30,6 @@ pub(crate) struct Popularity {
     /// From 0, through 0.5 for usual or unknown, to 1
     pub level: f64,
     pub pace: Option<f64>,
-    pub rising: bool,
 }
 
 impl UsualPace {
@@ -61,7 +54,6 @@ impl UsualPace {
         let unknown = Popularity {
             level: 0.5,
             pace: None,
-            rising: false,
         };
         let usual = self.0.get(&item.connector).copied().unwrap_or(0.0);
         let Some(engagement) = item.engagement().filter(|_| usual > 0.0) else {
@@ -69,18 +61,19 @@ impl UsualPace {
         };
         let attention_now = attention(item, item.fetched_at);
         let overall = (HEAD_START_HOURS * usual + engagement) / (HEAD_START_HOURS + attention_now);
-        // Lately matters more than overall, as far as an earlier fetch shows it
-        let current = item.earlier.map_or(overall, |earlier| {
-            let gained = (engagement - earlier.engagement).max(0.0);
-            let elapsed = (attention_now - attention(item, earlier.at)).max(0.0);
-            (HEAD_START_HOURS * overall + gained) / (HEAD_START_HOURS + elapsed)
-        });
+        // Lately matters more the longer ago an earlier fetch was
+        let current = item
+            .earlier
+            .filter(|_| item.dated)
+            .map_or(overall, |earlier| {
+                let gained = (engagement - earlier.engagement).max(0.0);
+                let elapsed = (attention_now - attention(item, earlier.at)).max(0.0);
+                (HEAD_START_HOURS * overall + gained) / (HEAD_START_HOURS + elapsed)
+            });
         let pace = current / usual;
         Popularity {
             level: pace / (pace + 1.0),
             pace: Some(pace),
-            rising: pace >= RISING_PACE
-                && hours(item.fetched_at - item.published_at) <= RISING_MAX_AGE_HOURS,
         }
     }
 }
@@ -95,7 +88,11 @@ impl Popularity {
 
 /// The age of a story in hours that count less and less as attention moves on. Dividing by
 /// the real age would punish old stories twice, as `freshness` already fades them.
+/// A story without a date counts as finished, which compares it by its total.
 fn attention(item: &NewsItem, at: DateTime<Utc>) -> f64 {
+    if !item.dated {
+        return ATTENTION_HOURS;
+    }
     let age = hours(at - item.published_at);
     ATTENTION_HOURS * (1.0 - (-age / ATTENTION_HOURS).exp())
 }
