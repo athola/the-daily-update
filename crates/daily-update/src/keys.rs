@@ -35,8 +35,8 @@ fn handle_stock_browser_key(app: &mut App, code: KeyCode) {
         KeyCode::Down => app.stock_browser_next(),
         KeyCode::Char(' ') => app.stock_browser_toggle(),
         KeyCode::Backspace => app.stock_browser_backspace(),
-        // Letters always filter, even j and k in vim mode: "JPM" must be typeable
-        KeyCode::Char(c) if c.is_alphanumeric() => app.stock_browser_type(c),
+        // The rest always filters, even j and k in vim mode: "JPM" and "BRK-B" must be typeable
+        KeyCode::Char(c) => app.stock_browser_type(c),
         _ => {}
     }
 }
@@ -151,6 +151,13 @@ mod tests {
             press(&mut app, KeyCode::Char(key));
         }
         assert_eq!(app.stock_browser.filter, "jkq");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for key in "s&p".chars() {
+            press(&mut app, KeyCode::Char(key));
+        }
+        assert_eq!(app.stock_browser.filter, "s&p");
         assert!(app.is_running());
 
         press(&mut app, KeyCode::Esc);

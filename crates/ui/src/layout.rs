@@ -68,10 +68,11 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     spans.push(Span::styled(" ▶", Style::default().fg(Color::DarkGray)));
     spans.push(Span::raw(" | "));
 
+    // A narrow terminal cuts off the end, so what helps most comes first
     let keybinds = if app.config.general.vim_mode {
-        "[h/l] Date  [j/k] Nav  [m] View  [c] Source  [r] Refresh  [?] Help  [q] Quit"
+        "[?] Help  [q] Quit  [m] View  [c] Source  [r] Refresh  [j/k] Nav  [h/l] Date"
     } else {
-        "[←/→] Date  [↑/↓] Nav  [m] View  [c] Source  [r] Refresh  [?] Help  [q] Quit"
+        "[?] Help  [q] Quit  [m] View  [c] Source  [r] Refresh  [↑/↓] Nav  [←/→] Date"
     };
 
     spans.push(Span::styled(keybinds, Style::default().fg(Color::DarkGray)));

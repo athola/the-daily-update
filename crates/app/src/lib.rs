@@ -14,7 +14,7 @@ use data::models::{AvailableStock, NewsItem, StockData, WeatherData};
 use fetch::background::{
     BackgroundFetcher, FetchRequest, FetchSource, FetchUpdate, SharedDatabase,
 };
-use ranking::{rank, Profile, Ranked, View};
+use ranking::{rank, same_page, Profile, Ranked, View};
 use tokio::task::JoinHandle;
 
 /// Stories in the news panel
@@ -501,14 +501,20 @@ impl App {
     /// Order the stories again after some arrived. The selection stays on its story, so
     /// that connectors answering one by one do not move it. At the top it stays at the top.
     fn reorder_around_selection(&mut self) {
-        let key = |ranked: &Ranked| (ranked.item.connector.clone(), ranked.item.id.clone());
         let selected = match self.news_selected {
             0 => None,
-            position => self.news.get(position).map(key),
+            position => self.news.get(position).map(|ranked| ranked.item.clone()),
         };
         self.order_news();
+        let place = |is_it: &dyn Fn(&NewsItem) -> bool| {
+            self.news.iter().position(|ranked| is_it(&ranked.item))
+        };
         self.news_selected = selected
-            .and_then(|selected| self.news.iter().position(|r| key(r) == selected))
+            .and_then(|old| {
+                place(&|new| (&new.connector, &new.id) == (&old.connector, &old.id))
+                    // Another source's copy may be shown now
+                    .or_else(|| place(&|new| same_page(new, &old)))
+            })
             .unwrap_or(self.news_selected)
             .min(self.news.len().saturating_sub(1));
     }
@@ -531,14 +537,18 @@ impl App {
 
     /// Show only the first connector, then the next, and after the last all of them
     pub fn next_connector(&mut self) {
-        let next = match &self.connector {
-            None => self.connector_names().next(),
-            Some(only) => self
-                .connector_names()
-                .skip_while(|name| name != only)
-                .nth(1),
+        let mut names: Vec<&str> = Vec::new();
+        for name in self.connector_names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let current = self.connector.as_deref();
+        let next = match names.iter().position(|name| Some(*name) == current) {
+            None => names.first(),
+            Some(position) => names.get(position + 1),
         };
-        self.connector = next.map(str::to_string);
+        self.connector = next.map(|name| name.to_string());
         self.show_from_top();
     }
 
@@ -726,9 +736,13 @@ fn or_report<T: Default, E: std::fmt::Display>(
 /// The moment a date begins in a time zone
 fn start_of_day(date: NaiveDate, zone: &impl TimeZone) -> DateTime<Utc> {
     let midnight = date.and_time(NaiveTime::MIN);
-    // Where a clock change skips midnight, UTC midnight is close enough
-    zone.from_local_datetime(&midnight)
-        .earliest()
+    // Where a clock change skips midnight, the day begins an hour later
+    [0, 1]
+        .into_iter()
+        .find_map(|hour| {
+            let start = midnight + chrono::Duration::hours(hour);
+            zone.from_local_datetime(&start).earliest()
+        })
         .map_or_else(|| midnight.and_utc(), |start| start.to_utc())
 }
 
@@ -1197,6 +1211,99 @@ mod tests {
             vec![posts("two", vec![post("two", "Later", 1, 1)])],
         );
         assert_eq!(app.news_selected, 0);
+    }
+
+    #[test]
+    fn the_selection_follows_its_story_to_a_more_popular_copy() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        let mut story = post("one", "Shared", 9, 1);
+        story.url = Some("https://example.com/shared".to_string());
+        let mut others = vec![post("one", "First", 1, 1), post("one", "Second", 2, 1)];
+        others.push(story.clone());
+        deliver(&mut app, vec![posts("one", others)]);
+        app.view = View::Latest;
+        app.show_from_top();
+        app.news_prev();
+        assert_eq!(shown(&app)[app.news_selected], "Shared");
+
+        let mut stories: Vec<_> = (0..5)
+            .map(|n| post("two", &format!("Usual {n}"), 5, 10))
+            .collect();
+        stories.push(NewsItem {
+            url: Some("https://www.example.com/shared?utm_source=two".to_string()),
+            ..post("two", "Shared too", 0, 100)
+        });
+        deliver(&mut app, vec![posts("two", stories)]);
+        assert_eq!(shown(&app)[app.news_selected], "Shared too");
+    }
+
+    #[test]
+    fn sources_of_the_same_name_do_not_stop_the_filter() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        app.config.connectors = ["a", "a", "b", "a"].map(ConnectorConfig::new).into();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            app.next_connector();
+            seen.push(app.connector.clone());
+        }
+        let name = |name: &str| Some(name.to_string());
+        assert_eq!(seen, [name("a"), name("b"), None, name("a")]);
+    }
+
+    #[test]
+    fn a_day_whose_midnight_is_skipped_starts_an_hour_later() {
+        let date = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let start = start_of_day(date, &SkipsMidnight);
+        assert_eq!(start.to_rfc3339(), "2026-09-06T04:00:00+00:00");
+        let start = start_of_day(date + Days::new(1), &SkipsMidnight);
+        assert_eq!(start.to_rfc3339(), "2026-09-07T03:00:00+00:00");
+    }
+
+    /// Like Santiago, where clocks go from 24:00 to 01:00 on 6 September 2026
+    #[derive(Clone)]
+    struct SkipsMidnight;
+
+    impl TimeZone for SkipsMidnight {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(_: &Self::Offset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_date(
+            &self,
+            date: &NaiveDate,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            self.offset_from_local_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            let change = NaiveDate::from_ymd_opt(2026, 9, 6)
+                .unwrap()
+                .and_time(NaiveTime::MIN);
+            let summer = change + chrono::Duration::hours(1);
+            let hours = match local {
+                local if *local < change => -4,
+                local if *local < summer => return chrono::MappedLocalTime::None,
+                _ => -3,
+            };
+            chrono::MappedLocalTime::Single(chrono::FixedOffset::east_opt(hours * 3600).unwrap())
+        }
+
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> Self::Offset {
+            unreachable!()
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
+            let change = NaiveDate::from_ymd_opt(2026, 9, 6)
+                .unwrap()
+                .and_hms_opt(4, 0, 0)
+                .unwrap();
+            chrono::FixedOffset::east_opt(if *utc < change { -4 } else { -3 } * 3600).unwrap()
+        }
     }
 
     #[test]

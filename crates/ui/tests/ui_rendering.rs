@@ -129,6 +129,14 @@ fn renders_at_small_and_large_sizes() {
     assert_shows(&render_sized(&app, 40, 15), &["NEWS"]);
     assert_shows(&render_sized(&app, 200, 60), &["NEWS", "STOCKS"]);
 
+    // Help and quitting stay in sight on a standard terminal, even at the busiest
+    app.fetching = true;
+    app.date_prev();
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &["Refreshing... |", "[?] Help", "[q] Quit"],
+    );
+
     app.weather_expanded = true;
     app.help_open = true;
     assert_shows(&render_sized(&app, 200, 60), &["Help - The Daily Update"]);
@@ -262,14 +270,14 @@ fn status_bar_shows_selected_date() {
 #[test]
 fn status_bar_and_help_follow_vim_mode() {
     let mut app = empty_app();
-    assert_shows(&render(&app), &["[←/→] Date  [↑/↓] Nav"]);
+    assert_shows(&render(&app), &["[↑/↓] Nav  [←/→] Date"]);
     app.help_open = true;
     assert_shows(&render(&app), &["↑ / ↓", "← / →"]);
 
     app.config.general.vim_mode = true;
     assert_shows(&render(&app), &["j / k", "h / l"]);
     app.help_open = false;
-    assert_shows(&render(&app), &["[h/l] Date  [j/k] Nav"]);
+    assert_shows(&render(&app), &["[j/k] Nav  [h/l] Date"]);
 }
 
 // ── Weather Widget ──
