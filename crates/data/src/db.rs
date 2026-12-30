@@ -5,7 +5,9 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-use super::models::{clean_text, engagement, NewsItem, Project, Snapshot, StockData, WeatherData};
+use super::models::{
+    clean_text, engagement, NewsItem, Project, Snapshot, StockData, WeatherData, MAX_TAGS,
+};
 
 /// A change in popularity over less time than this is mostly noise
 const MIN_SNAPSHOT_AGE: Duration = Duration::minutes(30);
@@ -17,6 +19,10 @@ const TAG_SEPARATOR: &str = "\n";
 pub struct Database {
     conn: Connection,
 }
+
+/// Picks the latest batch of each connector, in the order it was sent
+const LATEST: &str = "WHERE (connector, fetched_at) IN (SELECT connector, fetched_at FROM batches)
+    ORDER BY id";
 
 impl Database {
     /// Open or create database at the given path
@@ -63,6 +69,12 @@ impl Database {
                 location TEXT,
                 published_at TEXT NOT NULL,
                 fetched_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- When each connector last answered. Its latest stories were stored then, if any.
+            CREATE TABLE IF NOT EXISTS batches (
+                connector TEXT PRIMARY KEY,
+                fetched_at TEXT NOT NULL
             );
 
             -- How popular each story was at each fetch, to see which ones are taking off
@@ -134,7 +146,10 @@ impl Database {
         self.add_missing_column("news", "dated", "INTEGER NOT NULL DEFAULT 1")?;
         self.conn.execute_batch(
             "UPDATE news SET story_id = COALESCE(url, headline) WHERE story_id IS NULL;
-             CREATE INDEX IF NOT EXISTS idx_news_story ON news(connector, story_id);",
+             CREATE INDEX IF NOT EXISTS idx_news_story ON news(connector, story_id);
+             INSERT OR IGNORE INTO batches (connector, fetched_at)
+                 SELECT connector, fetched_at FROM news
+                 WHERE id IN (SELECT MAX(id) FROM news GROUP BY connector);",
         )?;
         self.add_missing_column(
             "weather",
@@ -162,13 +177,7 @@ impl Database {
 
     /// Get the latest batch of each connector, in the order the source sent it
     pub fn get_latest_news(&self) -> Result<Vec<NewsItem>> {
-        self.query_news(
-            "WHERE fetched_at = (SELECT latest.fetched_at FROM news latest
-                                 WHERE latest.connector = news.connector
-                                 ORDER BY latest.id DESC LIMIT 1)
-             ORDER BY id",
-            [],
-        )
+        self.query_news(LATEST, [])
     }
 
     /// Get stored headlines published in `[from, until)`, newest first
@@ -208,6 +217,7 @@ impl Database {
                         .split(TAG_SEPARATOR)
                         .map(clean_text)
                         .filter(|tag| !tag.is_empty())
+                        .take(MAX_TAGS)
                         .collect(),
                     score: row.get(9)?,
                     comments: row.get(10)?,
@@ -271,6 +281,7 @@ impl Database {
                 [&item.connector, &item.id],
             )?;
             self.insert_news(&item)?;
+            self.set_batch_time(&item.connector, fetched_at)?;
             item.earlier = self.snapshot_before(&item)?;
             if item.engagement().is_some() {
                 tx.execute(
@@ -290,6 +301,19 @@ impl Database {
         }
         tx.commit()?;
         Ok(stored)
+    }
+
+    /// Note that a connector has no stories now. Its earlier ones can still be browsed.
+    pub fn store_empty_batch(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
+        self.set_batch_time(connector, fetched_at)
+    }
+
+    fn set_batch_time(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO batches (connector, fetched_at) VALUES (?1, ?2)",
+            [connector, &fetched_at.to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     fn publication_time(&self, item: &NewsItem) -> Result<Option<DateTime<Utc>>> {
@@ -330,11 +354,13 @@ impl Database {
     /// Delete news older than the specified number of days, by its publication, and
     /// observations by when they were made
     pub fn prune_news_older_than_days(&self, days: u32) -> Result<()> {
-        for (table, column) in [("news", "published_at"), ("observations", "observed_at")] {
+        // While an undated story is still sent, only its row knows when it was first seen
+        let last_needed = "CASE WHEN dated THEN MIN(published_at, fetched_at) ELSE fetched_at END";
+        for (table, time) in [("news", last_needed), ("observations", "observed_at")] {
             self.conn.execute(
                 &format!(
                     "DELETE FROM {table}
-                     WHERE {column} < strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?1)"
+                     WHERE {time} < strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?1)"
                 ),
                 [format!("-{} days", days)],
             )?;
@@ -655,6 +681,52 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_batch_is_the_latest_one() {
+        let db = Database::in_memory().unwrap();
+        db.store_news(&batch(&[("read", Duration::hours(1))]))
+            .unwrap();
+        db.store_empty_batch("newsapi", Utc::now()).unwrap();
+        assert!(db.get_latest_news().unwrap().is_empty());
+        // It can still be browsed
+        let now = Utc::now();
+        let kept = db.get_news_between(now - Duration::days(1), now, 10);
+        assert_eq!(kept.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_latest_news_of_an_older_database_is_found() {
+        let db = Database::in_memory().unwrap();
+        for (headline, age) in [("earlier", 2), ("latest", 1)] {
+            let mut item = news_aged(headline, Duration::hours(age));
+            item.id = headline.to_string();
+            item.fetched_at = Utc::now() - Duration::hours(age);
+            db.store_news(&[item]).unwrap();
+        }
+        db.execute_batch("DROP TABLE batches").unwrap();
+        db.initialize_schema().unwrap();
+        let latest = db.get_latest_news().unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].headline, "latest");
+    }
+
+    /// A query for each story made the start take seconds after a few weeks
+    #[test]
+    fn the_latest_news_is_found_without_a_query_for_each_story() {
+        let db = Database::in_memory().unwrap();
+        let mut plan = db
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN SELECT * FROM news {LATEST}"))
+            .unwrap();
+        let steps: Vec<String> = plan
+            .query_map([], |row| row.get("detail"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let steps = steps.join("\n");
+        assert!(!steps.contains("CORRELATED"), "{steps}");
+    }
+
+    #[test]
     fn storing_news_leaves_other_tables() {
         let db = Database::in_memory().unwrap();
         db.upsert_weather(&create_test_weather_data("Boston"))
@@ -898,12 +970,15 @@ mod tests {
     #[test]
     fn a_story_without_a_date_keeps_the_time_it_was_first_seen() {
         let db = Database::in_memory().unwrap();
-        let first = Utc::now() - Duration::hours(5);
+        let first = Utc::now() - Duration::days(8);
         for fetched_at in [first, Utc::now()] {
             let story = crate::test_helpers::create_test_story("undated");
             let item = NewsItem::new(story, "feed", fetched_at);
             assert_eq!(db.store_news(&[item]).unwrap()[0].published_at, first);
         }
+        // Or it would be new again when it is next sent
+        db.prune_news_older_than_days(7).unwrap();
+        assert!(db.get_latest_news().unwrap().iter().any(|n| !n.dated));
     }
 
     #[test]
@@ -1079,5 +1154,29 @@ mod tests {
             parse_datetime("not a date".to_string()),
             DateTime::UNIX_EPOCH
         );
+    }
+
+    #[test]
+    fn tags_stored_before_there_was_a_limit_are_cut_off() {
+        let db = Database::in_memory().unwrap();
+        let mut item = create_test_news_item("Tagged");
+        item.tags = (0..1000).map(|n| n.to_string()).collect();
+        db.insert_news(&item).unwrap();
+        db.set_batch_time(&item.connector, item.fetched_at).unwrap();
+        assert_eq!(db.get_latest_news().unwrap()[0].tags.len(), MAX_TAGS);
+    }
+
+    #[test]
+    fn a_story_with_a_date_in_the_future_is_deleted_too() {
+        let db = Database::in_memory().unwrap();
+        for (headline, fetched) in [("Gone", 8), ("Still sent", 0)] {
+            let mut item = news_aged(headline, -Duration::days(400));
+            item.fetched_at = Utc::now() - Duration::days(fetched);
+            item.connector = headline.to_string();
+            item.id = headline.to_string();
+            db.store_news(&[item]).unwrap();
+        }
+        db.prune_news_older_than_days(7).unwrap();
+        assert_eq!(headlines(&db), ["Still sent"]);
     }
 }

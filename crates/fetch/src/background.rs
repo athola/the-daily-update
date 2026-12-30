@@ -262,9 +262,15 @@ async fn fetch_connector(
         .into_iter()
         .map(|story| NewsItem::new(story, name, now))
         .collect();
-    let batch = items.clone();
+    let (batch, connector) = (items.clone(), name.clone());
     // Storing adds what earlier fetches know about the same stories
-    let (items, problem) = match write_db(db, move |db| db.store_news(&batch)).await {
+    let store = move |db: &Database| {
+        if batch.is_empty() {
+            db.store_empty_batch(&connector, now)?;
+        }
+        db.store_news(&batch)
+    };
+    let (items, problem) = match write_db(db, store).await {
         Ok(stored) => (stored, None),
         Err(e) => (items, Some(unsaved(e))),
     };
@@ -577,6 +583,8 @@ mod tests {
             connector("site", Some(&["Headline"])),
         ];
         let db = database();
+        let read = NewsItem::new(create_test_story("Read by now"), "empty", Utc::now());
+        db.lock().unwrap().store_news(&[read]).unwrap();
         let start = tokio::time::Instant::now();
         let updates = fetch_all(&fetcher, &db, &[]).await;
         assert!(start.elapsed() < std::time::Duration::from_secs(60));

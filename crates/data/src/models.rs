@@ -87,6 +87,9 @@ pub fn engagement(score: Option<u32>, comments: Option<u32>) -> Option<f64> {
     Some(count(score) + count(comments) / 2.0)
 }
 
+/// Most tags kept of a story. The ranking compares them with each other.
+pub const MAX_TAGS: usize = 20;
+
 impl NewsItem {
     /// Add what the connector does not know: its name in the config, and the time
     pub fn new(story: Story, connector: &str, fetched_at: DateTime<Utc>) -> Self {
@@ -102,7 +105,7 @@ impl NewsItem {
             source: story.source,
             url: story.url,
             location: story.location,
-            tags: story.tags,
+            tags: story.tags.into_iter().take(MAX_TAGS).collect(),
             score: story.score,
             comments: story.comments,
             published_at: story.published_at.unwrap_or(fetched_at),
@@ -180,5 +183,16 @@ mod tests {
             clean_text(&"a".repeat(MAX_TEXT_CHARS)).len(),
             MAX_TEXT_CHARS
         );
+    }
+
+    #[test]
+    fn a_story_keeps_only_its_first_tags() {
+        let story = Story {
+            tags: (0..1000).map(|n| n.to_string()).collect(),
+            ..crate::test_helpers::create_test_story("Tagged")
+        };
+        let item = NewsItem::new(story, "feed", Utc::now());
+        assert_eq!(item.tags.len(), MAX_TAGS);
+        assert_eq!(item.tags[0], "0");
     }
 }
