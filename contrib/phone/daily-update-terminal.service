@@ -2,8 +2,11 @@
 Description=The Daily Update in a browser, for Tailscale Serve
 
 [Service]
-# Listens on this computer only, and answers only requests that Tailscale says who sent
-ExecStart=/usr/bin/env ttyd --interface 127.0.0.1 --port 7682 --base-path /terminal \
+# A socket in a private folder, so other users of this computer cannot pretend to be Tailscale.
+# It answers only requests that Tailscale says who sent.
+RuntimeDirectory=daily-update
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/env ttyd --interface %t/daily-update/terminal.sock \
   --auth-header Tailscale-User-Login --check-origin --writable --client-option fontSize=13 \
   --client-option rendererType=dom \
   tmux -L daily-update -f %h/.config/daily-update/tmux.conf \
