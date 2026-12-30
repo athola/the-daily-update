@@ -7,8 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-log = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 directories = { workspace = true }
 anyhow = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+log = { workspace = true }
