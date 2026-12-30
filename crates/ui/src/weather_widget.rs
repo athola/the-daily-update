@@ -13,7 +13,7 @@ use super::relative_time::format_relative_time;
 use app::App;
 use data::models::WeatherData;
 
-pub fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
+pub(crate) fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
     if app.weather_expanded {
         render_expanded_weather(frame, app, parent_area);
     } else {

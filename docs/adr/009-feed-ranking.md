@@ -112,7 +112,8 @@ Consulted for a single point, not read in full:
   This is why the topics are stated by the reader and not guessed from what they open.
 
 ### How the 12 hours were chosen
-Neither site publishes when votes were cast, but comments carry their time. In December 2026, the comments on finished stories arrived like this:
+Neither site publishes when votes were cast, but comments carry their time. In December
+2026, the comments on finished stories arrived like this:
 
 | Share of all comments (mean) | 2 h | 6 h | 12 h | 24 h | 48 h | Best fit |
 |------------------------------|-----|-----|------|------|------|----------|

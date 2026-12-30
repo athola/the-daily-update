@@ -12,7 +12,7 @@ use app::App;
 
 use super::layout::render_panel;
 
-pub fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn render_stock_browser(frame: &mut Frame, app: &App, area: Rect) {
     let modal_area = area.centered(Constraint::Percentage(50), Constraint::Percentage(60));
     frame.render_widget(Clear, modal_area);
 

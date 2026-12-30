@@ -32,7 +32,3 @@ adding context matters more than matching on variants.
 - Two error libraries in the dependency tree; contributors must know which to use where
 - Crossing the boundary (thiserror -> anyhow) is automatic, but the reverse requires
   downcasting
-
-### Neutral
-- This split aligns with the Rust ecosystem convention for library-vs-application error
-  handling

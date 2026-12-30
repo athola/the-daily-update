@@ -16,7 +16,7 @@ use app::{App, Panel};
 /// Below this height every line goes to headlines
 const MIN_HEIGHT_FOR_REASONS: u16 = 4;
 
-pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
     let is_active = app.active_panel == Panel::News;
 
     let mut title_parts = vec![

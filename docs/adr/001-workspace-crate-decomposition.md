@@ -24,14 +24,10 @@ acyclic graph:
 
 ## Consequences
 ### Positive
-- Clean DAG ensures no circular dependencies
+- Cargo refuses circular dependencies, so the direction of the graph cannot be broken by accident
 - Independent crates compile in parallel, improving build times
-- Clear ownership boundaries make code review and refactoring easier
 - Leaf crates (config, data) can be tested in isolation
 
 ### Negative
 - Nine `Cargo.toml` files to maintain, although shared versions are set once in the root manifest
 - New contributors must understand the crate graph before making cross-cutting changes
-
-### Neutral
-- Workspace-level `Cargo.lock` ensures reproducible builds across all crates

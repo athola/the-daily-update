@@ -10,7 +10,7 @@ use ratatui::{
 
 use app::App;
 
-pub fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
     let (nav_keys, date_keys) = if app.config.general.vim_mode {
         ("j / k", "h / l")
     } else {

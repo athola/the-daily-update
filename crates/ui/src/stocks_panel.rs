@@ -15,7 +15,7 @@ use data::models::StockData;
 
 const MAX_STOCK_CARDS: usize = 6;
 
-pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
     let is_active = app.active_panel == Panel::Stocks;
 
     let mut title_parts = vec![Span::raw(" STOCKS ")];

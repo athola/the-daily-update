@@ -1,0 +1,33 @@
+name: Set up Rust
+description: Install a toolchain and reuse what an earlier run built with the same one
+
+inputs:
+  toolchain:
+    description: Name of the toolchain, which becomes the default
+    required: true
+  components:
+    description: Components to add, separated by commas
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        rustup toolchain install "$TOOLCHAIN" --profile minimal ${COMPONENTS:+--component "$COMPONENTS"}
+        rustup default "$TOOLCHAIN"
+    # What another compiler built is of no use, so its version is part of the cache's name
+    - id: rust
+      shell: bash
+      run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-

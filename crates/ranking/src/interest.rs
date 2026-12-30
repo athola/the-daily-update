@@ -36,18 +36,18 @@ impl Interests {
         }
     }
 
-    pub fn has_topics(&self) -> bool {
+    pub(crate) fn has_topics(&self) -> bool {
         !self.topics.is_empty()
     }
 
-    pub fn mutes(&self, item: &NewsItem) -> bool {
+    pub(crate) fn mutes(&self, item: &NewsItem) -> bool {
         let text = Text::of(item);
         self.mute.iter().any(|word| text.mentions(word))
     }
 
     /// Interest in a story, given all its copies. The first topic that matches counts
     /// most, so a headline full of keywords does not win by that alone.
-    pub fn in_story(&self, copies: &[&NewsItem]) -> Interest {
+    pub(crate) fn in_story(&self, copies: &[&NewsItem]) -> Interest {
         let texts: Vec<Text> = copies.iter().map(|item| Text::of(item)).collect();
         let mut sum = 0.0;
         let mut topics = Vec::new();
@@ -76,7 +76,7 @@ impl Text {
     }
 
     /// A story on Hacker News is not about hackers or news
-    pub fn without_source(item: &NewsItem) -> Self {
+    pub(crate) fn without_source(item: &NewsItem) -> Self {
         let parts = std::iter::once(&item.headline).chain(&item.tags);
         Self(parts.map(|text| text.to_lowercase()).collect())
     }
