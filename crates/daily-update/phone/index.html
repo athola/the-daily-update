@@ -35,38 +35,49 @@ header {
 }
 .line { display: flex; align-items: center; gap: 12px; }
 h1 { font-size: 18px; margin: 0; flex: 1; white-space: nowrap; }
-h2 { font-size: 15px; margin: 0 0 8px; color: var(--quiet); font-weight: 600; }
 #age { font-size: 13px; color: var(--quiet); }
 #age.old { color: var(--bad); font-weight: 600; }
-.choices { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; margin-top: 8px; }
-button, .button {
+.controls { display: flex; gap: 8px; margin-top: 8px; }
+.choices { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
+button, .button, select {
   font: inherit; font-size: 15px; color: var(--ink); background: var(--card); text-decoration: none;
-  border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 0 14px;
+  border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 0 12px;
   display: inline-flex; align-items: center; white-space: nowrap;
 }
+/* Safari zooms in on a field with text below 16px */
+select { font-size: 16px; margin-left: auto; width: 88px; padding: 0 6px; }
 button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--page); }
-main { display: grid; gap: 20px; padding: 16px; max-width: 1100px; margin: auto; }
+main { padding: 0 16px 16px; max-width: 1100px; margin: auto; }
 ol { list-style: none; margin: 0; padding: 0; }
 #news li { border-bottom: 1px solid var(--line); }
-#news a, #news span.story { display: block; padding: 12px 0; color: inherit; text-decoration: none; }
+#news a, #news span.story { display: block; padding: 10px 0; color: inherit; text-decoration: none; }
 .title { font-weight: 600; overflow-wrap: anywhere; }
 .about { display: block; font-size: 14px; color: var(--quiet); margin-top: 2px; overflow-wrap: anywhere; }
 .rising { color: var(--accent); font-weight: 600; }
-aside { display: grid; gap: 20px; align-content: start; }
-section.box { background: var(--card); border-radius: 14px; padding: 14px 16px; }
-.big { font-size: 28px; font-weight: 600; }
-.alert, #problems { color: var(--bad); }
-#problems { font-size: 14px; margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
-#stocks li { display: grid; grid-template-columns: 1fr auto 72px; gap: 8px; padding: 5px 0; font-variant-numeric: tabular-nums; }
-#stocks li > * { text-align: right; } #stocks li > :first-child { text-align: left; }
+/* Weather and stocks in one line, which scrolls when it is too long */
+#facts {
+  display: flex; gap: 6px 20px; overflow-x: auto; scrollbar-width: none; white-space: nowrap;
+  padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 15px; font-variant-numeric: tabular-nums;
+}
+#facts b { font-weight: 600; }
+.alert, #problems { color: var(--bad); font-size: 14px; overflow-wrap: anywhere; }
+.alert { padding: 8px 0; }
+summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+#problems ul { margin: 0; padding: 0 0 10px 18px; }
 .up { color: var(--good); } .down { color: var(--bad); }
 [hidden] { display: none !important; }
-/* The open iPhone Duo is 669 wide upright and 951 on its side, the closed one 382 */
+/* The open iPhone Duo is 669 wide upright and 951 on its side, the closed one 382. Two equal
+   columns keep words out of its fold. */
 @media (min-width: 640px) {
-  main { grid-template-columns: minmax(0, 1fr) 236px; }
-  aside { position: sticky; top: 16px; max-height: calc(100dvh - 32px); overflow-y: auto; }
+  header { display: flex; gap: 16px; align-items: center; }
+  header .line { flex: 1; }
+  h1 { flex: none; }
+  .controls { margin: 0; }
+  select { width: auto; max-width: 200px; }
+  #facts { flex-wrap: wrap; }
+  #news { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; }
 }
-@media (min-width: 900px) { main { grid-template-columns: minmax(0, 1fr) 300px; } }
+@media (min-width: 640px) and (max-width: 899px) { h1 { display: none; } }
 </style>
 </head>
 <body>
@@ -75,16 +86,16 @@ section.box { background: var(--card); border-radius: 14px; padding: 14px 16px; 
     <h1>The Daily Update</h1><span id="age" role="status">Loading</span>
     <a class="button" id="terminal" href="terminal.html" hidden>Terminal</a>
   </div>
-  <div class="choices" id="views" role="group" aria-label="Order"></div>
-  <div class="choices" id="sources" role="group" aria-label="Source"></div>
+  <div class="controls">
+    <div class="choices" id="views" role="group" aria-label="Order"></div>
+    <select id="sources" aria-label="Source"></select>
+  </div>
 </header>
 <main>
+  <section id="facts" aria-label="Weather and stocks" hidden></section>
+  <div class="alert" id="alert" hidden></div>
+  <details id="problems" hidden><summary></summary><ul></ul></details>
   <section aria-label="News"><ol id="news"></ol></section>
-  <aside>
-    <section class="box" id="weather-box" hidden><h2>Weather</h2><div id="weather"></div></section>
-    <section class="box" id="stocks-box" hidden><h2>Stocks</h2><ol id="stocks"></ol></section>
-    <section class="box" id="problems-box" hidden><h2>Problems</h2><ul id="problems"></ul></section>
-  </aside>
 </main>
 <script>
 "use strict";
@@ -109,16 +120,26 @@ function age(since) {
 function counted(number, what) {
   return number === null ? "" : `${number} ${what}${number === 1 ? "" : "s"}`;
 }
-function choices(box, names, chosen, choose) {
-  const left = box.scrollLeft;
-  box.replaceChildren(...names.map(([name, value]) => {
+function viewButtons(names) {
+  const box = $("views"), left = box.scrollLeft;
+  box.replaceChildren(...names.map(name => {
     const button = make("button", "", name);
-    button.setAttribute("aria-pressed", value === chosen);
-    button.onclick = () => { choose(value); show(); scrollTo(0, 0); };
+    button.setAttribute("aria-pressed", name === view);
+    button.onclick = () => { view = name; show(); scrollTo(0, 0); };
     return button;
   }));
   box.scrollLeft = left;
 }
+function sourceMenu(names) {
+  // Replacing an open menu would close it
+  const menu = $("sources"), known = [...menu.options].slice(1).map(option => option.value);
+  if (known.join() !== names.join() || !menu.options.length) {
+    menu.replaceChildren(new Option("All", ""), ...names.map(name => new Option(name, name)));
+  }
+  menu.value = source ?? "";
+  menu.hidden = names.length < 2;
+}
+$("sources").onchange = event => { source = event.target.value || null; show(); scrollTo(0, 0); };
 function storyRow(story) {
   const row = make("li"), body = make(story.url ? "a" : "span", story.url ? "" : "story");
   if (story.url) { body.href = story.url; body.target = "_blank"; body.rel = "noopener noreferrer"; }
@@ -128,8 +149,8 @@ function storyRow(story) {
   ];
   const about = make("span", "about");
   if (story.rising) about.append(make("span", "rising", "Rising"), " · ");
-  about.append([story.source, age(story.published), ...counts].filter(Boolean).join(" · "));
-  body.append(make("span", "title", story.title), about, make("span", "about", story.why));
+  about.append([story.source, age(story.published), ...counts, story.why].filter(Boolean).join(" · "));
+  body.append(make("span", "title", story.title), about);
   row.append(body);
   return row;
 }
@@ -143,38 +164,43 @@ function show() {
   view = current.name;
   const sources = [...new Set(today.views.flatMap(v => v.stories.map(s => s.from)))].sort();
   if (!sources.includes(source)) source = null;
-  choices($("views"), today.views.map(v => [v.name, v.name]), view, name => view = name);
-  choices($("sources"), [["All sources", null], ...sources.map(s => [s, s])], source, name => source = name);
-  $("sources").hidden = sources.length < 2;
+  viewButtons(today.views.map(v => v.name));
+  sourceMenu(sources);
 
   const stories = current.stories.filter(s => source === null || s.from === source);
   $("news").replaceChildren(...stories.map(storyRow));
   if (!stories.length) $("news").append(make("li", "about", "No stories here right now."));
 
   const { weather, stocks, problems } = today;
-  $("weather-box").hidden = !weather;
+  const facts = [];
   if (weather) {
-    const degrees = weather.fahrenheit === null ? "" : Math.round(weather.fahrenheit) + "°F";
-    $("weather").replaceChildren(
-      make("div", "big", degrees),
-      make("div", "", [weather.condition, weather.place].filter(Boolean).join(" · ")),
-      make("div", "about", age(weather.fetched)));
-    if (weather.alert) $("weather").append(make("div", "alert", "⚠ " + weather.alert));
-    if (weather.alerts_unknown) $("weather").append(make("div", "alert", "Alerts could not be checked"));
+    const fact = make("span"), degrees = weather.fahrenheit;
+    fact.append(make("b", "", degrees === null ? "" : Math.round(degrees) + "°F "));
+    fact.append([weather.condition, weather.place].filter(Boolean).join(", "));
+    if (Date.now() - weather.fetched > OLD) fact.append(" (" + age(weather.fetched) + ")");
+    facts.push(fact);
   }
-  $("stocks-box").hidden = !stocks.length;
-  $("stocks").replaceChildren(...stocks.map(stock => {
-    const row = make("li"), change = stock.change_percent;
-    const sign = change > 0 ? "+" : "";
-    row.append(
-      make("span", "", stock.symbol),
-      make("span", "", stock.price === null ? "–" : stock.price.toFixed(2)),
-      make("span", change < 0 ? "down" : "up", change === null ? "–" : sign + change.toFixed(2) + "%"));
-    if (stock.name) row.title = stock.name;
-    return row;
-  }));
-  $("problems-box").hidden = !problems.length;
-  $("problems").replaceChildren(...problems.map(problem => make("li", "", problem)));
+  for (const { symbol, name, price, change_percent: change } of stocks) {
+    const fact = make("span");
+    fact.append(make("b", "", symbol), ` ${price === null ? "–" : price.toFixed(2)} `);
+    if (change !== null) {
+      fact.append(make("span", change < 0 ? "down" : "up", (change > 0 ? "+" : "") + change.toFixed(2) + "%"));
+    }
+    if (name) fact.title = name;
+    facts.push(fact);
+  }
+  $("facts").hidden = !facts.length;
+  $("facts").replaceChildren(...facts);
+
+  const alert = weather?.alert ? "⚠ " + weather.alert
+    : weather?.alerts_unknown ? "Weather alerts could not be checked" : "";
+  $("alert").hidden = !alert;
+  $("alert").textContent = alert;
+
+  const [summary, list] = $("problems").children;
+  $("problems").hidden = !problems.length;
+  summary.textContent = "⚠ " + counted(problems.length, "problem");
+  list.replaceChildren(...problems.map(problem => make("li", "", problem)));
 }
 async function load() {
   try {

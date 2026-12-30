@@ -7,8 +7,7 @@
 const KEY = "daily-update-address";
 const HOUR = 3600 * 1000;
 // How many stories fit
-const ROWS = { small: 1, medium: 2, large: 5, extraLarge: 5, extraLargePortrait: 9 };
-
+const ROWS = { small: 1, medium: 2, large: 5, extraLarge: 10, extraLargePortrait: 9 };
 const color = (light, dark) => Color.dynamic(new Color(light), new Color(dark));
 const GROUND = color("#ffffff", "#14191b");
 const INK = color("#14201f", "#e8eeee");
@@ -74,7 +73,7 @@ function paceBar(parent, pace, height) {
   fill.backgroundColor = ACCENT;
 }
 
-function addStory(parent, story, { height, lines, about }) {
+function addStory(parent, story, { height, lines }) {
   const row = parent.addStack();
   row.centerAlignContent();
   if (story.url) row.url = story.url;
@@ -83,11 +82,9 @@ function addStory(parent, story, { height, lines, about }) {
   const words = row.addStack();
   words.layoutVertically();
   text(words, story.title, Font.semiboldSystemFont(13), INK, lines);
-  if (about) {
-    words.addSpacer(2);
-    const line = `${story.rising ? "↑ " : ""}${story.source} · ${age(story.published)}`;
-    text(words, line, Font.systemFont(11), story.rising ? ACCENT : GRAY);
-  }
+  words.addSpacer(2);
+  const about = `${story.rising ? "↑ " : ""}${story.source} · ${age(story.published)}`;
+  text(words, about, Font.systemFont(11), story.rising ? ACCENT : GRAY);
   row.addSpacer();
 }
 
@@ -115,13 +112,15 @@ function homeScreen(widget, family, name, stories, today) {
   const small = family === "small";
   const shown = stories.slice(0, ROWS[family]);
   if (small && shown[0]?.url) widget.url = shown[0].url;
-  for (const story of shown) {
+  const columns = family === "extraLarge" ? 2 : 1;
+  for (let first = 0; first < shown.length; first += columns) {
     widget.addSpacer();
-    addStory(widget, story, {
-      height: small ? 96 : 44,
-      lines: small ? 5 : 2,
-      about: true,
-    });
+    const line = columns > 1 ? widget.addStack() : widget;
+    for (const [index, story] of shown.slice(first, first + columns).entries()) {
+      if (index) line.addSpacer(20);
+      // Stories end in a spacer, so two in a line share its width equally
+      addStory(line, story, { height: small ? 96 : 44, lines: small ? 5 : 2 });
+    }
   }
   if (!shown.length) {
     widget.addSpacer();
