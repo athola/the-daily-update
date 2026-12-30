@@ -3,6 +3,7 @@
 //! These are plain files, so whatever serves them needs no access to the app or its keys.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -76,19 +77,52 @@ struct Stock {
 
 /// Write the page and its data into a folder, creating it if needed
 pub fn write(app: &mut App, folder: &Path) -> Result<()> {
-    fs::create_dir_all(folder).with_context(|| format!("Failed to create {folder:?}"))?;
+    create_private_folder(folder).with_context(|| format!("Failed to create {folder:?}"))?;
     let today = serde_json::to_vec(&today(app))?;
     for (name, content) in FILES.into_iter().chain([("today.json", today.as_slice())]) {
         // Replaced in one step, so a phone never reads half a file
         let unfinished = folder.join(format!("{name}.new"));
-        fs::write(&unfinished, content)
+        write_private(&unfinished, content)
             .and_then(|()| fs::rename(&unfinished, folder.join(name)))
             .with_context(|| format!("Failed to write {name} into {folder:?}"))?;
     }
     Ok(())
 }
 
+/// Other users of this computer have no business with the reader's interests and stocks. A
+/// folder that exists keeps its rights, since the reader may share it on purpose.
+fn create_private_folder(folder: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(folder)
+}
+
+fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
+    // A leftover file could have wider permissions
+    let _ = fs::remove_file(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(content)
+}
+
+/// The words of a program that the reader added can hold anything, so they stay in the log
+fn hide_output_of_programs(app: &mut App) {
+    for connector in &app.config.connectors {
+        if !matches!(connector.kind.as_str(), "command" | "mcp") {
+            continue;
+        }
+        if let Some(error) = app.errors.connectors.get_mut(connector.name()) {
+            *error = "failed, see daily-update.log".to_string();
+        }
+    }
+}
+
 fn today(app: &mut App) -> Today {
+    hide_output_of_programs(app);
     let first = app.view;
     let mut views = Vec::new();
     loop {
@@ -257,6 +291,36 @@ mod tests {
         assert_eq!(story(&ranked).pace, None);
         ranked.pace = Some(3.5);
         assert_eq!(story(&ranked).pace, Some(3.5));
+    }
+
+    #[test]
+    fn what_programs_print_is_not_published() {
+        let connectors = "[[connectors]]\ntype = 'command'\nname = 'notes'\ncommand = 'x'
+            [[connectors]]\ntype = 'mcp'\nname = 'tracker'\nurl = 'https://a.example'\ntool = 'x'
+            [[connectors]]\ntype = 'hackernews'";
+        let mut app = app(connectors, |_, _| ());
+        for name in ["notes", "tracker", "hackernews"] {
+            app.errors.connectors.insert(name.into(), "words".into());
+        }
+        let hidden = "failed, see daily-update.log";
+        let expected = [
+            "hackernews: words".to_string(),
+            format!("notes: {hidden}"),
+            format!("tracker: {hidden}"),
+        ];
+        assert_eq!(today(&mut app).problems, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_owner_can_read_the_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("daily-phone-{}", std::process::id()));
+        write(&mut app("", |_, _| ()), &folder).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let modes = (mode(&folder), mode(&folder.join("today.json")));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(modes, (0o700, 0o600));
     }
 
     #[test]
