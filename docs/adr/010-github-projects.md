@@ -29,6 +29,9 @@ the formula of [ADR 009](009-feed-ranking.md), keeps no places for discovery, an
 project under the news. The projects do not change the other views, whose topics the reader
 sets.
 
+Of issues #10 and #11, two requests are not built: editing the filters in the app, and a
+window for each site (see [ADR 008](008-story-connectors.md)).
+
 ### Alternatives considered
 - **A token, to read private repositories**: the app would hold a secret that can do more
   than it needs. Listing words covers the same projects.

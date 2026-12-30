@@ -4,7 +4,7 @@
 Accepted
 
 ## Context
-Several connectors bring over a hundred stories, and the reader sees about twenty. The order
+The default connectors bring up to 85 stories, and the reader sees about twenty. The order
 should follow the reader's interests and what is taking off, as on Reddit, but the reader
 should decide how much each counts and be able to see why a story is where it is.
 
@@ -17,7 +17,8 @@ Each part lies between 0 and 1, except the connector's `weight`.
 
 - **freshness** halves every `half_life_hours`.
 - **interest** starts at 0.5. The topics that match raise or lower it with their summed
-  weights, and each further one counts less.
+  weights, and each further one counts less. Topics and muted words are looked for in the
+  headline, the tags and the name of the source, so that a reader can favour or mute a site.
 - **popularity** compares a story's pace (points plus half its comments, per hour of
   attention) with the median pace at the same connector. 50 points are few on Hacker News
   and many on Lobsters.
@@ -40,8 +41,9 @@ stories already, and pace should not do so again.
 The list is then filled place by place. A story counts less the more it repeats the
 headlines and connectors above it (`diversity`), and some places are kept for popular
 stories that match no topic (`explore`). A story at three times the usual pace is marked as
-rising until it is a day old. The Rising view ignores interests, and Latest ignores
-everything but time.
+rising until it is a day old. The Rising view ignores interests, and Latest orders
+by time alone. Every view hides muted stories and shows copies once, and does so before it is
+limited to one connector.
 
 The ranking crate has no clock, network or database, so the same stories always give the
 same order.

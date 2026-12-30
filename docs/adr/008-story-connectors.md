@@ -9,7 +9,8 @@ that this project cannot know about, without waiting for a release.
 
 ## Decision
 A source of stories is a `Connector`: one method, `fetch`, that returns a list of `Story`
-values. `REGISTRY` in the connectors crate maps the `type` of a `[[connectors]]` entry to
+values. A problem to show can come with them, such as "9 of 10 stories missing", because a
+short list looks complete by itself. `REGISTRY` in the connectors crate maps the `type` of a `[[connectors]]` entry to
 the function that builds it. The number of connectors is only known once the config file
 is read, so they are trait objects, unlike the weather and stock clients.
 
@@ -24,16 +25,27 @@ There are two ways to add a source:
 Rules that keep connectors apart:
 
 - They run at the same time, each with a 45 second deadline, and report errors under their
-  own name. One that fails keeps its previous stories.
+  own name. One that fails keeps its previous stories, and those are not deleted for being
+  old until a week after they were fetched.
 - Stories are stored under the connector's name, so two enabled entries need different
-  names.
+  names. An entry with a mistake is reported in the news panel without its values.
 - Error messages never show addresses, headers or `env` values, which can hold a token.
-  Those options can refer to environment variables as `${NAME}`.
+  Those options can refer to environment variables as `${NAME}`. From addresses that the
+  reader chose, only the status of an error page is shown, as many servers repeat the
+  requested address in the page.
+- The last line that a program writes to its error output is shown and logged. It is often
+  the only explanation, such as "token expired", so a program must keep secrets out of it.
 - Programs are started without a shell, do not receive this app's API keys, and are killed
-  with everything they started when the fetch ends or the app exits. An MCP server first
+  with everything in their process group when the fetch ends or the app exits. A program that
+  starts another in a session of its own, as `setsid` does, has to stop it by itself. An MCP server first
   gets two seconds to end by itself. The app starts MCP servers itself instead of through
   the client library, which cannot stop them while the app is quitting.
 - The size of an answer and the number of tags of a story are limited.
+
+Issues #10 and #11 asked for a window for each site with its top 10. There is one list
+instead: a terminal has room for few windows, a story on two sites would appear twice, and
+interests could not order stories across sites. `c` shows one site at a time, with up to 50
+stories. Filters are changed in the config file; editing them in the app is not built.
 
 ### Alternatives considered
 - **A list of RSS addresses only**: simple, but RSS carries no points or comments, which
