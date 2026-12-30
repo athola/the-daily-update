@@ -6,7 +6,7 @@ Accepted
 ## Context
 The application needs shared database access from both the synchronous main TUI loop
 and asynchronous background fetch tasks. Async SQLite wrappers exist but add complexity
-and an extra dependency. rusqlite is mature, well-documented, and synchronous.
+and an extra dependency. `rusqlite` is synchronous.
 
 ## Decision
 Use `rusqlite::Connection` wrapped in `Arc<std::sync::Mutex<...>>` as the shared

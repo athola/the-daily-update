@@ -6,8 +6,7 @@
 
 A terminal-based daily news aggregator that displays stories from the
 sources you choose, ordered by your interests and their popularity,
-alongside weather and stock market data. Built with Rust using a
-Cargo workspace of 9 crates for modular compilation.
+alongside weather and stock market data.
 
 ## Features
 
@@ -19,14 +18,14 @@ Cargo workspace of 9 crates for modular compilation.
 - **A feed ordered for you** by topics you choose and by how fast stories
   take off, with a line that says why the selected one is there
 - **Stock watchlist** with configurable default symbols and a modal
-  browser for adding/removing tickers; companies named in NewsAPI headlines are
-  added automatically unless you removed them
+  browser for adding/removing tickers; companies named in NewsAPI headlines are added
+  automatically unless you removed them
 - **Weather widget** (collapsible) for your default location, with
   temperature, conditions, and the most severe active NWS alert for US
   locations; expanded, it also shows the weather in the selected
   NewsAPI headline's city when it names one
-- **Offline capable** shows cached data when network unavailable
-- **Graceful degradation** each panel handles errors independently
+- **Works offline** with the data saved before
+- **Separate errors**: a source that fails does not affect the others
 
 ## Installation
 
@@ -105,9 +104,9 @@ that is not TOML, stops the app with the number of the line. If the setup wizard
 file with comments or unknown settings, the old one is kept beside it as `config.toml.bak`.
 
 Keys you type into the setup prompt are saved in this file, as `news_api_key`,
-`weather_api_key` and `tiingo_api_key` under `[apis]`. Environment variables come first. On Linux and macOS
-only you can read it. Keys from environment variables are never written to disk. `theme` is
-reserved and has no effect yet.
+`weather_api_key` and `tiingo_api_key` under `[apis]`. Environment variables come first. On
+Linux and macOS only you can read it. Keys from environment variables are never written to
+disk. `theme` is reserved and has no effect yet.
 
 Cached data is stored in `~/.local/share/daily-update/data.db` (on Linux;
 other platforms use their standard data directory). Problems are logged beside it
@@ -162,9 +161,8 @@ Lobsters gives at most 25 stories. The panel shows the best 50 of all sources. A
 of `name`, stories saved under the old one are no longer shown.
 
 `newsapi` takes a `country` (default `us`). `feed` takes `headers`, and so does `mcp` with a
-`url`. In web addresses,
-`headers` and `env`, `${NAME}` is replaced by that environment variable, so tokens can stay
-out of the file.
+`url`. In web addresses, `headers` and `env`, `${NAME}` is replaced by that environment
+variable, so tokens can stay out of the file.
 
 `command` and `mcp` entries run programs with your own rights, so add only ones you trust.
 The last line that such a program writes to its error output can be shown and logged, so it
@@ -172,9 +170,9 @@ should not contain secrets.
 
 JSON can be a list of stories or an object that holds one, and JSON lines work too. Common
 names such as `title`, `url`, `score` or `points`, `comments` and `published_at` are found
-by themselves. An object that is not in a list counts as a story if it has a link or an `id`.
-For other names, `feed`, `command` and `mcp` entries can say where they are. A path that starts with a slash is a
-[JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901):
+by themselves. An object that is not in a list counts as a story if it has a link or an
+`id`. For other names, `feed`, `command` and `mcp` entries can say where they are. A path
+that starts with a slash is a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901):
 
 ```toml
 [[connectors]]
@@ -230,9 +228,9 @@ old-experiment = []             # leave this one out
 This adds a view, reached with `m`, of only the stories that fit your projects. The line under
 the news says which one. The app looks at your ten most recently changed public repositories,
 without forks and archived ones, and searches the news for each one's main language and topics.
-Languages with everyday names, such as Go or C, count only as a story's tag, although "golang"
-in a headline counts for Go. Topics are set on
-the repository's GitHub page, under "About".
+Languages with everyday names, such as Go or C, count only as a story's tag, although
+"golang" in a headline counts for Go. Topics are set on the repository's GitHub page, under
+"About".
 
 Words under `[github.projects]` replace GitHub's. They also work for private repositories, and
 without `user`. No GitHub token is needed.
@@ -321,12 +319,9 @@ the-daily-update/
 └── docs/adr/           # Architecture Decision Records
 ```
 
-Each crate compiles independently, reducing rebuild times during
-development.
-
 ### Architecture Decision Records
 
-Design rationale is documented in `docs/adr/`:
+The reasons for the design are in `docs/adr/`:
 
 | ADR | Decision |
 |-----|----------|

@@ -10,9 +10,10 @@ that this project cannot know about, without waiting for a release.
 ## Decision
 A source of stories is a `Connector`: one method, `fetch`, that returns a list of `Story`
 values. A problem to show can come with them, such as "9 of 10 stories missing", because a
-short list looks complete by itself. `REGISTRY` in the connectors crate maps the `type` of a `[[connectors]]` entry to
-the function that builds it. The number of connectors is only known once the config file
-is read, so they are trait objects, unlike the weather and stock clients.
+short list looks complete by itself. `REGISTRY` in the connectors crate maps the `type` of
+a `[[connectors]]` entry to the function that builds it. The number of connectors is only
+known once the config file is read, so they are trait objects, unlike the weather and
+stock clients.
 
 There are two ways to add a source:
 
@@ -36,10 +37,10 @@ Rules that keep connectors apart:
 - The last line that a program writes to its error output is shown and logged. It is often
   the only explanation, such as "token expired", so a program must keep secrets out of it.
 - Programs are started without a shell, do not receive this app's API keys, and are killed
-  with everything in their process group when the fetch ends or the app exits. A program that
-  starts another in a session of its own, as `setsid` does, has to stop it by itself. An MCP server first
-  gets two seconds to end by itself. The app starts MCP servers itself instead of through
-  the client library, which cannot stop them while the app is quitting.
+  with everything in their process group when the fetch ends or the app exits. A program
+  that starts another in a session of its own, as `setsid` does, has to stop it by itself.
+  An MCP server first gets two seconds to end by itself. The app starts MCP servers itself
+  instead of through the client library, which cannot stop them while the app is quitting.
 - The size of an answer and the number of tags of a story are limited.
 
 Issues #10 and #11 asked for a window for each site with its top 10. There is one list

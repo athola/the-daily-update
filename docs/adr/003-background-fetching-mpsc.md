@@ -23,6 +23,3 @@ calls `try_recv` on each tick to process any available messages without blocking
 ### Negative
 - Adds indirection; data flows through a channel rather than being returned directly
 - Error handling is deferred to the receiver side, making the control flow less obvious
-
-### Neutral
-- The mpsc pattern is idiomatic Tokio and well-understood by Rust async developers
