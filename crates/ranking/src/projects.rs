@@ -72,6 +72,10 @@ impl Projects {
         self.all = chosen.chain(found).collect();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.all.iter().all(|(_, words)| words.is_empty())
+    }
+
     /// The projects a story concerns, given all its copies, each with the words that say so
     pub fn in_story(&self, copies: &[&NewsItem]) -> Vec<String> {
         let texts: Vec<Text> = copies.iter().map(|i| Text::without_source(i)).collect();

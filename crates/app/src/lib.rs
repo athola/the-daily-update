@@ -329,7 +329,9 @@ impl App {
                 }
                 FetchSource::Projects => self.errors.projects = Some(message),
                 FetchSource::Weather => self.errors.weather = Some(message),
-                FetchSource::Stocks => self.errors.stocks = Some(message),
+                FetchSource::Stocks | FetchSource::AddedStocks => {
+                    self.errors.stocks = Some(message);
+                }
             },
             FetchUpdate::Complete => {
                 self.fetching = false;
@@ -495,7 +497,7 @@ impl App {
             })
             .cloned()
             .collect();
-        self.news = rank(&shown, &self.profile, self.view, MAX_NEWS_ITEMS, now);
+        self.news = rank(&shown, &self.profile, self.view, None, MAX_NEWS_ITEMS, now);
     }
 
     /// Order the stories again after some arrived. The selection stays on its story, so
@@ -880,7 +882,7 @@ mod tests {
         let db = Database::in_memory().unwrap();
         db.store_news(&news(&["Cached"])).unwrap();
         db.add_to_watchlist("AAPL").unwrap();
-        db.upsert_stock(&create_test_stock_data("AAPL")).unwrap();
+        db.upsert_stocks(&[create_test_stock_data("AAPL")]).unwrap();
 
         let app = app_with_db(db);
 

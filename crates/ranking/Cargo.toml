@@ -13,3 +13,4 @@ data = { workspace = true }
 
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }
+toml = { workspace = true }

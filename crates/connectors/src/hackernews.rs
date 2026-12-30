@@ -1,6 +1,8 @@
 //! Hacker News, through its official API: <https://github.com/HackerNews/API>
 
-use api::http::{fetch_json, http_client, HttpError};
+use std::time::Duration;
+
+use api::http::{fetch_json, HttpError};
 use chrono::DateTime;
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
@@ -9,7 +11,7 @@ use reqwest::Client;
 use serde::Deserialize;
 
 use crate::options::{read, settings};
-use crate::{Connector, ConnectorError, Context};
+use crate::{Connector, ConnectorError, Context, Fetched};
 
 const API: &str = "https://hacker-news.firebaseio.com/v0";
 const LISTS: [&str; 6] = ["top", "new", "best", "ask", "show", "job"];
@@ -17,6 +19,9 @@ const SITE: &str = "https://news.ycombinator.com";
 
 /// Each story is a request of its own
 const CONCURRENT_REQUESTS: usize = 10;
+
+/// A few stories that never arrive must not cost the others
+const STORY_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +64,7 @@ pub(crate) fn build(
         return Err(settings("`list` must be top, new, best, ask, show or job"));
     }
     Ok(Box::new(HackerNews {
-        client: http_client()?,
+        client: context.client.clone(),
         api: API.to_string(),
         list,
         limit: context.limit,
@@ -67,40 +72,53 @@ pub(crate) fn build(
 }
 
 impl HackerNews {
-    async fn fetch_stories(&self) -> Result<Vec<Story>, ConnectorError> {
+    async fn fetch_stories(&self) -> Result<Fetched, ConnectorError> {
         let list = format!("{}/{}stories.json", self.api, self.list);
-        let ids: Vec<u64> = fetch_json(self.client.get(list)).await?;
+        let mut ids: Vec<u64> = fetch_json(self.client.get(list)).await?;
+        ids.truncate(self.limit);
+        let asked = ids.len();
 
         // `buffered` keeps the order of the list
         let items: Vec<Result<Option<Item>, HttpError>> = stream::iter(ids)
-            .take(self.limit)
-            .map(|id| fetch_json(self.client.get(format!("{}/item/{id}.json", self.api))))
+            .map(|id| {
+                let request = self.client.get(format!("{}/item/{id}.json", self.api));
+                fetch_json(request.timeout(STORY_TIMEOUT))
+            })
             .buffered(CONCURRENT_REQUESTS)
             .collect()
             .await;
 
         let mut stories = Vec::new();
-        let mut error = None;
+        let mut errors = Vec::new();
         for item in items {
             match item {
+                // A deleted story is null
                 Ok(item) => stories.extend(item.and_then(to_story)),
-                Err(e) => error = Some(e),
+                Err(e) => errors.push(e),
             }
         }
-        if stories.is_empty() {
+        let missing = errors.len();
+        let problem = errors
+            .pop()
+            .map(|error| format!("{missing} of {asked} stories missing: {error}"));
+        match problem {
+            // The list from the last fetch is better than a few stories
+            Some(problem) if missing * 2 > asked => Err(ConnectorError::Failed(problem)),
             // The API sometimes answers with an empty list
-            let empty = || ConnectorError::Content("No stories returned".to_string());
-            return Err(error.map_or_else(empty, ConnectorError::from));
+            None if stories.is_empty() => {
+                Err(ConnectorError::Content("No stories returned".to_string()))
+            }
+            problem => Ok(Fetched {
+                stories,
+                problem,
+                notes: Vec::new(),
+            }),
         }
-        if let Some(error) = error {
-            log::warn!("Some Hacker News stories were left out: {error}");
-        }
-        Ok(stories)
     }
 }
 
 impl Connector for HackerNews {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
         self.fetch_stories().boxed()
     }
 }
@@ -129,7 +147,7 @@ fn to_story(item: Item) -> Option<Story> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::test_server::{serve_each, test_client};
+    use api::test_server::{serve_by_path, serve_each, test_client};
 
     fn hacker_news(api: String, limit: usize) -> HackerNews {
         HackerNews {
@@ -153,7 +171,7 @@ mod tests {
                     "type": "story", "url": "http://www.getdropbox.com/u/2/screencast.html"}"#,
             ),
         ]);
-        let stories = hacker_news(api, 1).fetch().await.unwrap();
+        let stories = hacker_news(api, 1).fetch().await.unwrap().stories;
         assert_eq!(
             stories,
             [Story {
@@ -175,21 +193,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_story_is_left_out() {
+    async fn a_deleted_story_is_left_out_and_a_missing_one_is_reported() {
         let story = r#"{"id": 1, "title": "Ask HN: Why?", "time": 1175714200}"#;
-        for other in ["null", r#"{"id": 2, "title": "x", "dead": true}"#, "oops"] {
+        for (status, other, problem) in [
+            ("200 OK", "null", None),
+            ("200 OK", r#"{"id": 2, "title": "x", "dead": true}"#, None),
+            (
+                "503 Service Unavailable",
+                "",
+                Some("1 of 2 stories missing: HTTP 503 Service Unavailable"),
+            ),
+        ] {
             let (api, _requests) = serve_each(&[
                 ("200 OK", "", "[1, 2]"),
                 ("200 OK", "", story),
-                ("200 OK", "", other),
+                (status, "", other),
             ]);
-            let stories = hacker_news(api, 30).fetch().await.unwrap();
-            assert_eq!(stories.len(), 1, "{other}");
+            let fetched = hacker_news(api, 30).fetch().await.unwrap();
+            assert_eq!(fetched.problem.as_deref(), problem);
+            assert_eq!(fetched.stories.len(), 1, "{other}");
             assert_eq!(
-                stories[0].url.as_deref(),
+                fetched.stories[0].url.as_deref(),
                 Some("https://news.ycombinator.com/item?id=1")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_list_with_most_stories_missing_is_an_error() {
+        let story = r#"{"id": 1, "title": "Story"}"#;
+        let (api, _requests) = serve_each(&[
+            ("200 OK", "", "[1, 2, 3]"),
+            ("200 OK", "", story),
+            ("503 Service Unavailable", "", ""),
+            ("503 Service Unavailable", "", ""),
+        ]);
+        let error = hacker_news(api, 30).fetch().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "2 of 3 stories missing: HTTP 503 Service Unavailable"
+        );
+    }
+
+    /// The first story is the last to arrive
+    #[tokio::test]
+    async fn stories_keep_the_order_of_the_list() {
+        let stories = [
+            r#"{"id": 1, "title": "One"}"#,
+            r#"{"id": 2, "title": "Two"}"#,
+        ];
+        let api = serve_by_path(&[
+            ("/topstories.json", "[1, 2]", Duration::ZERO),
+            ("/item/1.json", stories[0], Duration::from_millis(200)),
+            ("/item/2.json", stories[1], Duration::ZERO),
+        ]);
+        let fetched = hacker_news(api, 30).fetch().await.unwrap();
+        let headlines: Vec<_> = fetched.stories.iter().map(|s| &s.headline).collect();
+        assert_eq!(headlines, ["One", "Two"]);
     }
 
     #[tokio::test]
@@ -200,6 +260,6 @@ mod tests {
 
         let (api, _requests) = serve_each(&[("200 OK", "", "[1]"), ("500 Oops", "", "broken")]);
         let error = hacker_news(api, 30).fetch().await.unwrap_err();
-        assert!(error.to_string().starts_with("HTTP 500"), "{error}");
+        assert!(error.to_string().contains("HTTP 500"), "{error}");
     }
 }

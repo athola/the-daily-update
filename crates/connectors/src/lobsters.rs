@@ -1,6 +1,6 @@
 //! Lobsters, through the JSON form of its pages
 
-use api::http::{fetch_json, http_client};
+use api::http::fetch_json;
 use chrono::DateTime;
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
@@ -8,22 +8,18 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 
 use crate::options::{read, settings};
-use crate::{Connector, ConnectorError, Context};
+use crate::{Connector, ConnectorError, Context, Fetched};
 
 const SITE: &str = "https://lobste.rs";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
-    #[serde(default = "hottest")]
-    list: String,
+    /// "hottest" if neither this nor `tags` is set
+    list: Option<String>,
     /// Take the stories with any of these tags instead of a list
     #[serde(default)]
     tags: Vec<String>,
-}
-
-fn hottest() -> String {
-    "hottest".to_string()
 }
 
 struct Lobsters {
@@ -52,7 +48,7 @@ pub(crate) fn build(
     context: &Context,
 ) -> Result<Box<dyn Connector>, ConnectorError> {
     Ok(Box::new(Lobsters {
-        client: http_client()?,
+        client: context.client.clone(),
         page: page(SITE, &read(options)?)?,
         limit: context.limit,
     }))
@@ -65,49 +61,53 @@ fn page(site: &str, options: &Options) -> Result<Url, ConnectorError> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_+.".contains(c))
     };
-    let path = if !options.tags.is_empty() {
-        if !options.tags.iter().all(valid) {
-            return Err(settings("`tags` must be names such as \"rust\""));
-        }
-        format!("t/{}", options.tags.join(","))
-    } else if ["hottest", "newest"].contains(&options.list.as_str()) {
-        options.list.clone()
-    } else {
-        return Err(settings("`list` must be hottest or newest"));
+    let path = match (options.list.as_deref(), options.tags.as_slice()) {
+        (list, []) => match list.unwrap_or("hottest") {
+            list @ ("hottest" | "newest") => list.to_string(),
+            _ => return Err(settings("`list` must be hottest or newest")),
+        },
+        (None, tags) if tags.iter().all(valid) => format!("t/{}", tags.join(",")),
+        (None, _) => return Err(settings("`tags` must be names such as \"rust\"")),
+        (Some(_), _) => return Err(settings("set either `list` or `tags`")),
     };
     Url::parse(&format!("{site}/{path}.json")).map_err(|e| settings(e.to_string()))
 }
 
 impl Connector for Lobsters {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
         async {
             let posts: Vec<Post> = fetch_json(self.client.get(self.page.clone())).await?;
             if posts.is_empty() {
                 return Err(ConnectorError::Content("No stories returned".to_string()));
             }
-            Ok(posts.into_iter().take(self.limit).map(to_story).collect())
+            let stories = posts.into_iter().filter_map(to_story);
+            Ok(stories.take(self.limit).collect::<Vec<_>>().into())
         }
         .boxed()
     }
 }
 
-fn to_story(post: Post) -> Story {
-    Story {
+fn to_story(post: Post) -> Option<Story> {
+    let headline = clean_text(&post.title);
+    if headline.is_empty() {
+        return None;
+    }
+    Some(Story {
         id: post.short_id,
-        headline: clean_text(&post.title),
+        headline,
         source: Some("Lobsters".to_string()),
         url: post
             .url
             .filter(|url| !url.is_empty())
             .or(Some(post.comments_url)),
-        tags: post.tags.iter().map(|tag| clean_text(tag)).collect(),
+        tags: post.tags,
         score: Some(u32::try_from(post.score.max(0)).unwrap_or(u32::MAX)),
         comments: Some(post.comment_count),
         published_at: DateTime::parse_from_rfc3339(&post.created_at)
             .ok()
             .map(|date| date.to_utc()),
         ..Story::default()
-    }
+    })
 }
 
 #[cfg(test)]
@@ -124,6 +124,8 @@ mod tests {
                  "title": "Portable binaries", "url": "https://example.com/a", "score": 27,
                  "flags": 0, "comment_count": 4, "submitter_user": "someone",
                  "tags": ["rust", "linux"], "comments_url": "https://lobste.rs/s/pcfvnq/a"},
+                {"short_id": "blank", "created_at": "", "title": " ", "url": "", "score": 1,
+                 "comment_count": 0, "comments_url": "https://lobste.rs/s/blank"},
                 {"short_id": "b", "created_at": "2026-12-27T21:42:03.404-06:00",
                  "title": "What are you doing?", "url": null, "score": -2, "comment_count": 0,
                  "tags": ["ask"], "comments_url": "https://lobste.rs/s/b/what"},
@@ -136,7 +138,7 @@ mod tests {
             page: page(&site, &options).unwrap(),
             limit: 2,
         };
-        let stories = connector.fetch().await.unwrap();
+        let stories = connector.fetch().await.unwrap().stories;
         assert_eq!(stories.len(), 2);
         assert_eq!(stories[0].id, "pcfvnq");
         assert_eq!(stories[0].tags, ["rust", "linux"]);
@@ -163,6 +165,7 @@ mod tests {
             ),
             ("list = 'top'", None),
             ("tags = ['../login']", None),
+            ("list = 'newest'\ntags = ['rust']", None),
         ] {
             let options = read(options.parse().unwrap()).unwrap();
             let page = page(SITE, &options).ok();

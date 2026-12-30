@@ -35,7 +35,7 @@ fn config(topics: &[(&str, f64)]) -> Config {
 }
 
 fn ranked(items: &[NewsItem], config: &Config, view: View) -> Vec<Ranked> {
-    rank(items, &Profile::new(config), view, 50, now())
+    rank(items, &Profile::new(config), view, None, 50, now())
 }
 
 fn headlines(ranked: &[Ranked]) -> Vec<&str> {
@@ -69,8 +69,7 @@ fn a_few_early_votes_do_not_beat_a_proven_story() {
     let result = ranked(&items, &config(&[]), View::Rising);
     assert_eq!(headlines(&result)[0], "proven");
     assert!(result[0].rising);
-    let new = result.iter().find(|r| r.item.headline == "just posted");
-    let pace = new.unwrap().pace.unwrap();
+    let pace = find(&result, "just posted").pace.unwrap();
     assert!((0.9..1.5).contains(&pace), "{pace}");
 }
 
@@ -97,25 +96,25 @@ fn a_usual_story_has_the_usual_pace_at_any_age() {
 fn what_happened_lately_counts_more_than_the_total() {
     let mut items = usual("site", 10, 100);
     items.push(story("site", "seen once", 10, Some(200)));
-    let earlier = |engagement| {
+    let earlier = |score| {
         Some(Snapshot {
             at: now() - Duration::hours(3),
-            engagement,
+            score: Some(score),
+            comments: None,
         })
     };
     items.push(NewsItem {
-        earlier: earlier(20.0),
+        earlier: earlier(20),
         ..story("site", "taking off", 10, Some(200))
     });
     items.push(NewsItem {
-        earlier: earlier(200.0),
+        earlier: earlier(200),
         ..story("site", "stalled", 10, Some(200))
     });
     let result = ranked(&items, &config(&[]), View::Rising);
     assert_eq!(headlines(&result)[..2], ["taking off", "seen once"]);
     // Twice the usual total is worth no more than the usual pace once it stops growing
-    let stalled = result.iter().find(|r| r.item.headline == "stalled");
-    let pace = stalled.unwrap().pace.unwrap();
+    let pace = find(&result, "stalled").pace.unwrap();
     assert!((0.9..1.1).contains(&pace), "{pace}");
 }
 
@@ -125,9 +124,8 @@ fn an_old_hit_is_popular_but_no_longer_rising() {
     items.push(story("site", "today", 20, Some(1500)));
     items.push(story("site", "two days ago", 48, Some(1500)));
     let result = ranked(&items, &config(&[]), View::Latest);
-    let find = |headline: &str| result.iter().find(|r| r.item.headline == headline).unwrap();
-    assert!(find("today").rising);
-    let old = find("two days ago");
+    assert!(find(&result, "today").rising);
+    let old = find(&result, "two days ago");
     assert!(!old.rising && old.pace.unwrap() > 3.0, "{:?}", old.pace);
 }
 
@@ -232,20 +230,31 @@ fn a_few_stories_do_not_show_what_is_usual() {
 fn a_connector_can_count_more_or_less() {
     let items = [story("a", "one", 1, None), story("b", "two", 1, None)];
     let mut config = config(&[]);
-    for (weight, first) in [(3.0, "two"), (0.1, "one"), (f64::NAN, "one"), (-1.0, "one")] {
-        let mut b = ConnectorConfig::new("b");
-        b.weight = weight;
-        config.connectors = vec![b];
+    for (weight, first) in [
+        ("3.0", "two"),
+        ("0.1", "one"),
+        ("nan", "one"),
+        ("-1.0", "one"),
+    ] {
+        config.connectors = connectors(&[("b", weight)]);
         assert_eq!(for_you(&items, &config)[0], first, "{weight}");
     }
 
-    // Only the entry in use counts
-    let mut b = ConnectorConfig::new("b");
-    b.weight = 3.0;
-    let mut disabled = ConnectorConfig::new("b");
-    disabled.enabled = false;
-    config.connectors = vec![b, disabled];
+    // Only the first entry of a name is in use, unless it is turned off
+    config.connectors = connectors(&[("b", "3.0"), ("b", "0.1")]);
     assert_eq!(for_you(&items, &config)[0], "two");
+    config.connectors = connectors(&[("b", "0.1"), ("b", "3.0")]);
+    config.connectors[0].enabled = false;
+    assert_eq!(for_you(&items, &config)[0], "two");
+}
+
+/// Connectors of these types and weights
+fn connectors(entries: &[(&str, &str)]) -> Vec<ConnectorConfig> {
+    let entry = |(kind, weight): &(&str, &str)| {
+        format!("[[connectors]]\ntype = '{kind}'\nweight = {weight}\n")
+    };
+    let text: String = entries.iter().map(entry).collect();
+    toml::from_str::<Config>(&text).unwrap().connectors
 }
 
 #[test]
@@ -304,7 +313,7 @@ fn the_projects_view_shows_only_what_fits_a_project() {
     config.ranking.explore = 0.5;
     config.interests.mute = vec!["sponsored".to_string()];
     let mut profile = Profile::new(&config);
-    let show = |profile: &Profile, view| rank(&items, profile, view, 50, now());
+    let show = |profile: &Profile, view| rank(&items, profile, view, None, 50, now());
     assert!(show(&profile, View::Projects).is_empty());
 
     let named = |name: &str| Project {
@@ -363,7 +372,7 @@ fn extreme_settings_and_stories_are_harmless() {
         assert!(ranked(&[], &config, View::ForYou).is_empty());
     }
     let profile = Profile::new(&config);
-    assert_eq!(rank(&[], &profile, View::ForYou, 0, now()).len(), 0);
+    assert_eq!(rank(&[], &profile, View::ForYou, None, 0, now()).len(), 0);
 }
 
 fn find<'a>(ranked: &'a [Ranked], headline: &str) -> &'a Ranked {
@@ -432,7 +441,8 @@ fn a_story_without_a_date_is_compared_by_its_total() {
     items.push(NewsItem {
         earlier: Some(Snapshot {
             at: now() - Duration::hours(1),
-            engagement: 300.0,
+            score: Some(300),
+            comments: None,
         }),
         ..undated("many points", 0, 400)
     });
@@ -461,6 +471,7 @@ fn a_story_rises_from_three_times_the_usual_pace_until_it_is_a_day_old() {
             &items,
             &profile,
             View::Latest,
+            None,
             50,
             now() + Duration::hours(later),
         )
@@ -490,7 +501,7 @@ fn a_second_site_closes_part_of_the_gap_but_a_second_list_does_not() {
         let copies: Vec<_> = items.iter().collect();
         let usual = UsualPace::of(items);
         let profile = Profile::new(&config);
-        candidate(&copies, &profile, View::Rising, &usual, now()).popular
+        candidate(&copies, &profile, View::Rising, None, &usual, now()).popular
     };
     assert_eq!(popular(&items), 0.625);
     for item in &mut items {
@@ -506,7 +517,90 @@ fn a_muted_word_on_one_copy_hides_the_story() {
     second.tags = vec!["politics".to_string()];
     let mut config = config(&[]);
     config.interests.mute = vec!["politics".to_string()];
-    assert!(ranked(&[first, second], &config, View::Latest).is_empty());
+    let profile = Profile::new(&config);
+    for source in [None, Some("hn"), Some("lobsters")] {
+        let items = [first.clone(), second.clone()];
+        let shown = rank(&items, &profile, View::Latest, source, 50, now());
+        assert!(shown.is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn one_source_shows_its_own_copy_and_where_else_the_story_is() {
+    let first = story("hn", "election", 1, None);
+    let items = [
+        first.clone(),
+        copy(&first, "lobsters", 1, None),
+        story("lobsters", "other", 1, None),
+    ];
+    let profile = Profile::new(&config(&[]));
+    for (source, headline, elsewhere) in [
+        ("hn", "election", "lobsters"),
+        ("lobsters", "copy on lobsters", "hn"),
+    ] {
+        let shown = rank(&items, &profile, View::Latest, Some(source), 50, now());
+        assert!(shown.iter().all(|r| r.item.connector == source));
+        assert_eq!(find(&shown, headline).also_on, [elsewhere]);
+    }
+    assert!(rank(&items, &profile, View::Latest, Some("none"), 50, now()).is_empty());
+}
+
+#[test]
+fn topics_and_muted_words_match_the_name_of_the_source_too() {
+    let from = |source: &str, headline: &str| NewsItem {
+        source: Some(source.to_string()),
+        ..story("site", headline, 1, None)
+    };
+    let items = [from("Daily Planet", "one"), from("Gazette", "two")];
+    let liked = config(&[("gazette", 1.0)]);
+    assert_eq!(for_you(&items, &liked), ["two", "one"]);
+    let mut muted = config(&[]);
+    muted.interests.mute = vec!["planet".to_string()];
+    assert_eq!(for_you(&items, &muted), ["two"]);
+}
+
+#[test]
+fn every_view_keeps_to_the_limit() {
+    let items: Vec<_> = (0..9)
+        .map(|n| story("site", &format!("rust {n}"), 4, Some(100)))
+        .collect();
+    let mut profile = Profile::new(&config(&[]));
+    profile.set_projects(&[Project {
+        name: "app".to_string(),
+        words: vec!["Rust".to_string()],
+    }]);
+    for view in [View::ForYou, View::Rising, View::Latest, View::Projects] {
+        assert_eq!(
+            rank(&items, &profile, view, None, 3, now()).len(),
+            3,
+            "{view:?}"
+        );
+    }
+}
+
+#[test]
+fn a_story_that_earned_its_place_is_not_a_discovery() {
+    // Every second place is kept, and here the story is second anyway
+    let items = [
+        story("site", "rust new", 0, None),
+        story("site", "moon landing", 10, None),
+        story("site", "rust old", 200, None),
+    ];
+    let mut config = config(&[("rust", 1.0)]);
+    config.ranking.explore = 0.5;
+    let result = ranked(&items, &config, View::ForYou);
+    assert_eq!(result[1].item.headline, "moon landing");
+    assert!(result.iter().all(|r| !r.discovery));
+
+    // Here it would have been last
+    let items = [
+        story("site", "rust one", 0, None),
+        story("site", "rust two", 0, None),
+        story("site", "moon landing", 100, None),
+    ];
+    let result = ranked(&items, &config, View::ForYou);
+    assert_eq!(result[1].item.headline, "moon landing");
+    assert!(result[1].discovery);
 }
 
 #[test]
@@ -546,9 +640,7 @@ fn rising_stories_fade_and_count_the_weight_of_their_best_connector() {
     items.push(copy(&items[2], "a", 20, None));
     items.extend(usual("a", 20, 100));
     let mut config = config(&[]);
-    let mut b = ConnectorConfig::new("b");
-    b.weight = 5.0;
-    config.connectors = vec![ConnectorConfig::new("a"), b];
+    config.connectors = connectors(&[("a", "1"), ("b", "5")]);
     let result = ranked(&items, &config, View::Rising);
     assert_eq!(headlines(&result)[1..3], ["newer", "older"]);
     assert_eq!(result[0].item.url, items[2].url);

@@ -29,7 +29,7 @@ fn cached_data_survives_restart_and_is_displayed() {
         db.upsert_weather(&create_test_weather_data(&config.general.default_location))
             .unwrap();
         db.add_to_watchlist("MSFT").unwrap();
-        db.upsert_stock(&create_test_stock_data("MSFT")).unwrap();
+        db.upsert_stocks(&[create_test_stock_data("MSFT")]).unwrap();
     }
 
     // Second session shows it before any fetch

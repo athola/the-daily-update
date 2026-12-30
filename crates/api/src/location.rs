@@ -1,5 +1,7 @@
 //! Finding the US city a news story names
 
+use data::models::clean_text;
+
 use crate::text_match::{find_name, without_phrases};
 
 /// Known US cities for location extraction
@@ -66,9 +68,9 @@ fn extract_location(text: &str) -> Option<String> {
         .map(|(_, city, state)| format!("{}, {}", city, state))
 }
 
-/// Find the US city a story names, in its headline or else its description
+/// Find the US city a story names, in its headline or else at the start of its description
 pub fn extract_location_from_news(headline: &str, description: Option<&str>) -> Option<String> {
-    extract_location(headline).or_else(|| extract_location(description?))
+    extract_location(headline).or_else(|| extract_location(&clean_text(description?)))
 }
 
 #[cfg(test)]
@@ -94,6 +96,15 @@ mod tests {
             let location = extract_location_from_news(headline, description);
             assert_eq!(location.as_deref(), expected, "{headline}");
         }
+    }
+
+    /// No deadline can interrupt the search
+    #[test]
+    fn a_huge_description_is_read_quickly() {
+        let started = std::time::Instant::now();
+        let description = "Washington State ".repeat(100_000);
+        assert_eq!(extract_location_from_news("News", Some(&description)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

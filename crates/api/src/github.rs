@@ -6,7 +6,7 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::http::{fetch_json, http_client, HttpError};
+use crate::http::{fetch_json, HttpError};
 
 const API: &str = "https://api.github.com";
 
@@ -48,8 +48,8 @@ struct Repository {
 }
 
 impl GithubClient {
-    pub fn new(user: &str) -> Result<Self, GithubError> {
-        Self::with(http_client()?, API, user)
+    pub fn new(client: Client, user: &str) -> Result<Self, GithubError> {
+        Self::with(client, API, user)
     }
 
     /// A client for a test server
@@ -120,7 +120,7 @@ impl GithubClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_server::{serve, serve_each};
+    use crate::test_server::{serve, serve_each, test_client};
 
     #[tokio::test]
     async fn own_active_projects_are_listed_with_their_words() {
@@ -186,9 +186,9 @@ mod tests {
     #[test]
     fn a_user_name_cannot_change_the_address() {
         for user in ["", "../orgs", "a/b", "a?b", "a b", "ü"] {
-            let client = GithubClient::new(user);
+            let client = GithubClient::new(test_client(), user);
             assert!(matches!(client, Err(GithubError::InvalidUser)), "{user}");
         }
-        assert!(GithubClient::new("Ana-1").is_ok());
+        assert!(GithubClient::new(test_client(), "Ana-1").is_ok());
     }
 }

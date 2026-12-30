@@ -11,12 +11,21 @@ pub(crate) fn sleeper(name: &str) -> (String, PathBuf) {
     (script, marker)
 }
 
+/// Whether the script of `sleeper` has started its program
+pub(crate) fn has_started(marker: &Path) -> bool {
+    std::fs::read_to_string(marker).is_ok_and(|pid| pid.ends_with('\n'))
+}
+
 pub(crate) fn assert_stopped(marker: &Path) {
     let pid = std::fs::read_to_string(marker).unwrap();
     std::fs::remove_file(marker).unwrap();
+    // Unlike /proc, this also works on macOS. A stopped process can stay as a zombie.
     let alive = || {
-        std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-            .is_ok_and(|stat| !stat.contains(") Z "))
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output();
+        let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
     };
     wait_until("the process has ended", || !alive());
 }

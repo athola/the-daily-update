@@ -86,11 +86,17 @@ impl Text {
     }
 }
 
-/// Find a word or phrase that is not part of a longer word: "rust" is not in "trust"
+/// Find a word or phrase that is not part of a longer word: "rust" is not in "trust", and
+/// "c" is not in "c++". A symbol at its edge ends it, so "c++" is in "c++20".
 fn contains_word(text: &str, word: &str) -> bool {
+    let continues = |c: char| {
+        word.ends_with(char::is_alphanumeric) && c.is_alphanumeric()
+            || word.ends_with(char::is_alphabetic) && "+#".contains(c)
+    };
     text.match_indices(word).any(|(start, _)| {
-        !text[..start].ends_with(char::is_alphanumeric)
-            && !text[start + word.len()..].starts_with(char::is_alphanumeric)
+        let in_longer_word = word.starts_with(char::is_alphanumeric)
+            && text[..start].ends_with(char::is_alphanumeric);
+        !in_longer_word && !text[start + word.len()..].starts_with(continues)
     })
 }
 
@@ -105,6 +111,14 @@ mod tests {
             ("anti-trust and rustling", "rust", false),
             ("trust in rust", "rust", true),
             ("c++ is not c", "c++", true),
+            ("c++ is not c", "c", true),
+            ("c++ is fine", "c", false),
+            ("c# is fine", "c", false),
+            ("c++20 modules", "c++", true),
+            ("asp.net core 11", ".net", true),
+            (".network", ".net", false),
+            ("c#14 features", "c#", true),
+            ("objc++ code", "c++", false),
             ("machine learning", "machine learning", true),
             ("über-café", "café", true),
         ] {

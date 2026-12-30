@@ -5,15 +5,17 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-use super::models::{
-    clean_text, engagement, NewsItem, Project, Snapshot, StockData, WeatherData, MAX_TAGS,
-};
+use super::models::{clean_text, NewsItem, Project, Snapshot, StockData, WeatherData, MAX_TAGS};
 
 /// A change in popularity over less time than this is mostly noise
 const MIN_SNAPSHOT_AGE: Duration = Duration::minutes(30);
 
 /// Separates tags in their column. `clean_text` removes it from the tags themselves.
 const TAG_SEPARATOR: &str = "\n";
+
+/// Lets a later version recognise what wrote a database. Raise it when old versions could
+/// not use the new tables.
+const SCHEMA_VERSION: u32 = 1;
 
 /// Database wrapper
 pub struct Database {
@@ -147,10 +149,20 @@ impl Database {
         self.conn.execute_batch(
             "UPDATE news SET story_id = COALESCE(url, headline) WHERE story_id IS NULL;
              CREATE INDEX IF NOT EXISTS idx_news_story ON news(connector, story_id);
-             INSERT OR IGNORE INTO batches (connector, fetched_at)
+             -- An older version stores news without a batch
+             INSERT INTO batches (connector, fetched_at)
                  SELECT connector, fetched_at FROM news
-                 WHERE id IN (SELECT MAX(id) FROM news GROUP BY connector);",
+                 WHERE id IN (SELECT MAX(id) FROM news GROUP BY connector)
+                 ON CONFLICT (connector) DO UPDATE SET fetched_at = excluded.fetched_at
+                     WHERE excluded.fetched_at > batches.fetched_at;",
         )?;
+        let version: u32 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         self.add_missing_column(
             "weather",
             "alerts_unavailable",
@@ -245,13 +257,15 @@ impl Database {
             .query_row(
                 params![item.connector, item.id, latest.to_rfc3339()],
                 |row| {
-                    let at = parse_datetime(row.get(0)?);
-                    let engagement = engagement(row.get(1)?, row.get(2)?);
-                    Ok(engagement.map(|engagement| Snapshot { at, engagement }))
+                    Ok(Snapshot {
+                        at: parse_datetime(row.get(0)?),
+                        score: row.get(1)?,
+                        comments: row.get(2)?,
+                    })
                 },
             )
             .optional()?;
-        Ok(snapshot.flatten())
+        Ok(snapshot)
     }
 
     /// Atomically store one connector's batch, replacing its earlier copies of the same
@@ -283,7 +297,7 @@ impl Database {
             self.insert_news(&item)?;
             self.set_batch_time(&item.connector, fetched_at)?;
             item.earlier = self.snapshot_before(&item)?;
-            if item.engagement().is_some() {
+            if item.score.is_some() || item.comments.is_some() {
                 tx.execute(
                     "INSERT OR REPLACE INTO observations
                          (connector, story_id, observed_at, score, comments)
@@ -303,12 +317,9 @@ impl Database {
         Ok(stored)
     }
 
-    /// Note that a connector has no stories now. Its earlier ones can still be browsed.
-    pub fn store_empty_batch(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
-        self.set_batch_time(connector, fetched_at)
-    }
-
-    fn set_batch_time(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
+    /// Note when a connector last answered. Without stories of that time it has none now,
+    /// but its earlier ones can still be browsed.
+    pub fn set_batch_time(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO batches (connector, fetched_at) VALUES (?1, ?2)",
             [connector, &fetched_at.to_rfc3339()],
@@ -351,11 +362,17 @@ impl Database {
         Ok(())
     }
 
-    /// Delete news older than the specified number of days, by its publication, and
-    /// observations by when they were made
+    /// Delete news older than the specified number of days, and observations by when they
+    /// were made. News counts from its publication. Undated stories, and the latest ones of
+    /// each connector, count from when they were last sent: a blog can be slow, and its
+    /// stories are all there is to show if it cannot be reached.
     pub fn prune_news_older_than_days(&self, days: u32) -> Result<()> {
         // While an undated story is still sent, only its row knows when it was first seen
-        let last_needed = "CASE WHEN dated THEN MIN(published_at, fetched_at) ELSE fetched_at END";
+        let last_needed = "CASE
+            WHEN dated AND (connector, fetched_at) NOT IN
+                (SELECT connector, fetched_at FROM batches)
+            THEN MIN(published_at, fetched_at)
+            ELSE fetched_at END";
         for (table, time) in [("news", last_needed), ("observations", "observed_at")] {
             self.conn.execute(
                 &format!(
@@ -427,21 +444,23 @@ impl Database {
 
     // === Stock Operations ===
 
-    /// Insert or update a stock
-    pub fn upsert_stock(&self, data: &StockData) -> Result<()> {
+    /// Atomically insert or update stocks
+    pub fn upsert_stocks(&self, stocks: &[StockData]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM stocks WHERE symbol = ?1", [&data.symbol])?;
-        tx.execute(
-            "INSERT INTO stocks (symbol, name, price, change_percent, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                data.symbol,
-                data.name,
-                data.price,
-                data.change_percent,
-                data.fetched_at.to_rfc3339(),
-            ],
-        )?;
+        for stock in stocks {
+            tx.execute("DELETE FROM stocks WHERE symbol = ?1", [&stock.symbol])?;
+            tx.execute(
+                "INSERT INTO stocks (symbol, name, price, change_percent, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    stock.symbol,
+                    stock.name,
+                    stock.price,
+                    stock.change_percent,
+                    stock.fetched_at.to_rfc3339(),
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -492,6 +511,16 @@ impl Database {
              SELECT ?1, COALESCE(MAX(display_order), -1) + 1 FROM watchlist",
             [symbol],
         )?;
+        Ok(())
+    }
+
+    /// Atomically add the symbols that are not in the watchlist yet
+    pub fn extend_watchlist(&self, symbols: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for symbol in symbols {
+            self.add_to_watchlist(symbol)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -685,7 +714,7 @@ mod tests {
         let db = Database::in_memory().unwrap();
         db.store_news(&batch(&[("read", Duration::hours(1))]))
             .unwrap();
-        db.store_empty_batch("newsapi", Utc::now()).unwrap();
+        db.set_batch_time("newsapi", Utc::now()).unwrap();
         assert!(db.get_latest_news().unwrap().is_empty());
         // It can still be browsed
         let now = Utc::now();
@@ -704,9 +733,35 @@ mod tests {
         }
         db.execute_batch("DROP TABLE batches").unwrap();
         db.initialize_schema().unwrap();
-        let latest = db.get_latest_news().unwrap();
-        assert_eq!(latest.len(), 1);
-        assert_eq!(latest[0].headline, "latest");
+        assert_eq!(headlines(&db), ["latest"]);
+
+        // An older version that was used in between stores news without a batch
+        let mut item = news_aged("in between", Duration::minutes(5));
+        item.id = "in between".to_string();
+        db.insert_news(&item).unwrap();
+        db.initialize_schema().unwrap();
+        assert_eq!(headlines(&db), ["in between"]);
+
+        // An empty answer is newer than the news from before it
+        let later = item.fetched_at + Duration::minutes(1);
+        db.set_batch_time("newsapi", later).unwrap();
+        db.initialize_schema().unwrap();
+        assert!(headlines(&db).is_empty());
+    }
+
+    #[test]
+    fn the_version_of_the_tables_is_noted_but_never_lowered() {
+        let db = Database::in_memory().unwrap();
+        let version = |db: &Database| -> u32 {
+            let version = db
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get(0));
+            version.unwrap()
+        };
+        assert_eq!(version(&db), SCHEMA_VERSION);
+        db.execute_batch("PRAGMA user_version = 99").unwrap();
+        db.initialize_schema().unwrap();
+        assert_eq!(version(&db), 99);
     }
 
     /// A query for each story made the start take seconds after a few weeks
@@ -743,8 +798,11 @@ mod tests {
     #[test]
     fn stored_control_characters_are_removed_on_read() {
         let db = Database::in_memory().unwrap();
-        db.store_news(&[create_test_news_item("a\u{1b}[2Jb")])
-            .unwrap();
+        db.store_news(&[NewsItem {
+            headline: "a\u{1b}[2Jb".to_string(),
+            ..create_test_news_item("old")
+        }])
+        .unwrap();
         assert_eq!(headlines(&db), ["a [2Jb"]);
 
         db.upsert_weather(&WeatherData {
@@ -761,8 +819,9 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let cutoff = Duration::days(7);
         for (headline, age) in [
-            ("inside", cutoff - Duration::minutes(1)),
             ("outside", cutoff + Duration::minutes(1)),
+            ("inside", cutoff - Duration::minutes(1)),
+            ("latest", Duration::minutes(1)),
         ] {
             db.store_news(&batch(&[(headline, age)])).unwrap();
         }
@@ -772,7 +831,47 @@ mod tests {
         let now = Utc::now();
         let kept = db.get_news_between(now - Duration::days(30), now, 10);
         let kept: Vec<_> = kept.unwrap().into_iter().map(|n| n.headline).collect();
-        assert_eq!(kept, ["inside"]);
+        assert_eq!(kept, ["latest", "inside"]);
+    }
+
+    #[test]
+    fn the_latest_stories_of_a_slow_blog_are_kept_until_it_is_gone() {
+        let db = Database::in_memory().unwrap();
+        for (connector, fetched_days_ago) in [("slow", 1), ("gone", 8)] {
+            db.store_news(&[NewsItem {
+                connector: connector.to_string(),
+                fetched_at: Utc::now() - Duration::days(fetched_days_ago),
+                ..news_aged(connector, Duration::days(20))
+            }])
+            .unwrap();
+        }
+        db.prune_news_older_than_days(7).unwrap();
+        assert_eq!(headlines(&db), ["slow"]);
+    }
+
+    #[test]
+    fn undated_stories_that_are_no_longer_sent_are_deleted() {
+        let db = Database::in_memory().unwrap();
+        let story = crate::test_helpers::create_test_story("undated");
+        let item = NewsItem::new(story, "feed", Utc::now() - Duration::days(8));
+        db.store_news(&[item]).unwrap();
+        db.prune_news_older_than_days(7).unwrap();
+        let count = "SELECT COUNT(*) FROM news";
+        let left: i64 = db.conn.query_row(count, [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn stories_that_share_a_link_are_all_stored() {
+        let db = Database::in_memory().unwrap();
+        let story = |headline: &str| crate::models::Story {
+            url: Some("https://a.example/releases".to_string()),
+            ..crate::test_helpers::create_test_story(headline)
+        };
+        let stories = vec![story("Release 1.1"), story("Release 1.0")];
+        let items = NewsItem::batch(stories, "feed", Utc::now());
+        assert_eq!(db.store_news(&items).unwrap().len(), 2);
+        assert_eq!(headlines(&db), ["Release 1.1", "Release 1.0"]);
     }
 
     /// Databases created by earlier versions still hold this table, referencing `news`
@@ -949,7 +1048,8 @@ mod tests {
 
         let snapshot = Snapshot {
             at: now - Duration::minutes(40),
-            engagement: 55.0,
+            score: Some(50),
+            comments: Some(10),
         };
         assert_eq!(latest.earlier, Some(snapshot));
         assert_eq!(db.get_latest_news().unwrap(), [latest]);
@@ -1050,7 +1150,7 @@ mod tests {
             ..create_test_stock_data("TSLA")
         };
         db.add_to_watchlist("TSLA").unwrap();
-        db.upsert_stock(&data).unwrap();
+        db.upsert_stocks(std::slice::from_ref(&data)).unwrap();
 
         assert_eq!(db.get_watchlist_stocks().unwrap(), [data]);
     }
@@ -1059,11 +1159,11 @@ mod tests {
     fn upsert_stock_replaces_existing_row() {
         let db = Database::in_memory().unwrap();
         db.add_to_watchlist("MSFT").unwrap();
-        db.upsert_stock(&create_test_stock_data("MSFT")).unwrap();
-        db.upsert_stock(&StockData {
+        db.upsert_stocks(&[create_test_stock_data("MSFT")]).unwrap();
+        db.upsert_stocks(&[StockData {
             price: Some(405.0),
             ..create_test_stock_data("MSFT")
-        })
+        }])
         .unwrap();
 
         let stocks = db.get_watchlist_stocks().unwrap();
@@ -1074,9 +1174,8 @@ mod tests {
     #[test]
     fn watchlist_stocks_are_filtered_and_in_watchlist_order() {
         let db = Database::in_memory().unwrap();
-        for symbol in ["SPY", "QQQ", "DIA", "GOOGL"] {
-            db.upsert_stock(&create_test_stock_data(symbol)).unwrap();
-        }
+        db.upsert_stocks(&["SPY", "QQQ", "DIA", "GOOGL"].map(create_test_stock_data))
+            .unwrap();
         for symbol in ["QQQ", "SPY", "DIA"] {
             db.add_to_watchlist(symbol).unwrap();
         }

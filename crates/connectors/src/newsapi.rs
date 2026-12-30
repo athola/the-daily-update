@@ -1,6 +1,6 @@
 //! Top headlines from NewsAPI
 
-use api::http::{fetch_json, http_client, HttpError};
+use api::http::{fetch_json, HttpError};
 use api::location::extract_location_from_news;
 use chrono::{DateTime, Utc};
 use config::ApiKey;
@@ -10,7 +10,7 @@ use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 
 use crate::options::{read, settings};
-use crate::{Connector, ConnectorError, Context};
+use crate::{Connector, ConnectorError, Context, Fetched};
 
 const NEWS_API_BASE_URL: &str = "https://newsapi.org/v2";
 
@@ -64,7 +64,7 @@ pub(crate) fn build(
     let Options { country } = read(options)?;
     let key = context.keys.news.clone();
     Ok(Box::new(NewsApi {
-        client: http_client()?,
+        client: context.client.clone(),
         key: key.ok_or_else(|| settings("NEWS_API_KEY is missing or invalid"))?,
         country,
         limit: context.limit,
@@ -85,7 +85,7 @@ impl NewsApi {
 }
 
 impl Connector for NewsApi {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
         async {
             let response = fetch_json(self.headlines_request()).await;
             parse_headlines(response.map_err(explain)?, self.limit)
@@ -102,7 +102,7 @@ fn explain(error: HttpError) -> ConnectorError {
     }
 }
 
-fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<Story>, ConnectorError> {
+fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Fetched, ConnectorError> {
     if response.status != "ok" {
         let message = response.message.as_deref().unwrap_or("Unknown API error");
         let message = clean_text(message);
@@ -111,21 +111,25 @@ fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<Story>
 
     let articles = response.articles.unwrap_or_default();
     let received = articles.len();
-    let news: Vec<Story> = articles
-        .into_iter()
-        .filter_map(to_story)
-        .take(limit)
-        .collect();
-    if news.is_empty() {
+    let mut stories: Vec<Story> = articles.into_iter().filter_map(to_story).collect();
+    if stories.is_empty() {
         return Err(ConnectorError::Content(match received {
             0 => "No headlines returned".to_string(),
             _ => format!("None of the {received} headlines received had a title and a date"),
         }));
     }
-    if news.len() < received.min(limit) {
-        log::warn!("Skipped articles without a usable title or date");
-    }
-    Ok(news)
+    let notes = match received - stories.len() {
+        0 => Vec::new(),
+        skipped => vec![format!(
+            "Skipped {skipped} of {received} headlines without a usable title or date"
+        )],
+    };
+    stories.truncate(limit);
+    Ok(Fetched {
+        stories,
+        notes,
+        ..Fetched::default()
+    })
 }
 
 /// Convert an article, or skip it if it has no usable title or date
@@ -167,16 +171,17 @@ fn without_publisher<'a>(headline: &'a str, source: Option<&str>) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api::test_server::test_client;
     use reqwest::StatusCode;
 
     fn parse(json: &str, limit: usize) -> Result<Vec<Story>, ConnectorError> {
-        parse_headlines(serde_json::from_str(json).unwrap(), limit)
+        parse_headlines(serde_json::from_str(json).unwrap(), limit).map(|fetched| fetched.stories)
     }
 
     #[test]
     fn request_uses_documented_parameters_and_hides_the_key() {
         let news_api = NewsApi {
-            client: http_client().unwrap(),
+            client: test_client(),
             key: ApiKey::parse("SECRET").unwrap(),
             country: us(),
             limit: 10,
