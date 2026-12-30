@@ -2,20 +2,27 @@
 
 use std::collections::BTreeMap;
 use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use api::http::{HttpError, MAX_BODY_BYTES};
 use config::settings::API_KEY_VARIABLES;
-use data::models::Story;
 use futures::future::{BoxFuture, FutureExt};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use crate::parse::{stories, Fields, Mapping};
-use crate::{options, short_text, Connector, ConnectorError, Context};
+use crate::{options, short_text, Connector, ConnectorError, Context, Fetched};
 
 /// The end of the error output that is kept, in bytes
 const MAX_ERROR_BYTES: usize = 4096;
+
+/// How long to wait for more output once a program has ended. A program that it started in
+/// another process group can hold the output open for as long as it runs.
+const LAST_OUTPUT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,8 +94,9 @@ impl Program {
     }
 }
 
-/// A started program. It is stopped with everything it started when this is dropped, also
-/// when the app quits, which leaves no time for a task to do it.
+/// A started program. It is stopped with everything in its process group when this is
+/// dropped, also when the app quits, which leaves no time for a task to do it. What it
+/// started in another group, as `setsid` does, keeps running.
 pub(crate) struct Running(pub Box<dyn ChildWrapper>);
 
 impl Running {
@@ -115,77 +123,127 @@ pub(crate) fn build(
         mapping: Mapping {
             items: options.items,
             fields: options.fields,
+            ..Mapping::default()
         },
         limit: context.limit,
     }))
 }
 
 impl Command {
-    async fn run(&self) -> Result<Vec<Story>, ConnectorError> {
+    async fn run(&self) -> Result<Fetched, ConnectorError> {
         let mut running = self.program.start(Stdio::null())?;
-        let output = read_output(running.0.stdout().take());
-        let errors = last_error(running.0.stderr().take());
-        let status = async {
-            let status = running.ended().await;
-            // What it leaves running would keep the output open
-            let _ = running.0.start_kill();
-            status.map_err(|e| ConnectorError::Failed(e.to_string()))
+        let errors = ErrorOutput::read(running.0.stderr().take());
+        let stdout = running.0.stdout().take();
+        let mut output = Vec::new();
+        let status = {
+            let reading = read_output(stdout, &mut output);
+            let ended = async {
+                let status = running.ended().await;
+                // What it leaves running would keep the output open
+                let _ = running.0.start_kill();
+                status.map_err(|e| ConnectorError::Failed(e.to_string()))
+            };
+            tokio::pin!(reading, ended);
+            tokio::select! {
+                read = &mut reading => {
+                    read?;
+                    ended.await?
+                }
+                status = &mut ended => {
+                    if let Ok(read) = timeout(LAST_OUTPUT_WAIT, reading).await {
+                        read?;
+                    }
+                    status?
+                }
+            }
         };
-        let (status, output, errors) = tokio::try_join!(status, output, errors.map(Ok))?;
+        let printed = errors.last_line().await;
         if !status.success() {
-            let reason = errors.unwrap_or_else(|| "no reason given".to_string());
+            let reason = printed.unwrap_or_else(|| "no reason given".to_string());
             return Err(ConnectorError::Failed(format!(
                 "{} failed ({status}): {reason}",
                 self.program.command
             )));
         }
-        stories(&output, &self.mapping, self.limit)
+        let mut fetched = match stories(&output, &self.mapping, self.limit) {
+            Ok(fetched) => fetched,
+            Err(e) => return Err(e.with_printed(printed)),
+        };
+        let printed = printed.map(|line| format!("{} printed: {line}", self.program.command));
+        fetched.notes.extend(printed);
+        Ok(fetched)
     }
 }
 
 impl Connector for Command {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
         self.run().boxed()
     }
 }
 
-async fn read_output(output: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, ConnectorError> {
-    let mut bytes = Vec::new();
+/// Read into `bytes`, which keeps what has arrived if this is given up
+async fn read_output(
+    output: Option<impl AsyncRead + Unpin>,
+    bytes: &mut Vec<u8>,
+) -> Result<(), ConnectorError> {
     if let Some(output) = output {
         let mut output = output.take(MAX_BODY_BYTES as u64 + 1);
         output
-            .read_to_end(&mut bytes)
+            .read_to_end(bytes)
             .await
             .map_err(|e| ConnectorError::Failed(e.to_string()))?;
     }
     if bytes.len() > MAX_BODY_BYTES {
         return Err(HttpError::TooLarge.into());
     }
-    Ok(bytes)
+    Ok(())
 }
 
-/// Read all error output, so the program is never held up, and return its last line
-pub(crate) async fn last_error(errors: Option<impl AsyncRead + Unpin>) -> Option<String> {
-    let mut errors = errors?;
-    let mut end = Vec::new();
-    let mut chunk = [0; 1024];
-    while let Ok(length @ 1..) = errors.read(&mut chunk).await {
-        end.extend_from_slice(&chunk[..length]);
-        let excess = end.len().saturating_sub(MAX_ERROR_BYTES);
-        end.drain(..excess);
+/// Reads all error output of a program, so that it is never held up, and keeps the end
+pub(crate) struct ErrorOutput {
+    end: Arc<Mutex<Vec<u8>>>,
+    reading: JoinHandle<()>,
+}
+
+impl ErrorOutput {
+    pub(crate) fn read(errors: Option<impl AsyncRead + Unpin + Send + 'static>) -> Self {
+        let end = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&end);
+        let reading = tokio::spawn(async move {
+            let Some(mut errors) = errors else { return };
+            let mut chunk = [0; 1024];
+            while let Ok(length @ 1..) = errors.read(&mut chunk).await {
+                let mut end = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                end.extend_from_slice(&chunk[..length]);
+                let excess = end.len().saturating_sub(MAX_ERROR_BYTES);
+                end.drain(..excess);
+            }
+        });
+        Self { end, reading }
     }
-    String::from_utf8_lossy(&end)
-        .lines()
-        .map(short_text)
-        .rfind(|line| !line.is_empty())
+
+    /// The last line, once the program has ended
+    pub(crate) async fn last_line(mut self) -> Option<String> {
+        let _ = timeout(LAST_OUTPUT_WAIT, &mut self.reading).await;
+        let end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&end)
+            .lines()
+            .map(short_text)
+            .rfind(|line| !line.is_empty())
+    }
+}
+
+impl Drop for ErrorOutput {
+    fn drop(&mut self) {
+        self.reading.abort();
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::test_processes::{assert_stopped, sleeper};
+    use crate::test_processes::{assert_stopped, has_started, sleeper, wait_until};
     use std::ffi::OsStr;
-    use std::time::Duration;
 
     fn shell(script: &str, env: &[(&str, &str)]) -> Command {
         let env = env
@@ -203,10 +261,21 @@ mod tests {
     #[tokio::test]
     async fn printed_stories_are_read() {
         let command = shell(
-            r#"cat; echo "warning" >&2; echo "{\"title\": \"$GREETING\"}""#,
+            r#"cat; echo "warning" >&2; echo "[{\"title\": \"$GREETING\"}]""#,
             &[("GREETING", "Hello")],
         );
-        assert_eq!(command.fetch().await.unwrap()[0].headline, "Hello");
+        let fetched = command.fetch().await.unwrap();
+        assert_eq!(fetched.stories[0].headline, "Hello");
+        assert_eq!(fetched.notes, ["sh printed: warning"]);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ends_well_without_stories_is_quoted() {
+        let error = shell("echo 'token expired' >&2", &[]).fetch().await;
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "The answer is empty: token expired"
+        );
     }
 
     #[test]
@@ -254,23 +323,34 @@ mod tests {
     }
 
     /// A shell passes work on to other programs, which must not outlive the fetch
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn giving_up_stops_the_whole_process_tree() {
         let (script, marker) = sleeper("command");
-        let command = shell(&script, &[]);
-        let fetch = command.fetch();
-        assert!(tokio::time::timeout(Duration::from_secs(1), fetch)
-            .await
-            .is_err());
+        let fetch = tokio::spawn(async move { shell(&script, &[]).fetch().await });
+        wait_until("the program has started", || has_started(&marker));
+        fetch.abort();
         assert_stopped(&marker);
     }
 
     /// What is left running holds the output open
     #[tokio::test]
     async fn a_program_is_done_when_it_ends_whatever_it_leaves_running() {
-        let command = shell(r#"sleep 60 & echo '{"title": "Story"}'"#, &[]);
-        let stories = tokio::time::timeout(Duration::from_secs(10), command.fetch()).await;
-        assert_eq!(stories.unwrap().unwrap()[0].headline, "Story");
+        let command = shell(r#"sleep 60 & echo '[{"title": "Story"}]'"#, &[]);
+        let fetched = timeout(Duration::from_secs(10), command.fetch()).await;
+        assert_eq!(fetched.unwrap().unwrap().stories[0].headline, "Story");
+    }
+
+    /// `setsid` starts it in a process group of its own, which is not stopped
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_detached_program_does_not_hold_up_the_stories() {
+        let script = r#"setsid sleep 15 & sleep 0.3
+            echo 'nearly' >&2; echo '[{"title": "Story"}]'"#;
+        let started = std::time::Instant::now();
+        let fetched = shell(script, &[]).fetch().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(fetched.stories[0].headline, "Story");
+        assert_eq!(fetched.notes, ["sh printed: nearly"]);
     }
 
     #[tokio::test]

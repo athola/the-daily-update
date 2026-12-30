@@ -12,7 +12,8 @@ adding context matters more than matching on variants.
 - **api**: Use `thiserror`. Clients return `HttpError` for transport failures and
   unexpected responses. `GithubError` wraps it to add a missing user and the request limit.
 - **connectors**: Use `thiserror`. Every connector returns `ConnectorError`, whose messages
-  never show addresses, headers or `env` values.
+  never show addresses, headers or `env` values. What a program writes to its error output is
+  shown, and is the program's responsibility (ADR-008).
 - **data, config, daily-update**: Use `anyhow::Result` for ergonomic error propagation
   with `.context()`.
 - **fetch, app**: Turn failures into per-panel messages (`FetchUpdate::Error`,

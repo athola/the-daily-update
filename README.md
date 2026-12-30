@@ -35,7 +35,8 @@ Cargo workspace of 9 crates for modular compilation.
 - Rust 1.89+ (install via [rustup](https://rustup.rs/))
 - On Linux: a C compiler, `pkg-config` and the OpenSSL headers (`libssl-dev` or
   `openssl-devel`)
-- API keys from:
+- API keys from these providers. The app does not start without the ones from
+  OpenWeatherMap and Tiingo:
   - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day), optional: Hacker
     News, Lobsters and your own sources need no key
   - [OpenWeatherMap](https://openweathermap.org/api) (free tier: 60 requests/minute)
@@ -78,7 +79,7 @@ runs a setup wizard that will:
 
 The starting watchlist is used only until you have a saved one. After that,
 edit it in the stock browser (`s`). The wizard and the config file accept any
-Tiingo ticker; the browser lists your own stocks and 10 common ones.
+Tiingo ticker; the browser lists your own stocks, 10 common ones and those you removed.
 
 ### Config File
 
@@ -98,8 +99,9 @@ theme = "dark"
 The setup wizard writes every section, including the three default sources. Edit those
 instead of adding a second section of the same name.
 
-Unknown settings are ignored, with a warning at startup. A mistake in a `[[connectors]]`
-entry stops only that source and is shown in the news panel. If the setup wizard rewrites a
+Unknown settings are ignored, with a warning at startup. A wrong value in a `[[connectors]]`
+entry stops only that source and is shown in the news panel. Any other wrong value, or text
+that is not TOML, stops the app with the number of the line. If the setup wizard rewrites a
 file with comments or unknown settings, the old one is kept beside it as `config.toml.bak`.
 
 Keys you type into the setup prompt are saved in this file, as `news_api_key`,
@@ -151,22 +153,27 @@ Every type also takes:
 
 | Setting | Meaning | Default |
 |---------|---------|---------|
-| `name` | Name to show. Two enabled entries need different names | the type |
+| `name` | Name to show and to save stories under. Two enabled entries need different names | the type |
 | `enabled` | `false` turns it off and keeps its settings | `true` |
 | `weight` | How much its stories count: 2 doubles their score | `1` |
 | `limit` | Most stories to take, up to 100 | `30` |
 
-Lobsters gives at most 25 stories. The panel shows the best 50 of all sources.
+Lobsters gives at most 25 stories. The panel shows the best 50 of all sources. After a change
+of `name`, stories saved under the old one are no longer shown.
 
-`newsapi` takes a `country` (default `us`), and `feed` takes `headers`. In web addresses,
+`newsapi` takes a `country` (default `us`). `feed` takes `headers`, and so does `mcp` with a
+`url`. In web addresses,
 `headers` and `env`, `${NAME}` is replaced by that environment variable, so tokens can stay
 out of the file.
 
 `command` and `mcp` entries run programs with your own rights, so add only ones you trust.
+The last line that such a program writes to its error output can be shown and logged, so it
+should not contain secrets.
 
 JSON can be a list of stories or an object that holds one, and JSON lines work too. Common
 names such as `title`, `url`, `score` or `points`, `comments` and `published_at` are found
-by themselves. For others, say where they are. A path that starts with a slash is a
+by themselves. An object that is not in a list counts as a story if it has a link or an `id`.
+For other names, `feed`, `command` and `mcp` entries can say where they are. A path that starts with a slash is a
 [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901):
 
 ```toml
@@ -186,7 +193,7 @@ To add a type of source in Rust, see [ADR 008](docs/adr/008-story-connectors.md)
 
 ```toml
 [interests]
-mute = ["sponsored"]            # hide stories with these words
+mute = ["sponsored"]            # hide stories with these words or phrases
 
 [interests.topics]              # words or phrases, and how much they matter
 rust = 2
@@ -200,10 +207,13 @@ diversity = 0.3                 # 0 to 1: spread similar stories and sources
 explore = 0.1                   # 0 to 0.5: share of places for stories outside your topics
 ```
 
+Topics and muted words are looked for in the headline, the tags and the name of the source, as
+whole words: `mute = ["hacker"]` hides everything from Hacker News.
+
 Popularity means how fast a story gathers points and comments compared with what is usual at
 its own source and for its age, so a small site can compete with a large one. `↑` marks
 stories up to a day old at three times the usual pace or more, and `◇` marks those shown to
-widen your view.
+widen your view. A story that is both shows only `↑`.
 [ADR 009](docs/adr/009-feed-ranking.md) explains the formula.
 
 ### GitHub Projects
@@ -220,7 +230,8 @@ old-experiment = []             # leave this one out
 This adds a view, reached with `m`, of only the stories that fit your projects. The line under
 the news says which one. The app looks at your ten most recently changed public repositories,
 without forks and archived ones, and searches the news for each one's main language and topics.
-Languages with everyday names, such as Go or C, count only as a story's tag. Topics are set on
+Languages with everyday names, such as Go or C, count only as a story's tag, although "golang"
+in a headline counts for Go. Topics are set on
 the repository's GitHub page, under "About".
 
 Words under `[github.projects]` replace GitHub's. They also work for private repositories, and

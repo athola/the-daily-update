@@ -7,7 +7,6 @@ use super::feed::NEWSAPI;
 use super::settings::Config;
 use super::ApiKey;
 
-/// Display security guidance
 fn display_security_guidance() {
     println!(
         r#"
@@ -200,7 +199,6 @@ fn clean_location_input(input: &str) -> String {
     }
 }
 
-/// Display startup banner
 pub fn display_banner() {
     println!();
     println!("╔═════════════════════════════════════════╗");

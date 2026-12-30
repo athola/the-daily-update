@@ -21,9 +21,15 @@ pub(crate) fn find_name(text: &str, name: &str) -> Option<usize> {
 pub(crate) fn without_phrases(text: &str, phrases: &[&str]) -> String {
     let mut text = text.to_string();
     for phrase in phrases {
-        while let Some(start) = find_name(&text, phrase) {
-            text.replace_range(start..start + phrase.len(), "-");
+        let mut blanked = String::new();
+        let mut rest = text.as_str();
+        while let Some(start) = find_name(rest, phrase) {
+            blanked.push_str(&rest[..start]);
+            blanked.push('-');
+            rest = &rest[start + phrase.len()..];
         }
+        blanked.push_str(rest);
+        text = blanked;
     }
     text
 }
@@ -47,6 +53,10 @@ mod tests {
         assert_eq!(
             without_phrases("Big Apple beats Apple", &["big apple"]),
             "- beats Apple"
+        );
+        assert_eq!(
+            without_phrases("Big Apple, big Apple and Big Apples", &["big apple"]),
+            "-, - and Big Apples"
         );
     }
 }

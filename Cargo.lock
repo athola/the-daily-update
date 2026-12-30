@@ -1768,6 +1768,7 @@ dependencies = [
  "config",
  "data",
  "jiff",
+ "toml",
 ]
 
 [[package]]

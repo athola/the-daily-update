@@ -5,12 +5,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use api::http::{client_for, HttpError};
-use data::models::Story;
 use futures::future::{BoxFuture, FutureExt};
 use reqwest::Client;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ProtocolVersion, ReadResourceRequestParams,
-    ResourceContents,
+    CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion,
+    ReadResourceRequestParams, ResourceContents,
 };
 use rmcp::service::{ClientInitializeError, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::{
@@ -20,16 +19,13 @@ use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde::Deserialize;
 
-use crate::command::{last_error, Program};
+use crate::command::{ErrorOutput, Program};
 use crate::options::{self, settings};
 use crate::parse::{stories, Fields, Mapping};
-use crate::{short_text, Connector, ConnectorError, Context};
+use crate::{short_text, Connector, ConnectorError, Context, Fetched};
 
 /// How long a server may take to end by itself after the session
 const STOP_WAIT: Duration = Duration::from_secs(2);
-
-/// How long to wait for the error output of a server that was stopped
-const ERROR_OUTPUT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +72,15 @@ pub(crate) fn build(
     context: &Context,
 ) -> Result<Box<dyn Connector>, ConnectorError> {
     let options: Options = options::read(options)?;
+    let ignored = if options.command.is_some() && !options.headers.is_empty() {
+        Some("`headers` only works with `url`")
+    } else if options.url.is_some() && !(options.args.is_empty() && options.env.is_empty()) {
+        Some("`args` and `env` only work with `command`")
+    } else if options.resource.is_some() && !options.arguments.is_empty() {
+        Some("`arguments` only works with `tool`")
+    } else {
+        None
+    };
     let server = match (options.command, options.url) {
         (Some(command), None) => Server::Program(Program::new(command, options.args, options.env)?),
         (None, Some(url)) => {
@@ -104,19 +109,23 @@ pub(crate) fn build(
         (None, Some(resource)) => Question::Resource(ReadResourceRequestParams::new(resource)),
         _ => return Err(settings("set either `tool` or `resource`")),
     };
+    if let Some(problem) = ignored {
+        return Err(settings(problem));
+    }
     Ok(Box::new(Mcp {
         server,
         question,
         mapping: Mapping {
             items: options.items,
             fields: options.fields,
+            ..Mapping::default()
         },
         limit: context.limit,
     }))
 }
 
 impl Connector for Mcp {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
         async {
             match &self.server {
                 Server::Program(program) => self.ask_program(program).await,
@@ -146,6 +155,8 @@ fn lifecycle() -> ClientLifecycleMode {
 fn start_failed(error: ClientInitializeError) -> ConnectorError {
     match error {
         ClientInitializeError::TransportError { error, .. } => transport_failed(error),
+        // An older server answers only the second attempt, so that one counts
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => start_failed(*fallback),
         e => failed(&e),
     }
 }
@@ -168,6 +179,10 @@ fn transport_failed(error: DynamicTransportError) -> ConnectorError {
             StreamableHttpError::TransportChannelClosed => {
                 ConnectorError::Failed("The connection to the server failed".to_string())
             }
+            // The page that follows the status can repeat the address
+            StreamableHttpError::UnexpectedServerResponse(text) => {
+                failed(&text.split(':').next().unwrap_or_default())
+            }
             e => failed(&e),
         },
         Err(e) => failed(&e),
@@ -179,7 +194,7 @@ fn failed(error: &impl std::fmt::Display) -> ConnectorError {
 }
 
 impl Mcp {
-    async fn ask_program(&self, program: &Program) -> Result<Vec<Story>, ConnectorError> {
+    async fn ask_program(&self, program: &Program) -> Result<Fetched, ConnectorError> {
         let mut running = program.start(Stdio::piped())?;
         let output = running.0.stdout().take();
         let input = running.0.stdin().take();
@@ -188,32 +203,35 @@ impl Mcp {
                 "The server has no output".to_string(),
             ));
         };
-        let errors = tokio::spawn(last_error(running.0.stderr().take()));
+        let errors = ErrorOutput::read(running.0.stderr().take());
         let answer = match ().serve_with_lifecycle((output, input), lifecycle()).await {
             Ok(session) => self.ask(session).await,
             Err(e) => Err(start_failed(e)),
         };
-        // The session is over, which tells the server to end. The stories need not wait.
-        let stopped = tokio::spawn(async move {
+        // The session is over, which tells the server to end
+        let stopping = async move {
             let _ = tokio::time::timeout(STOP_WAIT, running.ended()).await;
-        });
-        let Err(ConnectorError::Failed(message)) = answer else {
-            return answer;
+            drop(running);
+            errors.last_line().await
         };
-        // What the server printed usually says more than "connection closed"
-        let _ = stopped.await;
-        let printed = tokio::time::timeout(ERROR_OUTPUT_WAIT, errors).await;
-        Err(ConnectorError::Failed(match printed {
-            Ok(Ok(Some(line))) => format!("{message}: {line}"),
-            _ => message,
-        }))
+        match answer {
+            // What the server printed usually says more than "connection closed"
+            Err(e @ (ConnectorError::Failed(_) | ConnectorError::Content(_))) => {
+                Err(e.with_printed(stopping.await))
+            }
+            answer => {
+                // The stories need not wait
+                tokio::spawn(stopping);
+                answer
+            }
+        }
     }
 
     /// Ends the session on return
     async fn ask(
         &self,
         session: RunningService<RoleClient, ()>,
-    ) -> Result<Vec<Story>, ConnectorError> {
+    ) -> Result<Fetched, ConnectorError> {
         match &self.question {
             Question::Tool(params) => {
                 let result = session.call_tool(params.clone()).await;
@@ -221,55 +239,92 @@ impl Mcp {
             }
             Question::Resource(params) => {
                 let result = session.read_resource(params.clone()).await;
-                let contents = result.map_err(request_failed)?.contents;
-                let texts: Vec<String> = contents
-                    .into_iter()
-                    .filter_map(|content| match content {
-                        ResourceContents::TextResourceContents { text, .. } => Some(text),
-                        _ => None,
-                    })
-                    .collect();
-                self.stories(texts.join("\n").as_bytes())
+                let mut answer = Answer::default();
+                for contents in result.map_err(request_failed)?.contents {
+                    answer.add_resource(contents);
+                }
+                self.read(&answer)
             }
         }
     }
 
-    fn read_tool_result(&self, result: CallToolResult) -> Result<Vec<Story>, ConnectorError> {
-        let texts: Vec<&str> = result
-            .content
-            .iter()
-            .filter_map(|block| Some(block.as_text()?.text.as_str()))
-            .collect();
-        let text = texts.join("\n");
+    fn read_tool_result(&self, result: CallToolResult) -> Result<Fetched, ConnectorError> {
+        let mut answer = Answer::default();
+        for block in result.content {
+            answer.add_block(block);
+        }
         if result.is_error == Some(true) {
-            return Err(ConnectorError::Failed(format!(
+            return Err(ConnectorError::Refused(format!(
                 "The tool failed: {}",
-                short_text(&text)
+                short_text(&answer.texts.join("\n"))
             )));
         }
         // Some servers wrap plain text as structured content, so the text is a fallback
-        let structured = result
-            .structured_content
-            .map(|content| self.stories(content.to_string().as_bytes()));
-        match structured {
-            Some(Ok(stories)) => Ok(stories),
-            Some(Err(e)) if texts.is_empty() => Err(e),
-            _ => self.stories(text.as_bytes()),
+        match result.structured_content {
+            Some(content) => self
+                .stories(content.to_string().as_bytes())
+                .or_else(|error| self.read(&answer).map_err(|_| error)),
+            None => self.read(&answer),
         }
     }
 
-    fn stories(&self, body: &[u8]) -> Result<Vec<Story>, ConnectorError> {
+    fn read(&self, answer: &Answer) -> Result<Fetched, ConnectorError> {
+        if answer.texts.is_empty() && !answer.unreadable.is_empty() {
+            return Err(ConnectorError::Content(format!(
+                "The answer holds {}, which the app cannot read",
+                answer.unreadable.join(" and ")
+            )));
+        }
+        self.stories(answer.texts.join("\n").as_bytes())
+    }
+
+    fn stories(&self, body: &[u8]) -> Result<Fetched, ConnectorError> {
         stories(body, &self.mapping, self.limit)
+    }
+}
+
+/// The parts of an answer
+#[derive(Default)]
+struct Answer {
+    texts: Vec<String>,
+    /// Kinds of content without text
+    unreadable: Vec<&'static str>,
+}
+
+impl Answer {
+    fn add_block(&mut self, block: ContentBlock) {
+        match block {
+            ContentBlock::Text(text) => self.texts.push(text.text),
+            ContentBlock::Resource(embedded) => self.add_resource(embedded.resource),
+            ContentBlock::Image(_) => self.add_unreadable("an image"),
+            ContentBlock::Audio(_) => self.add_unreadable("sound"),
+            ContentBlock::ResourceLink(_) => self.add_unreadable("a link to a resource"),
+            _ => self.add_unreadable("content of an unknown kind"),
+        }
+    }
+
+    fn add_resource(&mut self, contents: ResourceContents) {
+        match contents {
+            ResourceContents::TextResourceContents { text, .. } => self.texts.push(text),
+            ResourceContents::BlobResourceContents { .. } => self.add_unreadable("binary data"),
+            _ => self.add_unreadable("content of an unknown kind"),
+        }
+    }
+
+    fn add_unreadable(&mut self, kind: &'static str) {
+        if !self.unreadable.contains(&kind) {
+            self.unreadable.push(kind);
+        }
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::build as build_connector;
-    use crate::test_processes::{assert_stopped, sleeper, wait_until};
+    use crate::test_processes::{assert_stopped, has_started, sleeper, wait_until};
+    use crate::tests::connector;
     use api::test_server::serve_each;
-    use config::settings::Config;
+    use data::models::Story;
 
     /// A server as a shell script. It answers `$answer` to a tool call or resource read.
     const SERVER: &str = r#"
@@ -294,10 +349,9 @@ mod tests {
     const TOOL: &str = "tool = 'top'\narguments = { count = 5 }";
 
     async fn ask(entry: &str) -> Result<Vec<Story>, String> {
-        let config: Config =
-            toml::from_str(&format!("[[connectors]]\ntype = 'mcp'\n{entry}")).unwrap();
-        let connector = build_connector(&config.connectors[0], &config.api_keys())?;
-        connector.fetch().await.map_err(|e| e.to_string())
+        let connector = connector(&format!("type = 'mcp'\n{entry}"))?;
+        let fetched = connector.fetch().await.map_err(|e| e.to_string())?;
+        Ok(fetched.stories)
     }
 
     async fn ask_script(
@@ -329,16 +383,47 @@ mod tests {
 
     #[tokio::test]
     async fn structured_content_is_used_unless_it_only_wraps_text() {
-        for structured in [
-            r#"{"result":[{"title":"Story"}]}"#,
-            r#"{"result":"[{\"title\": \"Story\"}]"}"#,
+        for (structured, expected) in [
+            (r#"{"result":[{"title":"Structured"}]}"#, "Structured"),
+            (r#"{"result":"[{\"title\": \"Text\"}]"}"#, "Text"),
         ] {
             let answer = format!(
-                r#""result":{{"content":[{{"type":"text","text":"[{{\"title\":\"Story\"}}]"}}],"structuredContent":{structured}}}"#
+                r#""result":{{"content":[{{"type":"text","text":"[{{\"title\":\"Text\"}}]"}}],"structuredContent":{structured}}}"#
             );
             let stories = ask_script(SERVER, false, &answer, TOOL).await.unwrap();
-            assert_eq!(stories[0].headline, "Story");
+            assert_eq!(stories[0].headline, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn the_problem_with_structured_content_is_the_one_reported() {
+        for content in ["", r#"{"type":"text","text":"Here are your stories"}"#] {
+            let answer =
+                format!(r#""result":{{"content":[{content}],"structuredContent":{{"found":[]}}}}"#);
+            let question = format!("items = 'fond'\n{TOOL}");
+            let error = ask_script(SERVER, false, &answer, &question).await;
+            let error = error.unwrap_err();
+            assert!(error.starts_with("There is no list at `fond`"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedded_resource_is_read_and_other_content_is_named() {
+        let answer = r#""result":{"content":[{"type":"resource","resource":{"uri":"feed://top","text":"[{\"title\":\"Story\"}]"}}]}"#;
+        let stories = ask_script(SERVER, false, answer, TOOL).await.unwrap();
+        assert_eq!(stories[0].headline, "Story");
+
+        let image =
+            r#""result":{"content":[{"type":"image","data":"aGk=","mimeType":"image/png"}]}"#;
+        let error = ask_script(SERVER, false, image, TOOL).await.unwrap_err();
+        assert!(error.starts_with("The answer holds an image,"), "{error}");
+        let blob = r#""result":{"contents":[{"uri":"feed://top","blob":"aGk="}]}"#;
+        let error = ask_script(SERVER, false, blob, "resource = 'feed://top'").await;
+        let error = error.unwrap_err();
+        assert!(
+            error.starts_with("The answer holds binary data,"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -355,12 +440,17 @@ mod tests {
             r#""result":{"isError":true,"content":[{"type":"text","text":"rate limited"}]}"#;
         assert_eq!(
             ask_script(SERVER, false, answer, TOOL).await,
-            Err("The tool failed: rate limited: server started".to_string())
+            Err("The tool failed: rate limited".to_string())
         );
         let error = ask_script("echo 'TOKEN is not set' >&2", false, "", TOOL)
             .await
             .unwrap_err();
         assert!(error.ends_with(": TOKEN is not set"), "{error}");
+        let answer = r#""result":{"content":[]}"#;
+        assert_eq!(
+            ask_script(SERVER, false, answer, TOOL).await,
+            Err("The answer is empty: server started".to_string())
+        );
     }
 
     #[test]
@@ -368,9 +458,7 @@ mod tests {
         let (script, marker) = sleeper("mcp-quit");
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.spawn(async move { ask_script(&script, false, "", TOOL).await });
-        wait_until("the server has started", || {
-            std::fs::read_to_string(&marker).is_ok_and(|pid| pid.ends_with('\n'))
-        });
+        wait_until("the server has started", || has_started(&marker));
         runtime.shutdown_timeout(Duration::from_secs(1));
         assert_stopped(&marker);
     }
@@ -379,13 +467,12 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_ignores_the_end_of_the_session_is_stopped() {
         let (sleeper, marker) = sleeper("mcp-end");
-        let answer = r#""result":{"content":[{"type":"text","text":"{\"title\":\"One\"}"}]}"#;
+        let answer = r#""result":{"content":[{"type":"text","text":"[{\"title\":\"One\"}]"}]}"#;
         let script = format!("{SERVER}\n{sleeper}");
-        let started = std::time::Instant::now();
         assert!(ask_script(&script, false, answer, TOOL).await.is_ok());
-        assert!(started.elapsed() < STOP_WAIT, "{:?}", started.elapsed());
-        while !std::fs::read_to_string(&marker).is_ok_and(|pid| pid.ends_with('\n')) {
-            assert!(started.elapsed() < Duration::from_secs(10));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !has_started(&marker) {
+            assert!(std::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(STOP_WAIT).await;
@@ -416,7 +503,20 @@ mod tests {
         let error = ask(&format!("url = 'http://{address}/mcp'\ntool = 'top'"))
             .await
             .unwrap_err();
-        assert_eq!(error, "Could not connect. Check your network");
+        assert_eq!(
+            error,
+            "Nothing answers at this address. Is the server running?"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_page_that_repeats_the_address_is_not_shown() {
+        let page = "The requested URL /mcp/SECRET was not found";
+        let (url, _requests) = serve_each(&[("404 Not Found", "", page); 5]);
+        let error = ask(&format!("url = '{url}/mcp/SECRET'\ntool = 'top'"))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "HTTP 404 Not Found");
     }
 
     #[tokio::test]

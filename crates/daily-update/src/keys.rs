@@ -13,7 +13,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    // Windows reports AltGr, which types characters such as [ on many keyboards, as both
+    let shortcut = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if shortcut == KeyModifiers::CONTROL {
         if key.code == KeyCode::Char('c') {
             app.quit();
         }
@@ -111,6 +113,14 @@ mod tests {
             );
             assert!(!app.is_running());
         }
+    }
+
+    #[test]
+    fn characters_typed_with_alt_gr_are_not_shortcuts() {
+        let mut app = test_app();
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char(']'), alt_gr));
+        assert!(app.virality() > 0.55);
     }
 
     #[test]

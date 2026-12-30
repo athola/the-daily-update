@@ -115,7 +115,7 @@ fn empty_dashboard_shows_placeholders() {
     assert_shows(
         &render(&empty_app()),
         &[
-            "No news available",
+            "No news. Press 'r' to refresh.",
             "┌ STOCKS ",
             "No stock prices yet",
             "Weather unavailable",
@@ -217,14 +217,22 @@ fn stories_show_their_numbers_and_why_they_are_there() {
 }
 
 #[test]
+fn a_story_without_a_date_says_when_it_was_first_seen() {
+    let mut app = empty_app();
+    let mut item = news("Undated", "Blog");
+    item.dated = false;
+    app.news = vec![item.into()];
+    assert_shows(&render(&app), &["Undated (Blog, first seen just now)"]);
+}
+
+#[test]
 fn the_title_names_the_view_and_the_filter() {
     let mut app = empty_app();
     app.next_view();
     app.next_connector();
     app.next_connector();
     assert_shows(&render(&app), &["NEWS Rising, only hackernews"]);
-    app.config.connectors.clear();
-    assert_shows(&render(&app), &["No sources. Add [[connectors]]"]);
+    assert_shows(&render(&app), &["No news from hackernews."]);
 }
 
 #[test]
@@ -242,7 +250,7 @@ fn the_projects_view_says_which_project_a_story_fits() {
         &render(&app),
         &[
             "NEWS Your projects, 50% popularity",
-            "No current stories fit your GitHub projects.",
+            "No news. Press 'r' to refresh.",
         ],
     );
 
@@ -389,7 +397,7 @@ fn help_fits_a_standard_terminal() {
     let mut app = empty_app();
     app.help_open = true;
     assert_shows(
-        &render_sized(&app, 80, 24),
+        &render_sized(&app, 80, 20),
         &[
             "Help - The Daily Update",
             "Navigation",
@@ -407,6 +415,7 @@ fn help_fits_a_standard_terminal() {
             "Press any key to close",
         ],
     );
+    assert_shows(&render_sized(&app, 80, 12), &["Press any key to close"]);
 }
 
 #[test]
@@ -480,6 +489,31 @@ fn long_errors_are_wrapped_inside_the_panel() {
     let output = render_sized(&app, 70, 40);
     assert_eq!(output.matches("this is the end").count(), 2, "{output}");
     assert_shows(&output, &["Tech stocks rally", "[x] SPY"]);
+}
+
+#[test]
+fn many_errors_are_listed_and_counted() {
+    let mut app = app_with_data();
+    for n in 1..=9 {
+        let error = "HTTP 503 Service Unavailable".to_string();
+        app.errors.connectors.insert(format!("site {n}"), error);
+    }
+    let output = render_sized(&app, 100, 24);
+    assert_shows(
+        &output,
+        &[
+            "⚠ 9 problems",
+            "⚠ site 1: HTTP 503 Service Unavailable ",
+            "⚠ site 2",
+            "Tech stocks rally",
+        ],
+    );
+}
+
+#[test]
+fn the_status_bar_is_the_last_line_of_a_tall_terminal() {
+    let output = render_sized(&empty_app(), 120, 90);
+    assert_shows(output.lines().last().unwrap(), &["[q] Quit"]);
 }
 
 #[test]

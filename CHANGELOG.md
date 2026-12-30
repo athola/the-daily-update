@@ -29,7 +29,9 @@
 - Past days show the headlines saved while the app was running
 - The setup wizard also runs when an API key is malformed. Closing its input cancels it
   without saving.
-- Databases from 0.1.0 are upgraded when they are opened. No action is needed.
+- Databases from 0.1.0 are upgraded when they are opened. No action is needed. Before going
+  back to 0.1.0, copy `config.toml` and `data.db`: its setup wizard overwrites the config file
+  without a copy, and each refresh deletes the saved news.
 - On Linux and macOS, only the owner can read the config file. The permissions of an
   existing file are tightened when the app starts.
 - Unknown settings in the config file are named at startup. If setup rewrites a file with
@@ -51,6 +53,13 @@
 - Closing the terminal window ends the app
 - The stock browser's filter accepts punctuation, as in "S&P"
 - Dates work in time zones where the clock skips midnight
+- Failed connections say why, for example that the host was not found
+- A watchlist that could not be saved at first is saved with the next stock that is added
+- Refreshing also updates the past day on screen
+- An empty news panel says why it is empty, and several errors are listed and counted
+- Characters typed with AltGr on Windows are no longer taken for shortcuts
+- The help window can be closed by its own instruction in low terminals, and the status bar is
+  the last line of tall ones
 
 ## 0.1.0
 

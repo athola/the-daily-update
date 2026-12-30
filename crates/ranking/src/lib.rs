@@ -1,8 +1,8 @@
 //! Orders the feed.
 //!
 //! A story's score is `weight × freshness × ((1 - v) × interest + v × popularity)`, where
-//! `v` is the reader's `virality` setting and each part lies between 0 and 1. Nothing here
-//! reads the clock, the network or the database, so the same stories always give the same
+//! `v` is the reader's `virality` setting. Weight is 1 unless the reader changes it, and
+//! each other part lies between 0 and 1. Nothing here reads the clock, the network or the database, so the same stories always give the same
 //! order. `docs/adr/009-feed-ranking.md` gives the reasons and sources.
 
 mod interest;
@@ -62,7 +62,8 @@ pub struct Ranked {
     pub also_on: Vec<String>,
     /// The reader's topics that it matches
     pub topics: Vec<String>,
-    /// The reader's projects that it concerns, in the view that asks for them
+    /// The reader's projects that it concerns, in the view that asks for them, as text to
+    /// show: "app (rust, tui)"
     pub projects: Vec<String>,
     /// How fast it gathers points and comments, as a multiple of what is usual at its source
     pub pace: Option<f64>,
@@ -140,10 +141,10 @@ impl Profile {
             interests: Interests::new(&config.interests),
             projects: Projects::new(&config.github),
             weights: config
-                .connectors
-                .iter()
-                .filter(|c| c.enabled)
-                .map(|c| (c.name().to_string(), within(c.weight, 0.0, 100.0, 1.0)))
+                .active_connectors()
+                .into_iter()
+                .flatten()
+                .map(|c| (c.name().to_string(), c.weight()))
                 .collect(),
             virality: within(ranking.virality, 0.0, 1.0, 0.5),
             half_life_hours: within(ranking.half_life_hours, 0.5, 24.0 * 365.0, 24.0),
@@ -163,6 +164,11 @@ impl Profile {
     /// Replace the projects found on GitHub
     pub fn set_projects(&mut self, found: &[Project]) {
         self.projects.set(found);
+    }
+
+    /// Whether any project has words to look for
+    pub fn has_projects(&self) -> bool {
+        !self.projects.is_empty()
     }
 
     /// 1 for a new story, and half as much after each half-life
@@ -196,11 +202,13 @@ struct Candidate {
 }
 
 /// Order stories for a view, best first, and leave out the muted ones.
-/// Copies of a story from several connectors become one.
+/// Copies of a story from several connectors become one. With a `source`, only the stories
+/// of the connector with this name are left.
 pub fn rank(
     items: &[NewsItem],
     profile: &Profile,
     view: View,
+    source: Option<&str>,
     limit: usize,
     now: Timestamp,
 ) -> Vec<Ranked> {
@@ -209,7 +217,9 @@ pub fn rank(
     let mut candidates: Vec<Candidate> = same_story::group(items)
         .into_iter()
         .filter(|copies| !copies.iter().any(|item| profile.interests.mutes(item)))
-        .map(|copies| candidate(&copies, profile, view, &usual, now))
+        // Only now, as another connector's copy can be the one that is muted
+        .filter(|copies| copies.iter().any(|item| is_from(item, source)))
+        .map(|copies| candidate(&copies, profile, view, source, &usual, now))
         .collect();
 
     // Later steps keep this order among equals, so the list never flickers
@@ -234,11 +244,16 @@ fn newest_first(a: &NewsItem, b: &NewsItem) -> Ordering {
         .then_with(|| (&a.connector, &a.id).cmp(&(&b.connector, &b.id)))
 }
 
-/// Judge a story by its most popular copy, which is the one shown
+fn is_from(item: &NewsItem, source: Option<&str>) -> bool {
+    source.is_none_or(|source| item.connector == source)
+}
+
+/// Judge a story by its most popular copy from the chosen source, which is the one shown
 fn candidate(
     copies: &[&NewsItem],
     profile: &Profile,
     view: View,
+    source: Option<&str>,
     usual: &UsualPace,
     now: Timestamp,
 ) -> Candidate {
@@ -247,7 +262,8 @@ fn candidate(
         .map(|item| (*item, usual.popularity(item)))
         .collect();
     rated.sort_by(|(item, a), (other, b)| {
-        let by_level = b.level.total_cmp(&a.level);
+        let by_source = is_from(other, source).cmp(&is_from(item, source));
+        let by_level = by_source.then(b.level.total_cmp(&a.level));
         by_level.then_with(|| newest_first(item, other))
     });
     let (best, popularity) = rated[0];
@@ -270,16 +286,10 @@ fn candidate(
 
     let scale = weight * profile.freshness(best, now);
     let blend = (1.0 - profile.virality) * interest.level + profile.virality * level;
-    let mut item = best.clone();
-    for tag in copies.iter().flat_map(|copy| &copy.tags) {
-        if !item.tags.contains(tag) {
-            item.tags.push(tag.clone());
-        }
-    }
     Candidate {
         score: scale * blend,
         popular: scale * level,
-        words: words(&item.headline),
+        words: words(&best.headline),
         repetition: 0.0,
         ranked: Ranked {
             also_on,
@@ -292,7 +302,7 @@ fn candidate(
             rising: best.dated
                 && popularity.pace.is_some_and(|pace| pace >= RISING_PACE)
                 && hours(now - best.published_at) <= RISING_MAX_AGE_HOURS,
-            ..Ranked::from(item)
+            ..Ranked::from(best.clone())
         },
     }
 }
@@ -358,10 +368,7 @@ fn position_of_max(
         .iter()
         .enumerate()
         .filter_map(|(index, candidate)| Some((index, value(candidate)?)))
-        .max_by(|(i, a), (j, b)| match a.total_cmp(b) {
-            Ordering::Equal => j.cmp(i),
-            order => order,
-        })
+        .max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)))
         .map(|(index, _)| index)
 }
 
@@ -377,11 +384,7 @@ fn words(headline: &str) -> HashSet<String> {
 fn similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     let common = a.intersection(b).count();
     let all = a.len() + b.len() - common;
-    if all == 0 {
-        0.0
-    } else {
-        common as f64 / all as f64
-    }
+    common as f64 / all.max(1) as f64
 }
 
 #[cfg(test)]

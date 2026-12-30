@@ -22,6 +22,16 @@ const MIN_AGE_HOURS: f64 = 0.5;
 /// With fewer stories there is no telling what is usual at a source
 const MIN_STORIES: usize = 5;
 
+/// Points plus half the comments, so that an argument does not count like a good story.
+/// None if the source counts neither.
+fn engagement(score: Option<u32>, comments: Option<u32>) -> Option<f64> {
+    if score.is_none() && comments.is_none() {
+        return None;
+    }
+    let count = |n: Option<u32>| f64::from(n.unwrap_or(0));
+    Some(count(score) + count(comments) / 2.0)
+}
+
 /// The usual engagement per hour of attention at each connector
 pub(crate) struct UsualPace(HashMap<String, f64>);
 
@@ -36,7 +46,7 @@ impl UsualPace {
     pub fn of(items: &[NewsItem]) -> Self {
         let mut paces: HashMap<String, Vec<f64>> = HashMap::new();
         for item in items {
-            if let Some(engagement) = item.engagement() {
+            if let Some(engagement) = engagement(item.score, item.comments) {
                 let pace = engagement / attention(item, item.fetched_at).max(MIN_AGE_HOURS);
                 paces.entry(item.connector.clone()).or_default().push(pace);
             }
@@ -56,18 +66,20 @@ impl UsualPace {
             pace: None,
         };
         let usual = self.0.get(&item.connector).copied().unwrap_or(0.0);
-        let Some(engagement) = item.engagement().filter(|_| usual > 0.0) else {
+        let now = engagement(item.score, item.comments);
+        let Some(now) = now.filter(|_| usual > 0.0) else {
             return unknown;
         };
         let attention_now = attention(item, item.fetched_at);
-        let overall = (HEAD_START_HOURS * usual + engagement) / (HEAD_START_HOURS + attention_now);
+        let overall = (HEAD_START_HOURS * usual + now) / (HEAD_START_HOURS + attention_now);
         // Lately matters more the longer ago an earlier fetch was
         let current = item
             .earlier
             .filter(|_| item.dated)
-            .map_or(overall, |earlier| {
-                let gained = (engagement - earlier.engagement).max(0.0);
-                let elapsed = (attention_now - attention(item, earlier.at)).max(0.0);
+            .and_then(|earlier| Some((earlier.at, engagement(earlier.score, earlier.comments)?)))
+            .map_or(overall, |(at, before)| {
+                let gained = (now - before).max(0.0);
+                let elapsed = (attention_now - attention(item, at)).max(0.0);
                 (HEAD_START_HOURS * overall + gained) / (HEAD_START_HOURS + elapsed)
             });
         let pace = current / usual;

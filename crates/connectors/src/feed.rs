@@ -3,14 +3,13 @@
 use std::collections::BTreeMap;
 
 use api::http::{client_for, fetch_bytes};
-use data::models::Story;
 use futures::future::{BoxFuture, FutureExt};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 
 use crate::parse::{stories, Fields, Mapping};
-use crate::{options, Connector, ConnectorError, Context};
+use crate::{options, Connector, ConnectorError, Context, Fetched};
 
 const ACCEPTED: &str = "application/rss+xml, application/atom+xml, application/feed+json, \
                         application/json;q=0.9, application/xml;q=0.8, */*;q=0.5";
@@ -47,18 +46,19 @@ pub(crate) fn build(
         .or_insert(HeaderValue::from_static(ACCEPTED));
     Ok(Box::new(Feed {
         client,
-        url,
-        headers,
         mapping: Mapping {
             items: options.items,
             fields: options.fields,
+            address: Some(url.to_string()),
         },
+        url,
+        headers,
         limit: context.limit,
     }))
 }
 
 impl Connector for Feed {
-    fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
         async {
             let request = self.client.get(self.url.clone());
             let body = fetch_bytes(request.headers(self.headers.clone())).await?;
@@ -84,7 +84,7 @@ mod tests {
             mapping: Mapping::default(),
             limit: 5,
         };
-        assert_eq!(feed.fetch().await.unwrap()[0].headline, "Story");
+        assert_eq!(feed.fetch().await.unwrap().stories[0].headline, "Story");
         let request = requests.recv().unwrap().to_lowercase();
         assert!(request.contains("x-token: abc"), "{request}");
     }

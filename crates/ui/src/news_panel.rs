@@ -16,51 +16,33 @@ use app::{App, Panel};
 /// Below this height every line goes to headlines
 const MIN_HEIGHT_FOR_REASONS: u16 = 4;
 
-/// Render the news panel
 pub fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
     let is_active = app.active_panel == Panel::News;
 
     let mut title_parts = vec![
         Span::raw(" NEWS "),
-        Span::styled(order(app), Style::default().fg(Color::DarkGray)),
+        Span::styled(order(app), Color::DarkGray),
     ];
 
     if app.fetching {
-        title_parts.push(Span::styled(
-            "[Refreshing...] ",
-            Style::default().fg(Color::Cyan),
-        ));
+        title_parts.push(Span::styled("[Refreshing...] ", Color::Cyan));
     }
 
-    let error = app.errors.news_panel();
-    let mut content = render_panel(frame, area, title_parts, error.as_deref(), is_active);
+    let errors = app.errors.news_panel();
+    let mut content = render_panel(frame, area, title_parts, &errors, is_active);
     if let Some(selected) = app.news.get(app.news_selected) {
         if content.height >= MIN_HEIGHT_FOR_REASONS {
             let [list, reasons] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
-            let line = Line::styled(
-                format!("  {}", selected.reasons()),
-                Style::default().fg(Color::DarkGray),
-            );
+            let line = Line::styled(format!("  {}", selected.reasons()), Color::DarkGray);
             frame.render_widget(Paragraph::new(line), reasons);
             content = list;
         }
     }
 
     let items: Vec<ListItem> = if app.news.is_empty() {
-        let text = if app.errors.past_news.is_some() {
-            "  The headlines for this day could not be loaded."
-        } else if app.selected_date.is_some() {
-            "  No headlines were saved for this day."
-        } else if !app.config.connectors.iter().any(|c| c.enabled) {
-            "  No sources. Add [[connectors]] to the config file."
-        } else if app.view == View::Projects {
-            "  No current stories fit your GitHub projects."
-        } else {
-            "  No news available. Press 'r' to refresh."
-        };
-        let quiet = Style::default().fg(Color::DarkGray);
-        vec![ListItem::new(Line::styled(text, quiet))]
+        let text = format!("  {}", app.why_no_news());
+        vec![ListItem::new(Line::styled(text, Color::DarkGray))]
     } else {
         app.news
             .iter()
@@ -115,15 +97,17 @@ fn row(ranked: &Ranked) -> Line<'_> {
     if let Some(comments) = item.comments {
         details.push(counted(comments, "comment"));
     }
-    details.push(format_relative_time(item.published_at));
+    let age = format_relative_time(item.published_at);
+    details.push(if item.dated {
+        age
+    } else {
+        format!("first seen {age}")
+    });
 
     Line::from(vec![
-        Span::styled(format!("  {marker} "), Style::default().fg(colour)),
-        Span::styled(&item.headline, Style::default().fg(Color::White)),
-        Span::styled(
-            format!(" ({})", details.join(", ")),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(format!("  {marker} "), colour),
+        Span::styled(&item.headline, Color::White),
+        Span::styled(format!(" ({})", details.join(", ")), Color::DarkGray),
     ])
 }
 

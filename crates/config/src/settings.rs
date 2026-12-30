@@ -5,7 +5,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::feed::{ConnectorConfig, GithubConfig, InterestsConfig, RankingConfig, NEWSAPI};
@@ -101,6 +101,14 @@ pub struct ApiKeys {
     pub tiingo: Option<ApiKey>,
 }
 
+/// An enabled `[[connectors]]` entry that has no name to store its stories under
+#[derive(Debug, PartialEq)]
+pub struct RefusedConnector {
+    /// Its place in the config file, such as "connector 3"
+    pub place: String,
+    pub reason: String,
+}
+
 /// Watchlist used when none is configured
 pub fn default_watchlist() -> Vec<String> {
     ["SPY", "QQQ", "DIA"].map(String::from).into()
@@ -160,24 +168,21 @@ impl Config {
     }
 
     fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut config = if path.exists() {
-            restrict_to_owner(path);
-            let content = fs::read_to_string(path)
-                .with_context(|| format!("Failed to read config from {:?}", path))?;
-            let parse_error = |e| parse_error(path, &content, &e);
-            let mut config: Config = toml::from_str(&content).map_err(parse_error)?;
-            let file: toml::Table = content.parse().map_err(parse_error)?;
-            config.unknown_keys = unknown_keys(&file);
-            if !file.contains_key(CONNECTORS) {
-                config.connectors = ConnectorConfig::starter_set();
+        restrict_to_owner(path);
+        let content = match fs::read_to_string(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => {
+                return Err(anyhow!("{path:?} is a link to a file that does not exist"));
             }
-            config
-        } else {
-            Config {
-                connectors: ConnectorConfig::starter_set(),
-                ..Config::default()
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            content => content.with_context(|| format!("Failed to read config from {path:?}"))?,
         };
+        let parse_error = |e| parse_error(path, &content, &e);
+        let mut config: Config = toml::from_str(&content).map_err(parse_error)?;
+        let file: toml::Table = content.parse().map_err(parse_error)?;
+        config.unknown_keys = unknown_keys(&file);
+        if !file.contains_key(CONNECTORS) {
+            config.connectors = ConnectorConfig::starter_set();
+        }
 
         let [news_api_key, weather_api_key, tiingo_api_key] = API_KEY_VARIABLES.map(env);
         config.env_apis = ApiConfig {
@@ -196,7 +201,7 @@ impl Config {
     fn save_to(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
         let old = fs::read_to_string(path);
-        if !self.unknown_keys.is_empty() || old.as_deref().is_ok_and(has_comments) {
+        if !self.unknown_keys.is_empty() || old.as_deref().is_ok_and(may_have_comments) {
             let backup = path.with_extension("toml.bak");
             old.map_err(Into::into)
                 .and_then(|old| write_private(&backup, &old))
@@ -228,10 +233,8 @@ impl Config {
     /// The news key is needed only while a NewsAPI connector is enabled.
     pub fn missing_api_keys(&self) -> Vec<&'static str> {
         let keys = self.api_keys();
-        let uses_newsapi = self
-            .connectors
-            .iter()
-            .any(|c| c.enabled && c.kind == NEWSAPI);
+        let mut connectors = self.active_connectors().into_iter().flatten();
+        let uses_newsapi = connectors.any(|c| c.kind == NEWSAPI);
         let missing = [
             uses_newsapi && keys.news.is_none(),
             keys.weather.is_none(),
@@ -242,6 +245,44 @@ impl Config {
             .zip(missing)
             .filter(|(_, missing)| *missing)
             .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Get the environment variables that hold something other than an API key
+    pub fn malformed_env_keys(&self) -> Vec<&'static str> {
+        let env = &self.env_apis;
+        let keys = [&env.news_api_key, &env.weather_api_key, &env.tiingo_api_key];
+        let is_malformed = |key: &str| !key.trim().is_empty() && ApiKey::parse(key).is_none();
+        API_KEY_VARIABLES
+            .into_iter()
+            .zip(keys)
+            .filter(|(_, key)| key.as_deref().is_some_and(is_malformed))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// The enabled connectors. Stories are stored and shown under their connector's name,
+    /// so one without a name of its own is refused.
+    pub fn active_connectors(&self) -> Vec<Result<&ConnectorConfig, RefusedConnector>> {
+        let mut taken: Vec<&str> = Vec::new();
+        let entries = self.connectors.iter().zip(1..);
+        entries
+            .filter(|(entry, _)| entry.enabled)
+            .map(|(entry, position)| {
+                let name = entry.name();
+                let reason = match entry.problem() {
+                    Some(problem) if !entry.has_usable_name() => problem,
+                    _ if taken.contains(&name) => {
+                        format!("Give it a `name` of its own: \"{name}\" is taken")
+                    }
+                    _ => {
+                        taken.push(name);
+                        return Ok(entry);
+                    }
+                };
+                let place = format!("connector {position}");
+                Err(RefusedConnector { place, reason })
+            })
             .collect()
     }
 }
@@ -265,10 +306,13 @@ fn unknown_keys(file: &toml::Table) -> Vec<String> {
     unknown
 }
 
-/// Whether a config file has notes that saving would lose
-fn has_comments(content: &str) -> bool {
-    let mut lines = content.lines();
-    lines.any(|line| line.trim_start().starts_with('#') || line.contains(" #"))
+/// Whether a config file may have notes that saving would lose. One that this program wrote
+/// has none, even if a value contains the sign for them.
+fn may_have_comments(content: &str) -> bool {
+    let written = toml::from_str::<Config>(content)
+        .ok()
+        .and_then(|config| toml::to_string_pretty(&config).ok());
+    content.contains('#') && written.as_deref() != Some(content)
 }
 
 /// Describe a parse error by line only: TOML errors quote the line, which may hold a key
@@ -540,6 +584,8 @@ mod tests {
         config.apis.tiingo_api_key = Some("good".to_string());
         config.env_apis.tiingo_api_key = Some("\"quoted\"".to_string());
         assert_eq!(config.api_keys().tiingo, ApiKey::parse("good"));
+        config.env_apis.weather_api_key = Some(" ".to_string());
+        assert_eq!(config.malformed_env_keys(), ["TIINGO_API_KEY"]);
     }
 
     #[test]
@@ -578,6 +624,8 @@ mod tests {
         for (content, kept) in [
             ("# mine\n[general]\n", true),
             ("[general] # mine\n", true),
+            ("[general]\t# mine\n", true),
+            ("[general]\nvim_mode = true# mine\n", true),
             ("[general]\ndefault_location = 'Rome'\n", false),
         ] {
             let dir = TempDir::new("comments");
@@ -588,6 +636,64 @@ mod tests {
             let backup = fs::read_to_string(dir.0.join("config.toml.bak")).ok();
             assert_eq!(backup.as_deref(), kept.then_some(content));
         }
+    }
+
+    #[test]
+    fn a_number_sign_in_a_value_does_not_replace_an_earlier_backup() {
+        let dir = TempDir::new("sign");
+        let path = dir.config();
+        fs::write(&path, "[general] # mine\ndefault_location = 'A#1'\n").unwrap();
+        for vim_mode in [true, false] {
+            let mut config = Config::load_from(&path, |_| None).unwrap();
+            config.general.vim_mode = vim_mode;
+            config.save_to(&path).unwrap();
+        }
+        let backup = fs::read_to_string(dir.0.join("config.toml.bak")).unwrap();
+        assert!(backup.contains("# mine"), "{backup}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_file_is_not_a_first_run() {
+        let dir = TempDir::new("dangling");
+        let path = dir.config();
+        std::os::unix::fs::symlink(dir.0.join("gone.toml"), &path).unwrap();
+        let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
+        assert!(
+            error.contains("link to a file that does not exist"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_enabled_connectors_with_their_own_name_are_active() {
+        let config: Config = toml::from_str(
+            "[[connectors]]\ntype = 'hackernews'\n\
+             [[connectors]]\ntype = 'lobsters'\nenabled = false\n\
+             [[connectors]]\ntype = 'hackernews'\nweight = 9\n\
+             [[connectors]]\ntype = 'hackernews'\nname = ''\n\
+             [[connectors]]\ntype = 'hackernews'\nname = 'Show HN'\nlimit = 'x'",
+        )
+        .unwrap();
+        let active = config.active_connectors();
+        let active: Vec<_> = active
+            .iter()
+            .map(|entry| match entry {
+                Ok(entry) => (entry.name(), None),
+                Err(refused) => (refused.place.as_str(), Some(refused.reason.as_str())),
+            })
+            .collect();
+        let taken = "Give it a `name` of its own: \"hackernews\" is taken";
+        assert_eq!(
+            active,
+            [
+                ("hackernews", None),
+                ("connector 3", Some(taken)),
+                ("connector 4", Some("`name` must be text")),
+                // Its saved stories can still be shown under its name
+                ("Show HN", None),
+            ]
+        );
     }
 
     #[test]

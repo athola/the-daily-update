@@ -7,13 +7,13 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use api::github::GithubClient;
-use api::http::HttpError;
+use api::http::{http_client, Client};
 use api::stocks::StocksClient;
 use api::weather::WeatherClient;
 use api::{StocksProvider, WeatherProvider};
 use config::settings::{ApiKeys, Config};
 use config::ApiKey;
-use connectors::Connector;
+use connectors::{Connector, Fetched};
 use data::db::Database;
 use data::models::{NewsItem, Project, StockData, WeatherData};
 use jiff::Timestamp;
@@ -59,6 +59,8 @@ pub enum FetchSource {
     Projects,
     Weather,
     Stocks,
+    /// Stocks that are added to the ones on screen
+    AddedStocks,
 }
 
 /// Background fetcher that updates data asynchronously.
@@ -83,54 +85,56 @@ impl BackgroundFetcher {
     /// Create a new background fetcher. `cached_stocks` supply known company names.
     pub fn new(config: &Config, cached_stocks: &[StockData]) -> Self {
         let keys = config.api_keys();
-        let connectors = build_connectors(config, &keys);
-        let stocks_client = create_client(keys.tiingo, "TIINGO_API_KEY", StocksClient::new);
+        // Creating one takes tens of milliseconds, and clones share their connections
+        let client = http_client().map_err(|e| e.to_string());
+        let client = client.as_ref().map_err(String::clone);
+        let stocks_client = client.clone().and_then(|client| {
+            let key = required(&keys.tiingo, "TIINGO_API_KEY")?;
+            Ok(StocksClient::new(client.clone(), key))
+        });
         if let Ok(client) = &stocks_client {
             client.remember_names(cached_stocks);
         }
 
         Self {
             default_location: config.general.default_location.clone(),
-            connectors,
-            github: config
-                .github
-                .user()
-                .map(|user| GithubClient::new(user).map_err(|e| e.to_string())),
-            weather_client: create_client(keys.weather, "WEATHER_API_KEY", WeatherClient::new),
+            connectors: build_connectors(config, &keys, &client),
+            github: config.github.user().map(|user| {
+                GithubClient::new(client.clone()?.clone(), user).map_err(|e| e.to_string())
+            }),
+            weather_client: client.clone().and_then(|client| {
+                let key = required(&keys.weather, "WEATHER_API_KEY")?;
+                Ok(WeatherClient::new(client.clone(), key))
+            }),
             stocks_client,
         }
     }
 }
 
-/// Build the enabled connectors. Stories are stored and shown under their connector's
-/// name, so a second one of the same name is refused.
-fn build_connectors(config: &Config, keys: &ApiKeys) -> Vec<NamedConnector> {
-    let mut built: Vec<NamedConnector> = Vec::new();
-    let entries = config.connectors.iter().zip(1..);
-    for (entry, position) in entries.filter(|(entry, _)| entry.enabled) {
-        let name = entry.name();
-        built.push(if built.iter().any(|other| other.name == name) {
-            NamedConnector {
-                name: format!("connector {position}"),
-                connector: Err(format!("Give it a `name` of its own: \"{name}\" is taken")),
-            }
-        } else {
-            NamedConnector {
-                name: name.to_string(),
-                connector: connectors::build(entry, keys),
-            }
-        });
-    }
-    built
+fn build_connectors(
+    config: &Config,
+    keys: &ApiKeys,
+    client: &Result<&Client, String>,
+) -> Vec<NamedConnector> {
+    let build = |entry| connectors::build(entry, keys, client.clone()?);
+    let active = config.active_connectors().into_iter();
+    active
+        .map(|entry| match entry {
+            Ok(entry) => NamedConnector {
+                name: entry.name().to_string(),
+                connector: build(entry),
+            },
+            Err(refused) => NamedConnector {
+                name: refused.place,
+                connector: Err(refused.reason),
+            },
+        })
+        .collect()
 }
 
-fn create_client<C>(
-    key: Option<ApiKey>,
-    name: &str,
-    new: fn(ApiKey) -> Result<C, HttpError>,
-) -> Result<C, String> {
-    let key = key.ok_or_else(|| format!("{name} is missing or invalid"))?;
-    new(key).map_err(|e| e.to_string())
+fn required(key: &Option<ApiKey>, name: &str) -> Result<ApiKey, String> {
+    let missing = || format!("{name} is missing or invalid");
+    key.clone().ok_or_else(missing)
 }
 
 impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
@@ -147,12 +151,19 @@ impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
                     join_all(self.connectors.iter().map(|c| fetch_connector(c, &db, &tx))),
                     self.fetch_projects(&db, &tx),
                     self.fetch_weather(&db, &tx),
-                    self.fetch_stocks(&watchlist, FetchUpdate::StocksUpdated, &db, &tx),
+                    self.fetch_stocks(
+                        &watchlist,
+                        FetchSource::Stocks,
+                        FetchUpdate::StocksUpdated,
+                        &db,
+                        &tx
+                    ),
                 );
             }
             // Sent as added, so the interface merges them with the stocks it shows
             FetchRequest::Stocks(symbols) => {
-                self.fetch_stocks(&symbols, FetchUpdate::StocksAdded, &db, &tx)
+                let source = FetchSource::AddedStocks;
+                self.fetch_stocks(&symbols, source, FetchUpdate::StocksAdded, &db, &tx)
                     .await;
             }
         }
@@ -211,6 +222,7 @@ impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
     async fn fetch_stocks(
         &self,
         symbols: &[String],
+        source: FetchSource,
         on_success: fn(Vec<StockData>) -> FetchUpdate,
         db: &SharedDatabase,
         tx: &mpsc::Sender<FetchUpdate>,
@@ -226,11 +238,10 @@ impl<W: WeatherProvider, S: StocksProvider> BackgroundFetcher<W, S> {
             Ok(stocks) => {
                 let problem = without_quotes(symbols, &stocks);
                 let update = on_success(stocks.clone());
-                let save =
-                    move |db: &Database| stocks.iter().try_for_each(|stock| db.upsert_stock(stock));
-                publish(db, tx, FetchSource::Stocks, update, problem, save).await;
+                let save = move |db: &Database| db.upsert_stocks(&stocks);
+                publish(db, tx, source, update, problem, save).await;
             }
-            Err(e) => send_error(tx, FetchSource::Stocks, e).await,
+            Err(e) => send_error(tx, source, e).await,
         }
     }
 }
@@ -251,32 +262,46 @@ async fn fetch_connector(
         },
         Err(e) => Err(e.clone()),
     };
-    let stories = match result {
-        Ok(stories) => stories,
+    let Fetched {
+        stories,
+        problem,
+        notes,
+    } = match result {
+        Ok(fetched) => fetched,
         // The previous stories stay on screen
         Err(e) => return send_error(tx, source, e).await,
     };
 
+    for note in notes {
+        log::info!("{name}: {note}");
+    }
+
     let now = Timestamp::now();
-    let items: Vec<NewsItem> = stories
-        .into_iter()
-        .map(|story| NewsItem::new(story, name, now))
-        .collect();
+    let items = NewsItem::batch(stories, name, now);
     let (batch, connector) = (items.clone(), name.clone());
     // Storing adds what earlier fetches know about the same stories
     let store = move |db: &Database| {
         if batch.is_empty() {
-            db.store_empty_batch(&connector, now)?;
+            db.set_batch_time(&connector, now)?;
         }
         db.store_news(&batch)
     };
-    let (items, problem) = match write_db(db, store).await {
+    let (items, unsaved) = match write_db(db, store).await {
         Ok(stored) => (stored, None),
         Err(e) => (items, Some(unsaved(e))),
     };
     let _ = tx.send(FetchUpdate::NewsUpdated(name.clone(), items)).await;
-    if let Some(problem) = problem {
-        send_error(tx, source, problem).await;
+    send_problems(tx, source, [problem, unsaved]).await;
+}
+
+async fn send_problems(
+    tx: &mpsc::Sender<FetchUpdate>,
+    source: FetchSource,
+    problems: [Option<String>; 2],
+) {
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    if !problems.is_empty() {
+        send_error(tx, source, problems.join("; ")).await;
     }
 }
 
@@ -316,11 +341,7 @@ async fn publish<E: Display>(
     let saved = write_db(db, save).await;
     let _ = tx.send(update).await;
 
-    let unsaved = saved.err().map(unsaved);
-    let problems: Vec<String> = [problem, unsaved].into_iter().flatten().collect();
-    if !problems.is_empty() {
-        send_error(tx, source, problems.join("; ")).await;
-    }
+    send_problems(tx, source, [problem, saved.err().map(unsaved)]).await;
 }
 
 /// Run a database write on the blocking thread pool
@@ -349,6 +370,7 @@ async fn send_error(tx: &mpsc::Sender<FetchUpdate>, source: FetchSource, message
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api::http::HttpError;
     use api::test_server::serve_each;
     use config::feed::ConnectorConfig;
     use connectors::ConnectorError;
@@ -367,17 +389,31 @@ mod tests {
     struct FakeConnector(Option<&'static [&'static str]>);
 
     impl Connector for FakeConnector {
-        fn fetch(&self) -> BoxFuture<'_, Result<Vec<Story>, ConnectorError>> {
+        fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
             match self.0 {
                 Some(headlines) => {
                     let stories = headlines.iter().map(|h| Story {
                         score: Some(10),
                         ..create_test_story(h)
                     });
-                    std::future::ready(Ok(stories.collect())).boxed()
+                    let fetched = Fetched::from(stories.collect::<Vec<_>>());
+                    std::future::ready(Ok(fetched)).boxed()
                 }
                 None => std::future::pending().boxed(),
             }
+        }
+    }
+
+    /// Gives one story and says that others are missing
+    struct Partial;
+
+    impl Connector for Partial {
+        fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
+            let fetched = Fetched {
+                problem: Some("9 of 10 stories missing".to_string()),
+                ..Fetched::from(vec![create_test_story("Only one")])
+            };
+            std::future::ready(Ok(fetched)).boxed()
         }
     }
 
@@ -617,37 +653,52 @@ mod tests {
 
         let updates = fetch_all(&fetcher(Fake::default), &db, &[]).await;
         let item = &stories(&updates)[0].1[0];
-        assert_eq!(item.earlier.unwrap().engagement, 4.0);
+        assert_eq!(item.earlier.unwrap().score, Some(4));
         assert_eq!(item.published_at, hours_ago, "first seen then");
     }
 
     #[test]
-    fn only_enabled_connectors_with_their_own_name_are_built() {
-        let config = Config {
-            connectors: toml::from_str::<Config>(
-                "[[connectors]]\ntype = 'hackernews'\n\
-                 [[connectors]]\ntype = 'lobsters'\nenabled = false\n\
-                 [[connectors]]\ntype = 'hackernews'\nlist = 'show'\n\
-                 [[connectors]]\ntype = 'hackernews'\nname = 'Show HN'\nlist = 'show'",
-            )
-            .unwrap()
-            .connectors,
-            ..Config::default()
-        };
-        let built = build_connectors(&config, &config.api_keys());
+    fn connectors_that_cannot_be_built_are_reported_by_name_or_place() {
+        let config: Config = toml::from_str(
+            "[[connectors]]\ntype = 'hackernews'\n\
+             [[connectors]]\ntype = 'hackernews'\nlist = 'show'\n\
+             [[connectors]]\ntype = 'hackernews'\nname = 'Show HN'\nweight = 'high'",
+        )
+        .unwrap();
+        let built = BackgroundFetcher::new(&config, &[]).connectors;
         let built: Vec<_> = built
             .iter()
             .map(|c| (c.name.as_str(), c.connector.as_ref().err()))
             .collect();
         let taken = "Give it a `name` of its own: \"hackernews\" is taken".to_string();
+        let mistake = "`weight` must be a number".to_string();
         assert_eq!(
             built,
             [
                 ("hackernews", None),
-                ("connector 3", Some(&taken)),
-                ("Show HN", None)
+                ("connector 2", Some(&taken)),
+                ("Show HN", Some(&mistake))
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn stories_and_what_is_wrong_with_them_both_arrive() {
+        let mut fetcher = fetcher(Fake::default);
+        fetcher.connectors[0].connector = Ok(Box::new(Partial));
+        let db = database();
+        let updates = fetch_all(&fetcher, &db, &[]).await;
+        assert_eq!(stories(&updates)[0].1.len(), 1);
+        let site = FetchSource::Connector("site".to_string());
+        assert_eq!(
+            errors(&updates),
+            [(site.clone(), "9 of 10 stories missing")]
+        );
+
+        db.lock().unwrap().execute_batch("DROP TABLE news").unwrap();
+        let updates = fetch_all(&fetcher, &db, &[]).await;
+        let (_, message) = errors(&updates)[0];
+        assert!(message.starts_with("9 of 10 stories missing; Not saved: "));
     }
 
     #[tokio::test]

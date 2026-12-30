@@ -2,7 +2,7 @@
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
@@ -15,7 +15,6 @@ use data::models::StockData;
 
 const MAX_STOCK_CARDS: usize = 6;
 
-/// Render the stocks panel
 pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
     let is_active = app.active_panel == Panel::Stocks;
 
@@ -27,23 +26,20 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
                 "Last updated: {} ",
                 format_relative_time(first_stock.fetched_at)
             ),
-            Style::default().fg(Color::DarkGray),
+            Color::DarkGray,
         ));
     }
 
     let hidden = app.stocks.len().saturating_sub(MAX_STOCK_CARDS);
     if hidden > 0 {
-        title_parts.push(Span::styled(
-            format!("+{} more ", hidden),
-            Style::default().fg(Color::DarkGray),
-        ));
+        title_parts.push(Span::styled(format!("+{} more ", hidden), Color::DarkGray));
     }
 
     let inner = render_panel(
         frame,
         area,
         title_parts,
-        app.errors.stocks_panel(),
+        app.errors.stocks_panel().as_slice(),
         is_active,
     );
 
@@ -53,7 +49,7 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             "No stock prices yet. Press 'r' to refresh."
         };
-        let msg = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
+        let msg = Paragraph::new(text).style(Color::DarkGray);
         frame.render_widget(msg, inner);
         return;
     }
@@ -67,7 +63,6 @@ pub fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// Render a single stock card
 fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
     let price = format_or_na(stock.price, |p| format!("{:.2}", p));
 
@@ -79,12 +74,9 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
     };
 
     let card = Block::default()
-        .title(Span::styled(
-            &stock.symbol,
-            Style::default().fg(Color::White),
-        ))
+        .title(Span::styled(&stock.symbol, Color::White))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(Color::DarkGray);
 
     let inner = card.inner(area);
     frame.render_widget(card, area);
@@ -92,16 +84,16 @@ fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
     // Only render content if we have enough space
     if inner.height >= 2 {
         let mut content = vec![
-            Line::from(vec![Span::styled(price, Style::default().fg(Color::White))]),
+            Line::from(vec![Span::styled(price, Color::White)]),
             Line::from(vec![
-                Span::styled(change_str, Style::default().fg(change_color)),
+                Span::styled(change_str, change_color),
                 Span::raw(" "),
-                Span::styled(arrow, Style::default().fg(change_color)),
+                Span::styled(arrow, change_color),
             ]),
         ];
 
         if let Some(name) = stock.company_name() {
-            content.push(Line::styled(name, Style::default().fg(Color::DarkGray)));
+            content.push(Line::styled(name, Color::DarkGray));
         }
 
         let paragraph = Paragraph::new(content);

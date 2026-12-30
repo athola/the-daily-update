@@ -60,11 +60,16 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
     let first_run = !Config::config_path()?.exists();
     let mut config = Config::load()?;
     if !config.unknown_keys.is_empty() {
-        eprintln!(
-            "Warning: the config file has unknown settings, which are ignored: {}\n\
-             If setup runs, it leaves them out and keeps the old file as config.toml.bak",
+        warn(&format!(
+            "the config file has unknown settings, which are ignored: {}. If setup runs, it \
+             leaves them out and keeps the old file as config.toml.bak",
             config.unknown_keys.join(", ")
-        );
+        ));
+    }
+    for key in config.malformed_env_keys() {
+        warn(&format!(
+            "the environment variable {key} does not hold an API key and is ignored"
+        ));
     }
 
     // Run setup on first launch, and whenever a key is missing or malformed
@@ -109,6 +114,12 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
             Err(e).context("Failed to set up the terminal")
         }
     }
+}
+
+/// Report a problem before the interface starts, which then covers what was printed
+fn warn(message: &str) {
+    eprintln!("Warning: {message}");
+    log::warn!("{message}");
 }
 
 fn watch_for_panics() {
@@ -160,11 +171,14 @@ fn watch_for_termination(runtime: SharedRuntime) -> Arc<AtomicBool> {
 
     let requested = Arc::new(AtomicBool::new(false));
     // Registered here, so no signal is missed once the interface is on screen
-    let (Ok(mut terminate), Ok(mut hangup)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::hangup()),
-    ) else {
-        return requested;
+    let signals = signal(SignalKind::terminate())
+        .and_then(|terminate| Ok((terminate, signal(SignalKind::hangup())?)));
+    let (mut terminate, mut hangup) = match signals {
+        Ok(signals) => signals,
+        Err(e) => {
+            log::warn!("Requests to stop will end the program without cleaning up: {e}");
+            return requested;
+        }
     };
     let request = Arc::clone(&requested);
     tokio::spawn(async move {
