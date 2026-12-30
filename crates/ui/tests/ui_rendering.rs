@@ -260,10 +260,10 @@ fn the_projects_view_says_which_project_a_story_fits() {
 #[test]
 fn status_bar_shows_selected_date() {
     let mut app = empty_app();
-    let date = app.effective_date() - chrono::Duration::days(2);
+    let date = app.effective_date() - jiff::SignedDuration::from_hours(24 * 2);
     app.selected_date = Some(date);
     let output = render(&app);
-    assert_shows(&output, &[&date.format("%a %b %d").to_string()]);
+    assert_shows(&output, &[&date.strftime("%a %b %d").to_string()]);
     assert!(!output.contains("Today"));
 }
 

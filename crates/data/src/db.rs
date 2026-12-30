@@ -1,7 +1,7 @@
 //! SQLite database operations
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{tz::Offset, SignedDuration, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use super::models::{
 };
 
 /// A change in popularity over less time than this is mostly noise
-const MIN_SNAPSHOT_AGE: Duration = Duration::minutes(30);
+const MIN_SNAPSHOT_AGE: SignedDuration = SignedDuration::from_mins(30);
 
 /// Separates tags in their column. `clean_text` removes it from the tags themselves.
 const TAG_SEPARATOR: &str = "\n";
@@ -183,14 +183,14 @@ impl Database {
     /// Get stored headlines published in `[from, until)`, newest first
     pub fn get_news_between(
         &self,
-        from: DateTime<Utc>,
-        until: DateTime<Utc>,
+        from: Timestamp,
+        until: Timestamp,
         limit: usize,
     ) -> Result<Vec<NewsItem>> {
         self.query_news(
             "WHERE published_at >= ?1 AND published_at < ?2
              ORDER BY published_at DESC LIMIT ?3",
-            params![from.to_rfc3339(), until.to_rfc3339(), limit],
+            params![stored_time(from), stored_time(until), limit],
         )
     }
 
@@ -243,7 +243,7 @@ impl Database {
         )?;
         let snapshot = stmt
             .query_row(
-                params![item.connector, item.id, latest.to_rfc3339()],
+                params![item.connector, item.id, stored_time(latest)],
                 |row| {
                     let at = parse_datetime(row.get(0)?);
                     let engagement = engagement(row.get(1)?, row.get(2)?);
@@ -291,7 +291,7 @@ impl Database {
                     params![
                         item.connector,
                         item.id,
-                        fetched_at.to_rfc3339(),
+                        stored_time(fetched_at),
                         item.score,
                         item.comments
                     ],
@@ -304,19 +304,19 @@ impl Database {
     }
 
     /// Note that a connector has no stories now. Its earlier ones can still be browsed.
-    pub fn store_empty_batch(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
+    pub fn store_empty_batch(&self, connector: &str, fetched_at: Timestamp) -> Result<()> {
         self.set_batch_time(connector, fetched_at)
     }
 
-    fn set_batch_time(&self, connector: &str, fetched_at: DateTime<Utc>) -> Result<()> {
+    fn set_batch_time(&self, connector: &str, fetched_at: Timestamp) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO batches (connector, fetched_at) VALUES (?1, ?2)",
-            [connector, &fetched_at.to_rfc3339()],
+            [connector, &stored_time(fetched_at)],
         )?;
         Ok(())
     }
 
-    fn publication_time(&self, item: &NewsItem) -> Result<Option<DateTime<Utc>>> {
+    fn publication_time(&self, item: &NewsItem) -> Result<Option<Timestamp>> {
         let stored = self
             .conn
             .query_row(
@@ -338,8 +338,8 @@ impl Database {
                 item.source,
                 item.url,
                 item.location,
-                item.published_at.to_rfc3339(),
-                item.fetched_at.to_rfc3339(),
+                stored_time(item.published_at),
+                stored_time(item.fetched_at),
                 item.connector,
                 item.id,
                 item.tags.join(TAG_SEPARATOR),
@@ -389,7 +389,7 @@ impl Database {
                 data.alert_description,
                 data.alert_severity,
                 data.alerts_unavailable,
-                data.fetched_at.to_rfc3339(),
+                stored_time(data.fetched_at),
             ],
         )?;
         tx.commit()?;
@@ -439,7 +439,7 @@ impl Database {
                 data.name,
                 data.price,
                 data.change_percent,
-                data.fetched_at.to_rfc3339(),
+                stored_time(data.fetched_at),
             ],
         )?;
         tx.commit()?;
@@ -561,13 +561,16 @@ fn clean_column(row: &rusqlite::Row, index: usize) -> rusqlite::Result<Option<St
         .map(|text| clean_text(&text)))
 }
 
+/// A time as text. They are compared as text, so all must be written alike.
+fn stored_time(time: Timestamp) -> String {
+    time.display_with_offset(Offset::UTC).to_string()
+}
+
 /// Parse RFC3339 datetime string
 ///
 /// Falls back to the UNIX epoch, so a corrupted record is shown as very old.
-fn parse_datetime(s: String) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(&s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(DateTime::UNIX_EPOCH)
+fn parse_datetime(s: String) -> Timestamp {
+    s.parse().unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 #[cfg(test)]
@@ -582,9 +585,9 @@ mod tests {
         news.into_iter().map(|n| n.headline).collect()
     }
 
-    fn news_aged(headline: &str, age: Duration) -> NewsItem {
+    fn news_aged(headline: &str, age: SignedDuration) -> NewsItem {
         NewsItem {
-            published_at: Utc::now() - age,
+            published_at: Timestamp::now() - age,
             ..create_test_news_item(headline)
         }
     }
@@ -605,7 +608,7 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let item = NewsItem {
             location: Some("New York".to_string()),
-            ..news_aged("Breaking News", Duration::hours(3))
+            ..news_aged("Breaking News", SignedDuration::from_hours(3))
         };
         db.store_news(std::slice::from_ref(&item)).unwrap();
 
@@ -629,7 +632,7 @@ mod tests {
         assert!(stored.location.is_none());
     }
 
-    fn batch(items: &[(&str, Duration)]) -> Vec<NewsItem> {
+    fn batch(items: &[(&str, SignedDuration)]) -> Vec<NewsItem> {
         items
             .iter()
             .map(|(headline, age)| NewsItem {
@@ -643,12 +646,12 @@ mod tests {
     #[test]
     fn latest_news_is_the_last_batch_in_api_order() {
         let db = Database::in_memory().unwrap();
-        db.store_news(&batch(&[("yesterday", Duration::days(1))]))
+        db.store_news(&batch(&[("yesterday", SignedDuration::from_hours(24))]))
             .unwrap();
         db.store_news(&batch(&[
-            ("lead", Duration::hours(5)),
-            ("second", Duration::hours(1)),
-            ("third", Duration::hours(3)),
+            ("lead", SignedDuration::from_hours(5)),
+            ("second", SignedDuration::from_hours(1)),
+            ("third", SignedDuration::from_hours(3)),
         ]))
         .unwrap();
 
@@ -659,19 +662,23 @@ mod tests {
     fn earlier_stories_stay_available_by_publication_time() {
         let db = Database::in_memory().unwrap();
         db.store_news(&batch(&[
-            ("old", Duration::hours(30)),
-            ("older", Duration::hours(40)),
+            ("old", SignedDuration::from_hours(30)),
+            ("older", SignedDuration::from_hours(40)),
         ]))
         .unwrap();
         db.store_news(&batch(&[
-            ("new", Duration::hours(1)),
-            ("old", Duration::hours(30)),
+            ("new", SignedDuration::from_hours(1)),
+            ("old", SignedDuration::from_hours(30)),
         ]))
         .unwrap();
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let day: Vec<_> = db
-            .get_news_between(now - Duration::hours(48), now - Duration::hours(24), 10)
+            .get_news_between(
+                now - SignedDuration::from_hours(48),
+                now - SignedDuration::from_hours(24),
+                10,
+            )
             .unwrap()
             .into_iter()
             .map(|n| n.headline)
@@ -683,13 +690,13 @@ mod tests {
     #[test]
     fn an_empty_batch_is_the_latest_one() {
         let db = Database::in_memory().unwrap();
-        db.store_news(&batch(&[("read", Duration::hours(1))]))
+        db.store_news(&batch(&[("read", SignedDuration::from_hours(1))]))
             .unwrap();
-        db.store_empty_batch("newsapi", Utc::now()).unwrap();
+        db.store_empty_batch("newsapi", Timestamp::now()).unwrap();
         assert!(db.get_latest_news().unwrap().is_empty());
         // It can still be browsed
-        let now = Utc::now();
-        let kept = db.get_news_between(now - Duration::days(1), now, 10);
+        let now = Timestamp::now();
+        let kept = db.get_news_between(now - SignedDuration::from_hours(24), now, 10);
         assert_eq!(kept.unwrap().len(), 1);
     }
 
@@ -697,9 +704,9 @@ mod tests {
     fn the_latest_news_of_an_older_database_is_found() {
         let db = Database::in_memory().unwrap();
         for (headline, age) in [("earlier", 2), ("latest", 1)] {
-            let mut item = news_aged(headline, Duration::hours(age));
+            let mut item = news_aged(headline, SignedDuration::from_hours(age));
             item.id = headline.to_string();
-            item.fetched_at = Utc::now() - Duration::hours(age);
+            item.fetched_at = Timestamp::now() - SignedDuration::from_hours(age);
             db.store_news(&[item]).unwrap();
         }
         db.execute_batch("DROP TABLE batches").unwrap();
@@ -759,18 +766,18 @@ mod tests {
     #[test]
     fn prune_removes_only_news_past_the_cutoff() {
         let db = Database::in_memory().unwrap();
-        let cutoff = Duration::days(7);
+        let cutoff = SignedDuration::from_hours(24 * 7);
         for (headline, age) in [
-            ("inside", cutoff - Duration::minutes(1)),
-            ("outside", cutoff + Duration::minutes(1)),
+            ("inside", cutoff - SignedDuration::from_mins(1)),
+            ("outside", cutoff + SignedDuration::from_mins(1)),
         ] {
             db.store_news(&batch(&[(headline, age)])).unwrap();
         }
 
         db.prune_news_older_than_days(7).unwrap();
 
-        let now = Utc::now();
-        let kept = db.get_news_between(now - Duration::days(30), now, 10);
+        let now = Timestamp::now();
+        let kept = db.get_news_between(now - SignedDuration::from_hours(24 * 30), now, 10);
         let kept: Vec<_> = kept.unwrap().into_iter().map(|n| n.headline).collect();
         assert_eq!(kept, ["inside"]);
     }
@@ -899,9 +906,13 @@ mod tests {
                 }])
                 .unwrap();
             }
-            let now = Utc::now();
+            let now = Timestamp::now();
             let news = db
-                .get_news_between(now - Duration::days(1), now + Duration::days(1), 10)
+                .get_news_between(
+                    now - SignedDuration::from_hours(24),
+                    now + SignedDuration::from_hours(24),
+                    10,
+                )
                 .unwrap();
             assert_eq!(news.len(), stored, "{first:?} then {second:?}");
         }
@@ -930,13 +941,13 @@ mod tests {
     #[test]
     fn popularity_is_compared_with_an_earlier_fetch() {
         let db = Database::in_memory().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let fetch = |minutes_ago: i64, score: u32| {
             let item = NewsItem {
                 score: Some(score),
                 comments: Some(10),
                 tags: vec!["rust".to_string(), "async io".to_string()],
-                fetched_at: now - Duration::minutes(minutes_ago),
+                fetched_at: now - SignedDuration::from_mins(minutes_ago),
                 ..create_test_news_item("rising")
             };
             db.store_news(&[item]).unwrap().remove(0)
@@ -948,7 +959,7 @@ mod tests {
         let latest = fetch(0, 100);
 
         let snapshot = Snapshot {
-            at: now - Duration::minutes(40),
+            at: now - SignedDuration::from_mins(40),
             engagement: 55.0,
         };
         assert_eq!(latest.earlier, Some(snapshot));
@@ -970,8 +981,8 @@ mod tests {
     #[test]
     fn a_story_without_a_date_keeps_the_time_it_was_first_seen() {
         let db = Database::in_memory().unwrap();
-        let first = Utc::now() - Duration::days(8);
-        for fetched_at in [first, Utc::now()] {
+        let first = Timestamp::now() - SignedDuration::from_hours(24 * 8);
+        for fetched_at in [first, Timestamp::now()] {
             let story = crate::test_helpers::create_test_story("undated");
             let item = NewsItem::new(story, "feed", fetched_at);
             assert_eq!(db.store_news(&[item]).unwrap()[0].published_at, first);
@@ -984,10 +995,10 @@ mod tests {
     #[test]
     fn a_day_includes_its_start_but_not_its_end() {
         let db = Database::in_memory().unwrap();
-        let start = Utc::now() - Duration::days(2);
-        let end = start + Duration::days(1);
+        let start = Timestamp::now() - SignedDuration::from_hours(24 * 2);
+        let end = start + SignedDuration::from_hours(24);
         for (headline, published_at) in [
-            ("before", start - Duration::seconds(1)),
+            ("before", start - SignedDuration::from_secs(1)),
             ("start", start),
             ("end", end),
         ] {
@@ -1030,7 +1041,7 @@ mod tests {
         db.upsert_weather(&WeatherData {
             temperature: Some(55.0),
             // Older timestamp: a leftover first row would win the ORDER BY
-            fetched_at: Utc::now() - Duration::hours(1),
+            fetched_at: Timestamp::now() - SignedDuration::from_hours(1),
             ..create_test_weather_data("Chicago")
         })
         .unwrap();
@@ -1152,7 +1163,7 @@ mod tests {
     fn corrupted_timestamp_falls_back_to_epoch() {
         assert_eq!(
             parse_datetime("not a date".to_string()),
-            DateTime::UNIX_EPOCH
+            Timestamp::UNIX_EPOCH
         );
     }
 
@@ -1170,13 +1181,27 @@ mod tests {
     fn a_story_with_a_date_in_the_future_is_deleted_too() {
         let db = Database::in_memory().unwrap();
         for (headline, fetched) in [("Gone", 8), ("Still sent", 0)] {
-            let mut item = news_aged(headline, -Duration::days(400));
-            item.fetched_at = Utc::now() - Duration::days(fetched);
+            let mut item = news_aged(headline, -SignedDuration::from_hours(24 * 400));
+            item.fetched_at = Timestamp::now() - SignedDuration::from_hours(24 * fetched);
             item.connector = headline.to_string();
             item.id = headline.to_string();
             db.store_news(&[item]).unwrap();
         }
         db.prune_news_older_than_days(7).unwrap();
         assert_eq!(headlines(&db), ["Still sent"]);
+    }
+
+    /// Databases hold times in this form, and SQLite compares them as text
+    #[test]
+    fn times_are_stored_alike() {
+        for text in [
+            "2026-12-28T15:00:00+00:00",
+            "2026-12-28T15:00:00.123456789+00:00",
+        ] {
+            assert_eq!(stored_time(text.parse().unwrap()), text);
+        }
+        let earlier_and_later = [0, 100_000_000, 120_000_000, 123_456_789]
+            .map(|nanosecond| stored_time(Timestamp::constant(1_798_470_000, nanosecond)));
+        assert!(earlier_and_later.is_sorted(), "{earlier_and_later:?}");
     }
 }

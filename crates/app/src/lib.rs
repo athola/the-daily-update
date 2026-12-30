@@ -6,7 +6,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use api::company_mapping::extract_symbols;
 use api::stocks::POPULAR_STOCKS;
-use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use config::feed::NEWSAPI;
 use config::settings::{default_watchlist, Config};
 use data::db::Database;
@@ -14,6 +13,7 @@ use data::models::{AvailableStock, NewsItem, StockData, WeatherData};
 use fetch::background::{
     BackgroundFetcher, FetchRequest, FetchSource, FetchUpdate, SharedDatabase,
 };
+use jiff::{civil::Date, tz::TimeZone, SignedDuration, Timestamp, ZonedDateTime};
 use ranking::{rank, same_page, Profile, Ranked, View};
 use tokio::task::JoinHandle;
 
@@ -24,6 +24,8 @@ const FETCH_CHANNEL_CAPACITY: usize = 32;
 pub const NEWS_HISTORY_DAYS: u32 = 7;
 /// Stories of a past day to choose from. It collects them from many fetches.
 const MAX_PAST_NEWS_ITEMS: usize = 1000;
+
+const ONE_DAY: SignedDuration = SignedDuration::from_hours(24);
 
 /// Starts a fetch in the background
 type StartFetch =
@@ -90,9 +92,9 @@ pub struct App {
     /// Symbols to fetch once the current fetch completes
     pending_symbols: Vec<String>,
     /// Selected date for news filtering (None = today)
-    pub selected_date: Option<NaiveDate>,
+    pub selected_date: Option<Date>,
     /// The clock, which tests replace
-    today: fn() -> NaiveDate,
+    today: fn() -> Date,
 }
 
 /// Which panel is currently active
@@ -232,7 +234,7 @@ impl App {
             start,
             pending_symbols: Vec::new(),
             selected_date: None,
-            today: || Local::now().date_naive(),
+            today: || ZonedDateTime::now().date(),
         };
         app.order_news();
         app
@@ -482,9 +484,12 @@ impl App {
     /// Order the stories to show by the current view, filter and balance
     fn order_news(&mut self) {
         let (stories, now) = match self.selected_date {
-            None => (&self.latest_news, Utc::now()),
+            None => (&self.latest_news, Timestamp::now()),
             // A past day looks as it did when it ended
-            Some(date) => (&self.past_news, start_of_day(date + Days::new(1), &Local)),
+            Some(date) => (
+                &self.past_news,
+                start_of_day(date + ONE_DAY, TimeZone::system()),
+            ),
         };
         // Stories of connectors that were removed stay stored, but are not shown
         let shown: Vec<NewsItem> = stories
@@ -628,14 +633,14 @@ impl App {
     }
 
     /// Get the date whose news is shown (today if None)
-    pub fn effective_date(&self) -> NaiveDate {
+    pub fn effective_date(&self) -> Date {
         self.selected_date.unwrap_or_else(self.today)
     }
 
     /// Show the previous day's stored news (up to `NEWS_HISTORY_DAYS`, including today)
     pub fn date_prev(&mut self) {
-        let date = self.effective_date() - Days::new(1);
-        if date > (self.today)() - Days::new(NEWS_HISTORY_DAYS.into()) {
+        let date = self.effective_date() - ONE_DAY;
+        if date > (self.today)() - ONE_DAY * NEWS_HISTORY_DAYS as i32 {
             self.show_date(date);
         }
     }
@@ -643,7 +648,7 @@ impl App {
     /// Show the next day's news (up to today)
     pub fn date_next(&mut self) {
         if self.selected_date.is_some() {
-            self.show_date(self.effective_date() + Days::new(1));
+            self.show_date(self.effective_date() + ONE_DAY);
         }
     }
 
@@ -655,14 +660,14 @@ impl App {
     }
 
     /// Show the news for a date: the latest headlines for today, stored ones for the past
-    fn show_date(&mut self, date: NaiveDate) {
+    fn show_date(&mut self, date: Date) {
         self.errors.past_news = None;
         self.past_news.clear();
         self.selected_date = (date < (self.today)()).then_some(date);
         if self.selected_date.is_some() {
             let stored = self.db().get_news_between(
-                start_of_day(date, &Local),
-                start_of_day(date + Days::new(1), &Local),
+                start_of_day(date, TimeZone::system()),
+                start_of_day(date + ONE_DAY, TimeZone::system()),
                 MAX_PAST_NEWS_ITEMS,
             );
             match stored {
@@ -733,17 +738,12 @@ fn or_report<T: Default, E: std::fmt::Display>(
     })
 }
 
-/// The moment a date begins in a time zone
-fn start_of_day(date: NaiveDate, zone: &impl TimeZone) -> DateTime<Utc> {
-    let midnight = date.and_time(NaiveTime::MIN);
-    // Where a clock change skips midnight, the day begins an hour later
-    [0, 1]
-        .into_iter()
-        .find_map(|hour| {
-            let start = midnight + chrono::Duration::hours(hour);
-            zone.from_local_datetime(&start).earliest()
-        })
-        .map_or_else(|| midnight.and_utc(), |start| start.to_utc())
+/// The moment a date begins in a time zone, which is later than midnight where a clock
+/// change skips it
+fn start_of_day(date: Date, zone: TimeZone) -> Timestamp {
+    let start = date.to_zoned_datetime(zone);
+    // Fails only at the end of the calendar
+    start.map_or(Timestamp::MAX, |start| start.timestamp())
 }
 
 /// Watchlist for a first run: the configured one, else the built-in one
@@ -1018,7 +1018,7 @@ mod tests {
         for _ in 0..10 {
             app.date_prev();
         }
-        assert_eq!(app.selected_date, Some(fixed_today() - Days::new(6)));
+        assert_eq!(app.selected_date, Some(fixed_today() - ONE_DAY * 6));
 
         app.date_today();
         assert_eq!(app.selected_date, None);
@@ -1028,20 +1028,20 @@ mod tests {
         assert_eq!(app.selected_date, None);
     }
 
-    fn fixed_today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 1, 15).unwrap()
+    fn fixed_today() -> Date {
+        jiff::civil::date(2026, 1, 15)
     }
 
     #[test]
     fn days_begin_at_midnight_in_the_given_zone() {
-        let date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        let date = jiff::civil::date(2026, 1, 15);
         for (offset_hours, expected) in [
-            (-6, "2026-01-15T06:00:00+00:00"),
-            (0, "2026-01-15T00:00:00+00:00"),
-            (9, "2026-01-14T15:00:00+00:00"),
+            (-6, "2026-01-15T06:00:00Z"),
+            (0, "2026-01-15T00:00:00Z"),
+            (9, "2026-01-14T15:00:00Z"),
         ] {
-            let zone = chrono::FixedOffset::east_opt(offset_hours * 3600).unwrap();
-            assert_eq!(start_of_day(date, &zone).to_rfc3339(), expected);
+            let zone = jiff::tz::offset(offset_hours).to_time_zone();
+            assert_eq!(start_of_day(date, zone).to_string(), expected);
         }
     }
 
@@ -1049,7 +1049,8 @@ mod tests {
     fn past_days_show_stored_news_without_fetching() {
         let db = Database::in_memory().unwrap();
         let yesterday = NewsItem {
-            published_at: start_of_day(fixed_today(), &Local) - chrono::Duration::hours(1),
+            published_at: start_of_day(fixed_today(), TimeZone::system())
+                - SignedDuration::from_hours(1),
             id: "yesterday".to_string(),
             ..create_test_news_item("Yesterday")
         };
@@ -1147,11 +1148,11 @@ mod tests {
 
     fn post(connector: &str, headline: &str, minutes_old: i64, score: u32) -> NewsItem {
         let story = Story {
-            published_at: Some(Utc::now() - chrono::Duration::minutes(minutes_old)),
+            published_at: Some(Timestamp::now() - SignedDuration::from_mins(minutes_old)),
             score: Some(score),
             ..create_test_story(headline)
         };
-        NewsItem::new(story, connector, Utc::now())
+        NewsItem::new(story, connector, Timestamp::now())
     }
 
     fn posts(connector: &str, items: Vec<NewsItem>) -> FetchUpdate {
@@ -1252,58 +1253,13 @@ mod tests {
 
     #[test]
     fn a_day_whose_midnight_is_skipped_starts_an_hour_later() {
-        let date = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
-        let start = start_of_day(date, &SkipsMidnight);
-        assert_eq!(start.to_rfc3339(), "2026-09-06T04:00:00+00:00");
-        let start = start_of_day(date + Days::new(1), &SkipsMidnight);
-        assert_eq!(start.to_rfc3339(), "2026-09-07T03:00:00+00:00");
-    }
-
-    /// Like Santiago, where clocks go from 24:00 to 01:00 on 6 September 2026
-    #[derive(Clone)]
-    struct SkipsMidnight;
-
-    impl TimeZone for SkipsMidnight {
-        type Offset = chrono::FixedOffset;
-
-        fn from_offset(_: &Self::Offset) -> Self {
-            Self
-        }
-
-        fn offset_from_local_date(
-            &self,
-            date: &NaiveDate,
-        ) -> chrono::MappedLocalTime<Self::Offset> {
-            self.offset_from_local_datetime(&date.and_time(NaiveTime::MIN))
-        }
-
-        fn offset_from_local_datetime(
-            &self,
-            local: &chrono::NaiveDateTime,
-        ) -> chrono::MappedLocalTime<Self::Offset> {
-            let change = NaiveDate::from_ymd_opt(2026, 9, 6)
-                .unwrap()
-                .and_time(NaiveTime::MIN);
-            let summer = change + chrono::Duration::hours(1);
-            let hours = match local {
-                local if *local < change => -4,
-                local if *local < summer => return chrono::MappedLocalTime::None,
-                _ => -3,
-            };
-            chrono::MappedLocalTime::Single(chrono::FixedOffset::east_opt(hours * 3600).unwrap())
-        }
-
-        fn offset_from_utc_date(&self, _: &NaiveDate) -> Self::Offset {
-            unreachable!()
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
-            let change = NaiveDate::from_ymd_opt(2026, 9, 6)
-                .unwrap()
-                .and_hms_opt(4, 0, 0)
-                .unwrap();
-            chrono::FixedOffset::east_opt(if *utc < change { -4 } else { -3 } * 3600).unwrap()
-        }
+        // Santiago, where clocks go from 24:00 to 01:00 on 6 September 2026
+        let zone = TimeZone::posix("<-04>4<-03>,M9.1.6/24,M4.1.6/24").unwrap();
+        let date = jiff::civil::date(2026, 9, 6);
+        let start = start_of_day(date, zone.clone());
+        assert_eq!(start.to_string(), "2026-09-06T04:00:00Z");
+        let start = start_of_day(date + ONE_DAY, zone.clone());
+        assert_eq!(start.to_string(), "2026-09-07T03:00:00Z");
     }
 
     #[test]
@@ -1399,10 +1355,10 @@ mod tests {
     #[test]
     fn past_days_are_ordered_by_interest_too() {
         let db = Database::in_memory().unwrap();
-        let day = start_of_day(fixed_today(), &Local) - chrono::Duration::hours(6);
+        let day = start_of_day(fixed_today(), TimeZone::system()) - SignedDuration::from_hours(6);
         for (headline, hours) in [("Learning Rust", 0), ("Something else", 1)] {
             let mut item = post("one", headline, 0, 1);
-            item.published_at = day + chrono::Duration::hours(hours);
+            item.published_at = day + SignedDuration::from_hours(hours);
             item.fetched_at = item.published_at;
             db.store_news(&[item]).unwrap();
         }

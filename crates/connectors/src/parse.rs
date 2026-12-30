@@ -1,8 +1,8 @@
 //! Finding stories in whatever a source sends: RSS, Atom, JSON Feed or other JSON
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use data::models::{clean_text, Story};
 use feed_rs::model::{Entry, Text};
+use jiff::{civil, fmt::rfc2822, tz::TimeZone, Timestamp};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -151,7 +151,7 @@ fn from_entry(entry: Entry, source: Option<String>) -> Option<Story> {
         published_at: entry
             .published
             .or(entry.updated)
-            .and_then(|date| DateTime::from_timestamp(date.timestamp().as_second(), 0)),
+            .map(|date| date.timestamp()),
         ..Story::default()
     })
 }
@@ -269,7 +269,7 @@ fn tags(value: &Value) -> Option<Vec<String>> {
 }
 
 /// Read a date written as text or as seconds or milliseconds since 1970
-fn date(value: &Value) -> Option<DateTime<Utc>> {
+fn date(value: &Value) -> Option<Timestamp> {
     let text = match value {
         Value::Number(number) => {
             let number = number.as_f64()?;
@@ -278,26 +278,21 @@ fn date(value: &Value) -> Option<DateTime<Utc>> {
             } else {
                 number
             };
-            return DateTime::from_timestamp_millis(milliseconds as i64);
+            return Timestamp::from_millisecond(milliseconds as i64).ok();
         }
         Value::String(text) => text.trim(),
         _ => return None,
     };
-    DateTime::parse_from_rfc3339(text)
-        .or_else(|_| DateTime::parse_from_rfc2822(text))
-        .map(|date| date.to_utc())
-        .ok()
-        .or_else(|| {
+    let time = text.parse();
+    time.or_else(|_| rfc2822::DateTimeParser::new().parse_timestamp(text))
+        .or_else(|_| {
             // Without a time zone, UTC is the best guess
-            ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
-                .iter()
-                .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
-                .or_else(|| {
-                    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-                    Some(date.and_time(NaiveTime::MIN))
-                })
-                .map(|date| date.and_utc())
+            let date = text.parse::<civil::DateTime>();
+            date.or_else(|_| civil::DateTime::strptime("%Y-%m-%d", text))?
+                .to_zoned_datetime(TimeZone::UTC)
+                .map(|date| date.timestamp())
         })
+        .ok()
 }
 
 fn web_url(url: &str) -> Option<String> {
@@ -407,8 +402,8 @@ mod tests {
         assert_eq!(rss[0].url.as_deref(), Some("https://lwn.net/1"));
         assert_eq!(rss[0].tags, ["kernel"]);
         assert_eq!(
-            rss[0].published_at.unwrap().to_rfc3339(),
-            "2026-12-28T09:00:00+00:00"
+            rss[0].published_at.unwrap().to_string(),
+            "2026-12-28T09:00:00Z"
         );
         assert_eq!(
             rss[1].headline.split_whitespace().collect::<Vec<_>>(),
@@ -444,7 +439,7 @@ mod tests {
                 source: Some("Notes".to_string()),
                 url: Some("https://a.example/1".to_string()),
                 tags: vec!["a".to_string()],
-                published_at: DateTime::from_timestamp(1798470000, 0),
+                published_at: Timestamp::from_second(1798470000).ok(),
                 ..Story::default()
             }]
         );
@@ -490,7 +485,7 @@ mod tests {
         assert_eq!(found[0].tags, ["news", "tech"]);
         assert_eq!(
             found[0].published_at,
-            DateTime::from_timestamp(1798470000, 0)
+            Timestamp::from_second(1798470000).ok()
         );
 
         let error = stories(body.as_bytes(), &mapping("children"), 10).unwrap_err();
@@ -499,7 +494,7 @@ mod tests {
 
     #[test]
     fn dates_come_in_many_forms() {
-        let expected = DateTime::from_timestamp(1798470000, 0);
+        let expected = Timestamp::from_second(1798470000).ok();
         for text in [
             "1798470000",
             "1798470000000",
@@ -513,7 +508,10 @@ mod tests {
                 "{text}"
             );
         }
-        assert!(date(&Value::from("2026-12-28")).is_some());
+        for text in ["2026-1-5", "2026-01-05"] {
+            let midnight = "2026-01-05T00:00:00Z".parse().ok();
+            assert_eq!(date(&Value::from(text)), midnight, "{text}");
+        }
         assert_eq!(date(&Value::from("yesterday")), None);
     }
 

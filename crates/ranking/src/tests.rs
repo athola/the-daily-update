@@ -1,10 +1,10 @@
 use super::*;
-use chrono::Duration;
 use config::feed::ConnectorConfig;
 use data::models::{Snapshot, Story};
+use jiff::SignedDuration;
 
-fn now() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+fn now() -> Timestamp {
+    Timestamp::from_second(1_800_000_000).unwrap()
 }
 
 /// A story with an address of its own
@@ -13,7 +13,7 @@ fn story(connector: &str, headline: &str, hours_old: i64, score: Option<u32>) ->
         headline: headline.to_string(),
         url: Some(format!("https://{connector}.example/{headline}")),
         score,
-        published_at: Some(now() - Duration::hours(hours_old)),
+        published_at: Some(now() - SignedDuration::from_hours(hours_old)),
         ..Story::default()
     };
     NewsItem::new(story, connector, now())
@@ -63,7 +63,7 @@ fn a_few_early_votes_do_not_beat_a_proven_story() {
     let mut items = usual("site", 6, 80);
     items.push(story("site", "proven", 6, Some(800)));
     items.push(NewsItem {
-        published_at: now() - Duration::minutes(3),
+        published_at: now() - SignedDuration::from_mins(3),
         ..story("site", "just posted", 0, Some(4))
     });
     let result = ranked(&items, &config(&[]), View::Rising);
@@ -99,7 +99,7 @@ fn what_happened_lately_counts_more_than_the_total() {
     items.push(story("site", "seen once", 10, Some(200)));
     let earlier = |engagement| {
         Some(Snapshot {
-            at: now() - Duration::hours(3),
+            at: now() - SignedDuration::from_hours(3),
             engagement,
         })
     };
@@ -431,7 +431,7 @@ fn a_story_without_a_date_is_compared_by_its_total() {
     items.push(undated("just seen", 0, 100));
     items.push(NewsItem {
         earlier: Some(Snapshot {
-            at: now() - Duration::hours(1),
+            at: now() - SignedDuration::from_hours(1),
             engagement: 300.0,
         }),
         ..undated("many points", 0, 400)
@@ -462,7 +462,7 @@ fn a_story_rises_from_three_times_the_usual_pace_until_it_is_a_day_old() {
             &profile,
             View::Latest,
             50,
-            now() + Duration::hours(later),
+            now() + SignedDuration::from_hours(later),
         )
     };
     let result = at(0);

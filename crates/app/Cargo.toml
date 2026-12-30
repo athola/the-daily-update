@@ -17,7 +17,7 @@ api = { workspace = true }
 fetch = { workspace = true }
 ranking = { workspace = true }
 tokio = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }

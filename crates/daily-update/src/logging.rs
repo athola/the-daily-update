@@ -36,7 +36,7 @@ impl Log for FileLog {
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
             let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let time = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
             // A failure to log has nowhere to be reported
             let _ = writeln!(file, "{time} {} {}", record.level(), record.args());
         }

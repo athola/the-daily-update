@@ -1,7 +1,6 @@
 //! Lobsters, through the JSON form of its pages
 
 use api::http::{fetch_json, http_client};
-use chrono::DateTime;
 use data::models::{clean_text, Story};
 use futures::future::{BoxFuture, FutureExt};
 use reqwest::{Client, Url};
@@ -103,9 +102,7 @@ fn to_story(post: Post) -> Story {
         tags: post.tags.iter().map(|tag| clean_text(tag)).collect(),
         score: Some(u32::try_from(post.score.max(0)).unwrap_or(u32::MAX)),
         comments: Some(post.comment_count),
-        published_at: DateTime::parse_from_rfc3339(&post.created_at)
-            .ok()
-            .map(|date| date.to_utc()),
+        published_at: post.created_at.parse().ok(),
         ..Story::default()
     }
 }
@@ -142,8 +139,8 @@ mod tests {
         assert_eq!(stories[0].tags, ["rust", "linux"]);
         assert_eq!((stories[0].score, stories[0].comments), (Some(27), Some(4)));
         assert_eq!(
-            stories[0].published_at.unwrap().to_rfc3339(),
-            "2026-12-28T03:42:03.404+00:00"
+            stories[0].published_at.unwrap().to_string(),
+            "2026-12-28T03:42:03.404Z"
         );
         assert_eq!(
             stories[1].url.as_deref(),

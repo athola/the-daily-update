@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 log = { workspace = true }
 api = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 config = { workspace = true }
 data = { workspace = true }
 feed-rs = { workspace = true }

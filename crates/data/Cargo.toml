@@ -11,5 +11,5 @@ test-helpers = []
 
 [dependencies]
 rusqlite = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 anyhow = { workspace = true }

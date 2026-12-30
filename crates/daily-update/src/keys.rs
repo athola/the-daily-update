@@ -202,7 +202,7 @@ mod tests {
             (KeyCode::Char('l'), 0),
         ] {
             press(&mut app, code);
-            let shown = (today - app.effective_date()).num_days();
+            let shown = today.duration_since(app.effective_date()).as_hours() / 24;
             assert_eq!(shown, days_back, "{code:?}");
         }
 

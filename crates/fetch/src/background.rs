@@ -11,12 +11,12 @@ use api::http::HttpError;
 use api::stocks::StocksClient;
 use api::weather::WeatherClient;
 use api::{StocksProvider, WeatherProvider};
-use chrono::Utc;
 use config::settings::{ApiKeys, Config};
 use config::ApiKey;
 use connectors::Connector;
 use data::db::Database;
 use data::models::{NewsItem, Project, StockData, WeatherData};
+use jiff::Timestamp;
 
 /// A command or server that never answers must not keep the refresh running
 const CONNECTOR_DEADLINE: Duration = Duration::from_secs(45);
@@ -257,7 +257,7 @@ async fn fetch_connector(
         Err(e) => return send_error(tx, source, e).await,
     };
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let items: Vec<NewsItem> = stories
         .into_iter()
         .map(|story| NewsItem::new(story, name, now))
@@ -583,7 +583,7 @@ mod tests {
             connector("site", Some(&["Headline"])),
         ];
         let db = database();
-        let read = NewsItem::new(create_test_story("Read by now"), "empty", Utc::now());
+        let read = NewsItem::new(create_test_story("Read by now"), "empty", Timestamp::now());
         db.lock().unwrap().store_news(&[read]).unwrap();
         let start = tokio::time::Instant::now();
         let updates = fetch_all(&fetcher, &db, &[]).await;
@@ -607,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn stories_come_with_what_earlier_fetches_saw() {
         let db = database();
-        let hours_ago = Utc::now() - chrono::Duration::hours(2);
+        let hours_ago = Timestamp::now() - jiff::SignedDuration::from_hours(2);
         let before = Story {
             score: Some(4),
             ..create_test_story("Headline")

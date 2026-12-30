@@ -4,7 +4,7 @@
 //! Downstream crates can use these by adding `data` as a dev-dependency
 //! with the `test-helpers` feature.
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::models::{NewsItem, StockData, Story, WeatherData};
 
@@ -12,10 +12,10 @@ pub fn create_test_news_item(headline: &str) -> NewsItem {
     let story = Story {
         source: Some("Test Source".to_string()),
         url: Some("https://example.com".to_string()),
-        published_at: Some(Utc::now()),
+        published_at: Some(Timestamp::now()),
         ..create_test_story(headline)
     };
-    NewsItem::new(story, "newsapi", Utc::now())
+    NewsItem::new(story, "newsapi", Timestamp::now())
 }
 
 /// A story with nothing but a headline
@@ -37,7 +37,7 @@ pub fn create_test_weather_data(location: &str) -> WeatherData {
         alert_description: None,
         alert_severity: None,
         alerts_unavailable: false,
-        fetched_at: Utc::now(),
+        fetched_at: Timestamp::now(),
     }
 }
 
@@ -47,6 +47,6 @@ pub fn create_test_stock_data(symbol: &str) -> StockData {
         name: Some(format!("{} Inc.", symbol)),
         price: Some(150.0),
         change_percent: Some(1.5),
-        fetched_at: Utc::now(),
+        fetched_at: Timestamp::now(),
     }
 }

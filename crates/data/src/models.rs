@@ -1,6 +1,6 @@
 //! Data models for news, weather, and stocks
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Longest remote text kept, in characters
 const MAX_TEXT_CHARS: usize = 500;
@@ -35,7 +35,7 @@ pub struct Story {
     /// Points or votes, if the source counts them
     pub score: Option<u32>,
     pub comments: Option<u32>,
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<Timestamp>,
 }
 
 /// A project of the reader's
@@ -62,10 +62,10 @@ pub struct NewsItem {
     /// Points or votes, if the source counts them
     pub score: Option<u32>,
     pub comments: Option<u32>,
-    pub published_at: DateTime<Utc>,
+    pub published_at: Timestamp,
     /// Whether the source gave the date. If not, it is when the story was first seen.
     pub dated: bool,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     /// How the story stood some time before `fetched_at`, if it was seen then
     pub earlier: Option<Snapshot>,
 }
@@ -73,7 +73,7 @@ pub struct NewsItem {
 /// A story's popularity at one moment
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Snapshot {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub engagement: f64,
 }
 
@@ -92,7 +92,7 @@ pub const MAX_TAGS: usize = 20;
 
 impl NewsItem {
     /// Add what the connector does not know: its name in the config, and the time
-    pub fn new(story: Story, connector: &str, fetched_at: DateTime<Utc>) -> Self {
+    pub fn new(story: Story, connector: &str, fetched_at: Timestamp) -> Self {
         let id = if story.id.is_empty() {
             story.url.clone().unwrap_or_else(|| story.headline.clone())
         } else {
@@ -133,7 +133,7 @@ pub struct WeatherData {
     pub alert_severity: Option<String>,
     /// The alert check failed, so a missing alert does not mean there is none
     pub alerts_unavailable: bool,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 /// Stock/index data from Tiingo
@@ -143,7 +143,7 @@ pub struct StockData {
     pub name: Option<String>,
     pub price: Option<f64>,
     pub change_percent: Option<f64>,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 }
 
 impl StockData {
@@ -191,7 +191,7 @@ mod tests {
             tags: (0..1000).map(|n| n.to_string()).collect(),
             ..crate::test_helpers::create_test_story("Tagged")
         };
-        let item = NewsItem::new(story, "feed", Utc::now());
+        let item = NewsItem::new(story, "feed", Timestamp::now());
         assert_eq!(item.tags.len(), MAX_TAGS);
         assert_eq!(item.tags[0], "0");
     }

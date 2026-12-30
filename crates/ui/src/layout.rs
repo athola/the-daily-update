@@ -57,7 +57,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     let date_display = match app.selected_date {
         None => "Today".to_string(),
-        Some(date) => date.format("%a %b %d").to_string(),
+        Some(date) => date.strftime("%a %b %d").to_string(),
     };
 
     spans.push(Span::styled("◀ ", Style::default().fg(Color::DarkGray)));
