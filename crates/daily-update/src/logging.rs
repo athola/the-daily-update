@@ -21,6 +21,8 @@ const OWN_CRATES: &[&str] = &[
     "api",
     "config",
     "fetch",
+    "connectors",
+    "ranking",
 ];
 
 struct FileLog(Mutex<File>);

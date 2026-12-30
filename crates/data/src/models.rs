@@ -1,40 +1,157 @@
 //! Data models for news, weather, and stocks
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 
 /// Longest remote text kept, in characters
 const MAX_TEXT_CHARS: usize = 500;
+
+/// Longest link or id kept, in characters. Browsers and sites seldom accept longer links.
+const MAX_LINK_CHARS: usize = 2048;
 
 /// Make remote text safe to show in a terminal.
 ///
 /// Control characters become spaces, so the text cannot carry escape sequences,
 /// and the length is capped.
 pub fn clean_text(text: &str) -> String {
+    clean(text, MAX_TEXT_CHARS)
+}
+
+fn clean(text: &str, max_chars: usize) -> String {
     let mut chars = text
         .trim_matches(|c: char| c.is_whitespace() || c.is_control())
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c });
-    let mut cleaned: String = chars.by_ref().take(MAX_TEXT_CHARS).collect();
+    let mut cleaned: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         cleaned.push('…');
     }
     cleaned
 }
 
-/// A news headline from NewsAPI
-#[derive(Debug, Clone)]
-pub struct NewsItem {
+/// A story as a connector delivers it
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Story {
+    /// The source's own name for the story. Left empty, its URL or headline is used.
+    pub id: String,
     pub headline: String,
     pub source: Option<String>,
     pub url: Option<String>,
     /// US city the story names, if any
     pub location: Option<String>,
+    pub tags: Vec<String>,
+    /// Points or votes, if the source counts them
+    pub score: Option<u32>,
+    pub comments: Option<u32>,
+    pub published_at: Option<DateTime<Utc>>,
+}
+
+/// A project of the reader's
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub name: String,
+    /// What it is about: its main language and its topics
+    pub words: Vec<String>,
+}
+
+/// A story in the feed
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewsItem {
+    /// Name of the connector that delivered it
+    pub connector: String,
+    /// Identifies the story within its connector
+    pub id: String,
+    pub headline: String,
+    pub source: Option<String>,
+    pub url: Option<String>,
+    /// US city the story names, if any
+    pub location: Option<String>,
+    pub tags: Vec<String>,
+    /// Points or votes, if the source counts them
+    pub score: Option<u32>,
+    pub comments: Option<u32>,
     pub published_at: DateTime<Utc>,
+    /// Whether the source gave the date. If not, it is when the story was first seen.
+    pub dated: bool,
     pub fetched_at: DateTime<Utc>,
+    /// How the story stood some time before `fetched_at`, if it was seen then
+    pub earlier: Option<Snapshot>,
+}
+
+/// A story's popularity at one moment
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Snapshot {
+    pub at: DateTime<Utc>,
+    pub score: Option<u32>,
+    pub comments: Option<u32>,
+}
+
+/// Most tags kept of a story. The ranking compares them with each other.
+pub(crate) const MAX_TAGS: usize = 20;
+
+impl NewsItem {
+    /// Add what the connector does not know, its name in the config and the time, and make
+    /// the text safe
+    pub fn new(story: Story, connector: &str, fetched_at: DateTime<Utc>) -> Self {
+        let headline = clean_text(&story.headline);
+        // Shortened or changed, a link would lead elsewhere
+        let is_usable =
+            |url: &String| url.chars().count() <= MAX_LINK_CHARS && !url.contains(char::is_control);
+        let id = [Some(&story.id), story.url.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|id| clean(id, MAX_LINK_CHARS))
+            .find(|id| !id.is_empty())
+            .unwrap_or_else(|| headline.clone());
+        Self {
+            connector: connector.to_string(),
+            id,
+            headline,
+            source: story.source.map(|source| clean_text(&source)),
+            url: story.url.filter(is_usable),
+            location: story.location,
+            tags: story
+                .tags
+                .iter()
+                .map(|tag| clean_text(tag))
+                .filter(|tag| !tag.is_empty())
+                .take(MAX_TAGS)
+                .collect(),
+            score: story.score,
+            comments: story.comments,
+            published_at: story.published_at.unwrap_or(fetched_at),
+            dated: story.published_at.is_some(),
+            fetched_at,
+            earlier: None,
+        }
+    }
+
+    /// The items for all stories of one fetch. Entries that share an id, such as those of
+    /// one page of release notes, are told apart by their headlines.
+    pub fn batch(stories: Vec<Story>, connector: &str, fetched_at: DateTime<Utc>) -> Vec<Self> {
+        let mut items: Vec<Self> = stories
+            .into_iter()
+            .map(|story| Self::new(story, connector, fetched_at))
+            .collect();
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for item in &items {
+            *uses.entry(item.id.clone()).or_default() += 1;
+        }
+        for item in &mut items {
+            if uses[&item.id] > 1 {
+                item.id = format!("{} {}", item.id, item.headline);
+            }
+        }
+        // What is left is the same entry sent twice
+        let mut seen = HashSet::new();
+        items.retain(|item| seen.insert(item.id.clone()));
+        items
+    }
 }
 
 /// Weather data from OpenWeatherMap
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WeatherData {
     pub location: String,
     pub temperature: Option<f64>,
@@ -50,7 +167,7 @@ pub struct WeatherData {
 }
 
 /// Stock/index data from Tiingo
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StockData {
     pub symbol: String,
     pub name: Option<String>,
@@ -96,5 +213,64 @@ mod tests {
             clean_text(&"a".repeat(MAX_TEXT_CHARS)).len(),
             MAX_TEXT_CHARS
         );
+    }
+
+    #[test]
+    fn text_from_any_connector_is_made_safe() {
+        let story = Story {
+            id: "a\u{1b}b".to_string(),
+            source: Some("Site\u{7}".to_string()),
+            url: Some("https://a.example/\u{1b}[2J".to_string()),
+            tags: vec!["x\u{1b}".to_string(), " ".to_string()],
+            ..crate::test_helpers::create_test_story("a\u{1b}[2Jb")
+        };
+        let item = NewsItem::new(story, "feed", Utc::now());
+        assert_eq!(item.id, "a b");
+        assert_eq!(item.headline, "a [2Jb");
+        assert_eq!(item.source.as_deref(), Some("Site"));
+        assert_eq!(item.tags, ["x"]);
+        assert_eq!(item.url, None);
+
+        let story = |length: usize| Story {
+            url: Some("u".repeat(length)),
+            ..crate::test_helpers::create_test_story("Long link")
+        };
+        for (length, kept) in [(MAX_LINK_CHARS, true), (MAX_LINK_CHARS + 1, false)] {
+            let item = NewsItem::new(story(length), "feed", Utc::now());
+            assert_eq!(item.url.is_some(), kept, "{length}");
+            assert!(item.id.chars().count() <= MAX_LINK_CHARS + 1);
+        }
+    }
+
+    #[test]
+    fn stories_that_share_a_link_are_told_apart() {
+        let story = |headline: &str, url: &str| Story {
+            url: Some(url.to_string()),
+            ..crate::test_helpers::create_test_story(headline)
+        };
+        let ids = |stories: &[Story]| -> Vec<String> {
+            let items = NewsItem::batch(stories.to_vec(), "feed", Utc::now());
+            items.into_iter().map(|item| item.id).collect()
+        };
+        let stories = [
+            story("1.1", "/releases"),
+            story("1.0", "/releases"),
+            story("1.0", "/releases"),
+            story("Post", "/post"),
+        ];
+        assert_eq!(ids(&stories), ["/releases 1.1", "/releases 1.0", "/post"]);
+        // Alone, an edited headline does not make a new story
+        assert_eq!(ids(&stories[..1]), ["/releases"]);
+    }
+
+    #[test]
+    fn a_story_keeps_only_its_first_tags() {
+        let story = Story {
+            tags: (0..1000).map(|n| n.to_string()).collect(),
+            ..crate::test_helpers::create_test_story("Tagged")
+        };
+        let item = NewsItem::new(story, "feed", Utc::now());
+        assert_eq!(item.tags.len(), MAX_TAGS);
+        assert_eq!(item.tags[0], "0");
     }
 }

@@ -1,9 +1,12 @@
 name: CI
 
+# A branch is checked once it has a pull request. Without the limit on `push`, each of its
+# commits would be checked twice.
 on:
   pull_request:
   push:
     branches: [master]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,21 +17,44 @@ env:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: rustup default stable
+      - uses: ./.github/actions/rust
+        with:
+          toolchain: stable
+          components: rustfmt,clippy
       - run: make ci
+
+  other-platforms:
+    name: Compiles on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          toolchain: stable
+      - run: cargo check --workspace --all-targets --locked
 
   minimum-rust:
     name: Oldest supported Rust
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # Keep in step with `rust-version` in Cargo.toml
-      - run: rustup toolchain install 1.89.0 --profile minimal
-      - run: cargo +1.89.0 check --workspace --all-targets --locked
+      - uses: ./.github/actions/rust
+        with:
+          # Keep in step with `rust-version` in Cargo.toml
+          toolchain: 1.89.0
+      - run: cargo check --workspace --all-targets --locked

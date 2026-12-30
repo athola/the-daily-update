@@ -6,10 +6,12 @@
 use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
 use app::{App, Panel};
+use config::feed::ConnectorConfig;
 use config::settings::Config;
 use data::db::Database;
 use data::models::{NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
+use ranking::{Ranked, View};
 
 // ── Test Helpers ──
 
@@ -39,7 +41,11 @@ fn assert_shows(output: &str, expected: &[&str]) {
 }
 
 fn empty_app() -> App {
-    App::new(Config::default(), Database::in_memory().unwrap())
+    let config = Config {
+        connectors: ConnectorConfig::starter_set(),
+        ..Config::default()
+    };
+    App::new(config, Database::in_memory().unwrap())
 }
 
 fn news(headline: &str, source: &str) -> NewsItem {
@@ -67,8 +73,8 @@ fn weather(location: &str, condition: &str) -> WeatherData {
 fn app_with_data() -> App {
     let mut app = empty_app();
     app.news = vec![
-        news("Tech stocks rally on earnings", "Reuters"),
-        news("Fed holds rates steady", "AP"),
+        news("Tech stocks rally on earnings", "Reuters").into(),
+        news("Fed holds rates steady", "AP").into(),
     ];
     app.stocks = vec![stock("SPY", 450.25, 1.5), stock("AAPL", 175.50, -0.75)];
     app.weather = Some(weather("New York", "Clear"));
@@ -91,6 +97,7 @@ fn dashboard_shows_all_panels() {
             "SPY",
             "450.25",
             "+1.50% ▲",
+            "SPY Inc.",
             "AAPL",
             "175.50",
             "-0.75% ▼",
@@ -108,7 +115,7 @@ fn empty_dashboard_shows_placeholders() {
     assert_shows(
         &render(&empty_app()),
         &[
-            "No news available",
+            "No news. Press 'r' to refresh.",
             "┌ STOCKS ",
             "No stock prices yet",
             "Weather unavailable",
@@ -121,6 +128,14 @@ fn renders_at_small_and_large_sizes() {
     let mut app = app_with_data();
     assert_shows(&render_sized(&app, 40, 15), &["NEWS"]);
     assert_shows(&render_sized(&app, 200, 60), &["NEWS", "STOCKS"]);
+
+    // Help and quitting stay in sight on a standard terminal, even at the busiest
+    app.fetching = true;
+    app.date_prev();
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &["Refreshing... |", "[?] Help", "[q] Quit"],
+    );
 
     app.weather_expanded = true;
     app.help_open = true;
@@ -158,6 +173,96 @@ fn active_panel_has_highlighted_border() {
     assert_eq!(border_colors(&app), (Color::DarkGray, Color::Cyan));
 }
 
+// ── News ──
+
+#[test]
+fn stories_show_their_numbers_and_why_they_are_there() {
+    let mut app = empty_app();
+    let post = |headline: &str, score, comments| Ranked {
+        pace: Some(4.2),
+        ..Ranked::from(NewsItem {
+            connector: "lobsters".to_string(),
+            source: None,
+            score,
+            comments,
+            ..create_test_news_item(headline)
+        })
+    };
+    app.news = vec![
+        Ranked {
+            rising: true,
+            topics: vec!["rust".to_string()],
+            also_on: vec!["hackernews".to_string()],
+            ..post("A faster parser", Some(312), Some(1))
+        },
+        Ranked {
+            discovery: true,
+            ..post("Something else", Some(1), None)
+        },
+    ];
+    let output = render(&app);
+    assert_shows(
+        &output,
+        &[
+            "NEWS For you, 50% popularity",
+            "↑ A faster parser (lobsters, 312 points, 1 comment, just now)",
+            "◇ Something else (lobsters, 1 point, just now)",
+            "matches rust · 4.2x the usual pace · also on hackernews",
+        ],
+    );
+    assert!(!output.contains("outside your interests"), "not selected");
+
+    app.news_next();
+    assert_shows(&render(&app), &["popular, outside your interests"]);
+}
+
+#[test]
+fn a_story_without_a_date_says_when_it_was_first_seen() {
+    let mut app = empty_app();
+    let mut item = news("Undated", "Blog");
+    item.dated = false;
+    app.news = vec![item.into()];
+    assert_shows(&render(&app), &["Undated (Blog, first seen just now)"]);
+}
+
+#[test]
+fn the_title_names_the_view_and_the_filter() {
+    let mut app = empty_app();
+    app.next_view();
+    app.next_connector();
+    app.next_connector();
+    assert_shows(&render(&app), &["NEWS Rising, only hackernews"]);
+    assert_shows(&render(&app), &["No news from hackernews."]);
+}
+
+#[test]
+fn the_projects_view_says_which_project_a_story_fits() {
+    let mut config = Config {
+        connectors: ConnectorConfig::starter_set(),
+        ..Config::default()
+    };
+    let words = vec!["ratatui".to_string()];
+    config.github.projects.insert("my-app".to_string(), words);
+    let mut app = App::new(config.clone(), Database::in_memory().unwrap());
+    app.view = View::Latest;
+    app.next_view();
+    assert_shows(
+        &render(&app),
+        &[
+            "NEWS Your projects, 50% popularity",
+            "No news. Press 'r' to refresh.",
+        ],
+    );
+
+    let db = Database::in_memory().unwrap();
+    db.store_news(&[news("Ratatui 1.0", "example.com")])
+        .unwrap();
+    let mut app = App::new(config, db);
+    app.view = View::Latest;
+    app.next_view();
+    assert_shows(&render(&app), &["Ratatui 1.0", "fits my-app (ratatui)"]);
+}
+
 // ── Status Bar ──
 
 #[test]
@@ -173,14 +278,14 @@ fn status_bar_shows_selected_date() {
 #[test]
 fn status_bar_and_help_follow_vim_mode() {
     let mut app = empty_app();
-    assert_shows(&render(&app), &["[←/→] Date  [↑/↓] Nav"]);
+    assert_shows(&render(&app), &["[↑/↓] Nav  [←/→] Date"]);
     app.help_open = true;
     assert_shows(&render(&app), &["↑ / ↓", "← / →"]);
 
     app.config.general.vim_mode = true;
     assert_shows(&render(&app), &["j / k", "h / l"]);
     app.help_open = false;
-    assert_shows(&render(&app), &["[h/l] Date  [j/k] Nav"]);
+    assert_shows(&render(&app), &["[j/k] Nav  [h/l] Date"]);
 }
 
 // ── Weather Widget ──
@@ -223,28 +328,6 @@ fn expanded_weather_shows_details_and_alert() {
 }
 
 // ── Modals ──
-
-#[test]
-fn help_overlay_lists_every_section() {
-    let mut app = empty_app();
-    app.help_open = true;
-    assert_shows(
-        &render(&app),
-        &[
-            "Help - The Daily Update",
-            "Navigation",
-            "Switch panels",
-            "Date Navigation",
-            "Jump to today",
-            "Actions",
-            "Refresh all data",
-            "Toggle weather panel",
-            "Open stock browser",
-            "Quit application",
-            "Press any key to close",
-        ],
-    );
-}
 
 #[test]
 fn stock_browser_shows_list_filter_and_help() {
@@ -314,13 +397,25 @@ fn help_fits_a_standard_terminal() {
     let mut app = empty_app();
     app.help_open = true;
     assert_shows(
-        &render_sized(&app, 80, 24),
+        &render_sized(&app, 80, 20),
         &[
+            "Help - The Daily Update",
+            "Navigation",
+            "Switch panels",
+            "Jump to today",
+            "News",
+            "Actions",
+            "Refresh all data",
+            "Toggle weather panel",
+            "Open stock browser",
             "Quit application",
             "Show this help",
+            "More interests / popularity",
+            "Rising / off your interests",
             "Press any key to close",
         ],
     );
+    assert_shows(&render_sized(&app, 80, 12), &["Press any key to close"]);
 }
 
 #[test]
@@ -347,13 +442,6 @@ fn stocks_beyond_the_visible_cards_are_counted() {
     let mut app = empty_app();
     app.stocks = (0..8).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
     assert_shows(&render(&app), &["+2 more"]);
-}
-
-#[test]
-fn stock_cards_show_the_company_name() {
-    let mut app = empty_app();
-    app.stocks = vec![stock("SPY", 1.0, 0.0)];
-    assert_shows(&render(&app), &["SPY Inc."]);
 }
 
 #[test]
@@ -404,6 +492,31 @@ fn long_errors_are_wrapped_inside_the_panel() {
 }
 
 #[test]
+fn many_errors_are_listed_and_counted() {
+    let mut app = app_with_data();
+    for n in 1..=9 {
+        let error = "HTTP 503 Service Unavailable".to_string();
+        app.errors.connectors.insert(format!("site {n}"), error);
+    }
+    let output = render_sized(&app, 100, 24);
+    assert_shows(
+        &output,
+        &[
+            "⚠ 9 problems",
+            "⚠ site 1: HTTP 503 Service Unavailable ",
+            "⚠ site 2",
+            "Tech stocks rally",
+        ],
+    );
+}
+
+#[test]
+fn the_status_bar_is_the_last_line_of_a_tall_terminal() {
+    let output = render_sized(&empty_app(), 120, 90);
+    assert_shows(output.lines().last().unwrap(), &["[q] Quit"]);
+}
+
+#[test]
 fn a_day_that_failed_to_load_is_not_called_empty() {
     let mut app = empty_app();
     app.date_prev();
@@ -416,7 +529,7 @@ fn a_day_that_failed_to_load_is_not_called_empty() {
 #[test]
 fn the_selected_storys_weather_is_a_line_in_the_expanded_view() {
     let mut app = app_with_data();
-    app.news[0].location = Some("Boston, MA".to_string());
+    app.news[0].item.location = Some("Boston, MA".to_string());
     assert!(!render(&app).contains("Story:"), "collapsed");
 
     app.weather_expanded = true;

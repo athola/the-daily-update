@@ -8,11 +8,15 @@ Showing nothing until the network responds makes startup feel slow and leaves th
 useless offline. Without pruning, the SQLite database could keep old news indefinitely.
 
 ## Decision
-On startup, delete news older than 7 days, display whatever the database holds, then
-always start a background refresh.
+On startup, delete news older than 7 days, or last fetched that long ago if it has no date
+or one in the future. After that, display whatever the database
+holds, and always start a background refresh.
 
 Each fetch adds to the stored news, replacing earlier copies of the same story, and
-startup shows the latest batch. Date navigation reads past days from this history,
+startup shows the latest batch of each connector. The `batches` table holds the time of
+that batch, so startup need not search the history for it, and a source that has nothing
+to show now stays empty. How many points and comments a story had at each fetch is kept
+too, so the ranking can see its pace (ADR-009). Date navigation reads past days from this history,
 because NewsAPI's `top-headlines` endpoint has no date parameter. Weather is stored under
 the location that was requested, since the provider's name for a place can differ.
 
@@ -25,6 +29,7 @@ with the check in `fetch` if API quota becomes a concern.
 ### Positive
 - Instant startup, and cached data remains visible when offline
 - Bounded news retention without a background cleanup task
+- Startup stays quick as the history grows
 - Browsing past days works offline and uses no API quota
 
 ### Negative

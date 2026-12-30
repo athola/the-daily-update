@@ -1,50 +1,56 @@
 //! Application state
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 
 use api::company_mapping::extract_symbols;
 use api::stocks::POPULAR_STOCKS;
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use config::feed::{ConnectorConfig, NEWSAPI};
 use config::settings::{default_watchlist, Config};
 use data::db::Database;
 use data::models::{AvailableStock, NewsItem, StockData, WeatherData};
 use fetch::background::{
     BackgroundFetcher, FetchRequest, FetchSource, FetchUpdate, SharedDatabase,
 };
+use ranking::{rank, same_page, Profile, Ranked, View};
 use tokio::task::JoinHandle;
 
-const MAX_NEWS_ITEMS: usize = 10;
+/// Stories in the news panel
+const MAX_NEWS_ITEMS: usize = 50;
 const FETCH_CHANNEL_CAPACITY: usize = 32;
 /// Days of news that can be browsed, including today. Older news need not be kept.
 pub const NEWS_HISTORY_DAYS: u32 = 7;
-/// Each fetch asks for only 10 headlines, but a past day collects them from many fetches
-const MAX_PAST_NEWS_ITEMS: usize = 50;
+/// Stories of a past day to choose from. It collects them from many fetches.
+const MAX_PAST_NEWS_ITEMS: usize = 1000;
 
 /// Starts a fetch in the background
 type StartFetch =
     Box<dyn Fn(FetchRequest, SharedDatabase, mpsc::Sender<FetchUpdate>) -> JoinHandle<()>>;
 
-/// Application state
 pub struct App {
-    /// Whether the app should keep running
     running: bool,
-    /// Current configuration
     pub config: Config,
-    /// Database connection
     db: SharedDatabase,
-    /// News items shown: the latest headlines, or those of `selected_date`
-    pub news: Vec<NewsItem>,
-    /// Latest headlines, kept while a past day is shown
+    /// Stories shown, in order: the latest, or those of `selected_date`
+    pub news: Vec<Ranked>,
+    /// The latest stories of every connector, unordered
     latest_news: Vec<NewsItem>,
-    /// Current weather data
+    /// The stories of `selected_date`, unordered
+    past_news: Vec<NewsItem>,
+    /// How the news is ordered
+    pub view: View,
+    /// The only connector to show, or all of them
+    pub connector: Option<String>,
+    /// The reader's interests and settings
+    profile: Profile,
     pub weather: Option<WeatherData>,
     /// Weather looked up since the last refresh for cities that headlines name
     story_weather: HashMap<String, Result<WeatherData, String>>,
     /// The city being looked up, if any
     story_lookup: Option<(String, oneshot::Receiver<Result<WeatherData, String>>)>,
-    /// Current stock data (from watchlist)
+    /// Prices of the stocks in the watchlist
     pub stocks: Vec<StockData>,
     /// User's watchlist symbols
     pub watchlist: Vec<String>,
@@ -52,25 +58,15 @@ pub struct App {
     watchlist_loaded: bool,
     /// Symbols the user removed, which headlines must not add back
     dismissed: Vec<String>,
-    /// Selected news index
     pub news_selected: usize,
-    /// Currently active panel
     pub active_panel: Panel,
-    /// Whether weather widget is expanded
     pub weather_expanded: bool,
-    /// Whether stock browser modal is open
     pub stock_browser_open: bool,
-    /// Whether help overlay is open
     pub help_open: bool,
-    /// Stock browser state
     pub stock_browser: StockBrowserState,
-    /// Whether data is currently being fetched
     pub fetching: bool,
-    /// Current error messages per panel
     pub errors: PanelErrors,
-    /// Channel receiver for fetch updates
     fetch_rx: Option<mpsc::Receiver<FetchUpdate>>,
-    /// Handle to current background fetch task
     fetch_handle: Option<JoinHandle<()>>,
     /// Shared across fetches so API clients keep their connections and name cache
     fetcher: Arc<BackgroundFetcher>,
@@ -84,14 +80,12 @@ pub struct App {
     today: fn() -> NaiveDate,
 }
 
-/// Which panel is currently active
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     News,
     Stocks,
 }
 
-/// Stock browser modal state
 #[derive(Debug, Clone)]
 pub struct StockBrowserState {
     pub available: Vec<AvailableStock>,
@@ -101,10 +95,14 @@ pub struct StockBrowserState {
     pub error: Option<String>,
 }
 
-/// Error messages per panel
 #[derive(Debug, Clone, Default)]
 pub struct PanelErrors {
+    /// Why saved news could not be loaded
     pub news: Option<String>,
+    /// Why connectors have no new stories, by name
+    pub connectors: BTreeMap<String, String>,
+    /// Why the GitHub projects could not be loaded or are out of date
+    pub projects: Option<String>,
     /// Why the past day on screen could not be loaded
     pub past_news: Option<String>,
     pub weather: Option<String>,
@@ -114,8 +112,17 @@ pub struct PanelErrors {
 }
 
 impl PanelErrors {
-    pub fn news_panel(&self) -> Option<&str> {
-        self.past_news.as_deref().or(self.news.as_deref())
+    pub fn news_panel(&self) -> Vec<String> {
+        if let Some(error) = &self.past_news {
+            return vec![error.clone()];
+        }
+        let connectors = self.connectors.iter();
+        self.news
+            .iter()
+            .cloned()
+            .chain(connectors.map(|(name, error)| format!("{name}: {error}")))
+            .chain(self.projects.iter().map(|e| format!("GitHub: {e}")))
+            .collect()
     }
 
     pub fn stocks_panel(&self) -> Option<&str> {
@@ -124,14 +131,14 @@ impl PanelErrors {
 }
 
 impl App {
-    /// Create a new application with the given config and database
     pub fn new(config: Config, db: Database) -> Self {
         let mut errors = PanelErrors::default();
-        let news = or_report(
-            db.get_latest_news(MAX_NEWS_ITEMS),
-            &mut errors.news,
-            "Saved news",
-        );
+        let latest_news = or_report(db.get_latest_news(), &mut errors.news, "Saved news");
+        let mut profile = Profile::new(&config);
+        if let Some(user) = config.github.user() {
+            let projects = db.get_projects(user);
+            profile.set_projects(&or_report(projects, &mut errors.projects, "Saved projects"));
+        }
         let weather = or_report(
             db.get_weather(&config.general.default_location),
             &mut errors.weather,
@@ -173,12 +180,16 @@ impl App {
             })
         };
 
-        Self {
+        let mut app = Self {
             running: true,
+            profile,
             config,
             db: Arc::new(Mutex::new(db)),
-            latest_news: news.clone(),
-            news,
+            news: Vec::new(),
+            latest_news,
+            past_news: Vec::new(),
+            view: View::default(),
+            connector: None,
             weather,
             story_weather: HashMap::new(),
             story_lookup: None,
@@ -201,7 +212,9 @@ impl App {
             pending_symbols: Vec::new(),
             selected_date: None,
             today: || Local::now().date_naive(),
-        }
+        };
+        app.order_news();
+        app
     }
 
     fn db(&self) -> MutexGuard<'_, Database> {
@@ -219,7 +232,6 @@ impl App {
 
     /// Start background fetch, replacing any fetch in progress
     pub fn start_fetch(&mut self) {
-        // Abort any in-flight fetch task
         if let Some(handle) = self.fetch_handle.take() {
             handle.abort();
         }
@@ -257,15 +269,21 @@ impl App {
 
     fn apply_update(&mut self, update: FetchUpdate) {
         match update {
-            FetchUpdate::NewsUpdated(items) => {
-                self.latest_news = items;
+            FetchUpdate::NewsUpdated(connector, items) => {
+                self.latest_news.retain(|item| item.connector != connector);
+                self.latest_news.extend(items);
                 self.errors.news = None;
-                if self.selected_date.is_none() {
-                    self.news = self.latest_news.clone();
-                    self.news_selected = self.news_selected.min(self.news.len().saturating_sub(1));
-                }
+                self.errors.connectors.remove(&connector);
+                // The fetch can have brought stories of that day too
+                self.load_past_news();
+                self.reorder_around_selection();
                 let new_symbols = self.auto_populate_watchlist();
                 self.pending_symbols.extend(new_symbols);
+            }
+            FetchUpdate::ProjectsUpdated(projects) => {
+                self.profile.set_projects(&projects);
+                self.errors.projects = None;
+                self.reorder_around_selection();
             }
             FetchUpdate::WeatherUpdated(data) => {
                 self.weather = Some(data);
@@ -285,9 +303,16 @@ impl App {
                 self.sort_stocks();
             }
             FetchUpdate::Error(source, message) => match source {
-                FetchSource::News => self.errors.news = Some(message),
+                FetchSource::Connector(name) => {
+                    self.errors.connectors.insert(name, message);
+                }
+                FetchSource::Projects => self.errors.projects = Some(message),
                 FetchSource::Weather => self.errors.weather = Some(message),
                 FetchSource::Stocks => self.errors.stocks = Some(message),
+                // A failed refresh concerns more stocks, so its message stays
+                FetchSource::AddedStocks => {
+                    self.errors.stocks.get_or_insert(message);
+                }
             },
             FetchUpdate::Complete => {
                 self.fetching = false;
@@ -352,7 +377,12 @@ impl App {
 
     /// The city the selected headline names, with its weather once known
     pub fn selected_story_weather(&self) -> Option<(&str, Option<&Result<WeatherData, String>>)> {
-        let location = self.news.get(self.news_selected)?.location.as_deref()?;
+        let location = self
+            .news
+            .get(self.news_selected)?
+            .item
+            .location
+            .as_deref()?;
         Some((location, self.story_weather.get(location)))
     }
 
@@ -362,32 +392,22 @@ impl App {
         self.story_weather.insert(location.to_string(), weather);
     }
 
-    /// Check if the application is still running
     pub fn is_running(&self) -> bool {
         self.running
     }
 
-    /// Handle quit action
     pub fn quit(&mut self) {
         self.running = false;
     }
 
-    /// Toggle weather widget expansion
     pub fn toggle_weather(&mut self) {
         self.weather_expanded = !self.weather_expanded;
     }
 
-    /// Toggle help overlay visibility
     pub fn toggle_help(&mut self) {
         self.help_open = !self.help_open;
     }
 
-    /// Close help overlay
-    pub fn close_help(&mut self) {
-        self.help_open = false;
-    }
-
-    /// Open stock browser modal
     pub fn open_stock_browser(&mut self) {
         self.stock_browser = StockBrowserState::new(&self.watchlist, &self.dismissed);
         self.stock_browser_open = true;
@@ -423,7 +443,8 @@ impl App {
         match saved {
             Ok(dismissed) => self.dismissed = dismissed,
             Err(e) => {
-                self.stock_browser.error = Some(format!("Not saved: {}", e));
+                let error = logged(format!("Watchlist not saved: {e}"));
+                self.stock_browser.error = Some(error);
                 return;
             }
         }
@@ -434,43 +455,155 @@ impl App {
         self.stocks.retain(|s| self.watchlist.contains(&s.symbol));
         self.stock_browser_open = false;
 
-        // Trigger refresh to get new stock data
         self.start_fetch();
     }
 
-    /// Navigate news selection
-    pub fn news_next(&mut self) {
-        if !self.news.is_empty() {
-            self.news_selected = (self.news_selected + 1) % self.news.len();
+    /// Order the stories to show by the current view, filter and balance
+    fn order_news(&mut self) {
+        let (stories, now) = match self.selected_date {
+            None => (&self.latest_news, Utc::now()),
+            // A past day looks as it did when it ended
+            Some(date) => (&self.past_news, start_of_day(date + Days::new(1), &Local)),
+        };
+        // Stories of connectors that were removed stay stored, but are not shown
+        let shown: Vec<NewsItem> = stories
+            .iter()
+            .filter(|item| self.connector_names().any(|name| item.connector == name))
+            .cloned()
+            .collect();
+        let source = self.connector.as_deref();
+        self.news = rank(
+            &shown,
+            &self.profile,
+            self.view,
+            source,
+            MAX_NEWS_ITEMS,
+            now,
+        );
+    }
+
+    /// Say why no stories are shown
+    pub fn why_no_news(&self) -> String {
+        let source = self.connector.as_deref();
+        let is_from_source = |item: &&NewsItem| match source {
+            Some(source) => item.connector == source,
+            None => self.connector_names().any(|name| item.connector == name),
+        };
+        let stories = match self.selected_date {
+            None => &self.latest_news,
+            Some(_) => &self.past_news,
+        };
+        let from_source = source.map_or(String::new(), |source| format!(" from {source}"));
+
+        if self.errors.past_news.is_some() {
+            "The headlines for this day could not be loaded.".to_string()
+        } else if self.connector_names().next().is_none() {
+            "No sources. Add [[connectors]] to the config file.".to_string()
+        } else if self.view == View::Projects && !self.profile.has_projects() {
+            "No GitHub projects were found. Press 'r' to look again.".to_string()
+        } else if stories.iter().any(|item| is_from_source(&item)) {
+            // They were left out by the order, and only muting and projects do that
+            if self.view == View::Projects {
+                format!("No stories{from_source} fit your GitHub projects.")
+            } else {
+                format!("All stories{from_source} are hidden by your muted words.")
+            }
+        } else if self.selected_date.is_some() {
+            format!("No headlines{from_source} were saved for this day.")
+        } else {
+            format!("No news{from_source}. Press 'r' to refresh.")
         }
+    }
+
+    /// Order the stories again after some arrived. The selection stays on its story, so
+    /// that connectors answering one by one do not move it. At the top it stays at the top.
+    fn reorder_around_selection(&mut self) {
+        let selected = match self.news_selected {
+            0 => None,
+            position => self.news.get(position).map(|ranked| ranked.item.clone()),
+        };
+        self.order_news();
+        let place = |is_it: &dyn Fn(&NewsItem) -> bool| {
+            self.news.iter().position(|ranked| is_it(&ranked.item))
+        };
+        self.news_selected = selected
+            .and_then(|old| {
+                place(&|new| (&new.connector, &new.id) == (&old.connector, &old.id))
+                    // Another source's copy may be shown now
+                    .or_else(|| place(&|new| same_page(new, &old)))
+            })
+            .unwrap_or(self.news_selected)
+            .min(self.news.len().saturating_sub(1));
+    }
+
+    fn connectors(&self) -> impl Iterator<Item = &ConnectorConfig> {
+        self.config.active_connectors().into_iter().flatten()
+    }
+
+    fn connector_names(&self) -> impl Iterator<Item = &str> {
+        self.connectors().map(ConnectorConfig::name)
+    }
+
+    /// Switch between the orders the news can be shown in
+    pub fn next_view(&mut self) {
+        self.view = match self.view {
+            View::ForYou => View::Rising,
+            View::Rising => View::Latest,
+            View::Latest if self.config.github.is_set() => View::Projects,
+            View::Latest | View::Projects => View::ForYou,
+        };
+        self.show_from_top();
+    }
+
+    /// Show only the first connector, then the next, and after the last all of them
+    pub fn next_connector(&mut self) {
+        let names: Vec<&str> = self.connector_names().collect();
+        let current = self.connector.as_deref();
+        let next = match names.iter().position(|name| Some(*name) == current) {
+            None => names.first(),
+            Some(position) => names.get(position + 1),
+        };
+        self.connector = next.map(|name| name.to_string());
+        self.show_from_top();
+    }
+
+    /// How much popularity counts against interests, from 0 to 1
+    pub fn virality(&self) -> f64 {
+        self.profile.virality()
+    }
+
+    /// Shift the balance between interests and popularity until the app closes
+    pub fn shift_virality(&mut self, by: f64) {
+        self.profile.set_virality(self.profile.virality() + by);
+        // Rising and Latest do not use the balance, so show a view that does
+        if self.view != View::Projects {
+            self.view = View::ForYou;
+        }
+        self.show_from_top();
+    }
+
+    fn show_from_top(&mut self) {
+        self.news_selected = 0;
+        self.order_news();
+    }
+
+    pub fn news_next(&mut self) {
+        self.news_selected = (self.news_selected + 1) % self.news.len().max(1);
     }
 
     pub fn news_prev(&mut self) {
-        if !self.news.is_empty() {
-            self.news_selected = self
-                .news_selected
-                .checked_sub(1)
-                .unwrap_or(self.news.len() - 1);
-        }
+        let len = self.news.len().max(1);
+        self.news_selected = (self.news_selected + len - 1) % len;
     }
 
-    /// Navigate stock browser
     pub fn stock_browser_next(&mut self) {
-        let filtered_len = self.stock_browser.filtered_stocks().len();
-        if filtered_len > 0 {
-            self.stock_browser.selected = (self.stock_browser.selected + 1) % filtered_len;
-        }
+        let len = self.stock_browser.filtered_stocks().len().max(1);
+        self.stock_browser.selected = (self.stock_browser.selected + 1) % len;
     }
 
     pub fn stock_browser_prev(&mut self) {
-        let filtered_len = self.stock_browser.filtered_stocks().len();
-        if filtered_len > 0 {
-            self.stock_browser.selected = self
-                .stock_browser
-                .selected
-                .checked_sub(1)
-                .unwrap_or(filtered_len - 1);
-        }
+        let len = self.stock_browser.filtered_stocks().len().max(1);
+        self.stock_browser.selected = (self.stock_browser.selected + len - 1) % len;
     }
 
     /// Type a character into the stock browser filter
@@ -485,7 +618,6 @@ impl App {
         self.stock_browser.selected = 0;
     }
 
-    /// Toggle selected stock in browser
     pub fn stock_browser_toggle(&mut self) {
         let StockBrowserState {
             available,
@@ -499,7 +631,6 @@ impl App {
         }
     }
 
-    /// Switch active panel
     pub fn next_panel(&mut self) {
         self.active_panel = match self.active_panel {
             Panel::News => Panel::Stocks,
@@ -536,57 +667,77 @@ impl App {
 
     /// Show the news for a date: the latest headlines for today, stored ones for the past
     fn show_date(&mut self, date: NaiveDate) {
-        self.news_selected = 0;
         self.errors.past_news = None;
-        if date >= (self.today)() {
-            self.selected_date = None;
-            self.news = self.latest_news.clone();
-            return;
-        }
+        self.past_news.clear();
+        self.selected_date = (date < (self.today)()).then_some(date);
+        self.load_past_news();
+        self.show_from_top();
+    }
 
-        self.selected_date = Some(date);
+    /// Read the stories of the selected day, if it is a past one
+    fn load_past_news(&mut self) {
+        let Some(date) = self.selected_date else {
+            return;
+        };
         let stored = self.db().get_news_between(
             start_of_day(date, &Local),
             start_of_day(date + Days::new(1), &Local),
             MAX_PAST_NEWS_ITEMS,
         );
         match stored {
-            Ok(news) => self.news = news,
+            Ok(news) => {
+                self.past_news = news;
+                self.errors.past_news = None;
+            }
             Err(e) => {
-                self.news = Vec::new();
                 self.errors.past_news = Some(logged(format!("News not loaded: {}", e)));
             }
         }
     }
 
-    /// Add stocks mentioned in the latest headlines to the watchlist, except those the
-    /// user removed. Returns the added symbols.
+    /// Add stocks mentioned in the latest news headlines to the watchlist, except those the
+    /// user removed. Returns the added symbols. Other connectors do not count: "Apple" on a
+    /// technology site is rarely about its shares.
     fn auto_populate_watchlist(&mut self) -> Vec<String> {
-        let mut added = Vec::new();
         // Without the stored list there is no telling what the user has removed
         if !self.watchlist_loaded {
-            return added;
+            return Vec::new();
         }
-        let mentioned: Vec<String> = self
+        let general_news: Vec<&str> = self
+            .connectors()
+            .filter(|c| c.kind == NEWSAPI)
+            .map(|c| c.name())
+            .collect();
+        let mentioned = self
             .latest_news
             .iter()
-            .flat_map(|news| extract_symbols(&news.headline))
-            .collect();
+            .filter(|news| general_news.contains(&news.connector.as_str()))
+            .flat_map(|news| extract_symbols(&news.headline));
+        let mut added: Vec<String> = Vec::new();
         for symbol in mentioned {
-            if self.watchlist.contains(&symbol) || self.dismissed.contains(&symbol) {
-                continue;
+            let known = [&self.watchlist, &self.dismissed, &added];
+            if !known.iter().any(|symbols| symbols.contains(&symbol)) {
+                added.push(symbol);
             }
-            let saved = self.db().add_to_watchlist(&symbol);
-            if let Err(e) = saved {
-                self.errors.watchlist =
-                    Some(logged(format!("{} not added to watchlist: {}", symbol, e)));
-                break;
-            }
-            self.errors.watchlist = None;
+        }
+        if added.is_empty() {
+            return added;
+        }
+
+        // All of it, because saving the defaults at startup can have failed
+        let watchlist = [self.watchlist.as_slice(), &added].concat();
+        let saved = self.db().extend_watchlist(&watchlist);
+        if let Err(e) = saved {
+            let symbols = added.join(", ");
+            let error = format!("{symbols} not added to watchlist: {e}");
+            self.errors.watchlist = Some(logged(error));
+            return Vec::new();
+        }
+        self.errors.watchlist = None;
+        self.watchlist = watchlist;
+        for symbol in &added {
             // An open browser would otherwise remove the symbol again on save
-            self.stock_browser.select(&symbol);
-            self.watchlist.push(symbol.clone());
-            added.push(symbol);
+            self.stock_browser.select(symbol);
         }
         added
     }
@@ -613,9 +764,13 @@ fn or_report<T: Default, E: std::fmt::Display>(
 /// The moment a date begins in a time zone
 fn start_of_day(date: NaiveDate, zone: &impl TimeZone) -> DateTime<Utc> {
     let midnight = date.and_time(NaiveTime::MIN);
-    // Where a clock change skips midnight, UTC midnight is close enough
-    zone.from_local_datetime(&midnight)
-        .earliest()
+    // Where a clock change skips midnight, the day begins an hour later
+    [0, 1]
+        .into_iter()
+        .find_map(|hour| {
+            let start = midnight + chrono::Duration::hours(hour);
+            zone.from_local_datetime(&start).earliest()
+        })
         .map_or_else(|| midnight.and_utc(), |start| start.to_utc())
 }
 
@@ -694,24 +849,45 @@ impl StockBrowserState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use data::models::{Project, Story};
     use data::test_helpers::{
-        create_test_news_item, create_test_stock_data, create_test_weather_data,
+        create_test_news_item, create_test_stock_data, create_test_story, create_test_weather_data,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    fn app_with_db(db: Database) -> App {
-        App::new(Config::default(), db)
+    /// Without an API key a connector of this type is never built, so fetches started
+    /// here make no network requests
+    fn test_config() -> Config {
+        Config {
+            connectors: vec![ConnectorConfig::new(NEWSAPI)],
+            ..Config::default()
+        }
     }
 
-    /// The default config has no API keys, so fetches started here build no
-    /// clients and make no network requests.
+    fn app_with_db(db: Database) -> App {
+        App::new(test_config(), db)
+    }
+
     fn make_test_app() -> App {
         app_with_db(Database::in_memory().unwrap())
     }
 
     fn news(headlines: &[&str]) -> Vec<NewsItem> {
         headlines.iter().map(|h| create_test_news_item(h)).collect()
+    }
+
+    fn newsapi(items: Vec<NewsItem>) -> FetchUpdate {
+        FetchUpdate::NewsUpdated(NEWSAPI.to_string(), items)
+    }
+
+    fn failed(connector: &str, message: &str) -> FetchUpdate {
+        let source = FetchSource::Connector(connector.to_string());
+        FetchUpdate::Error(source, message.to_string())
+    }
+
+    fn shown(app: &App) -> Vec<&str> {
+        app.news.iter().map(|r| r.item.headline.as_str()).collect()
     }
 
     /// Deliver updates the way a background fetch would
@@ -731,12 +907,12 @@ mod tests {
         let db = Database::in_memory().unwrap();
         db.store_news(&news(&["Cached"])).unwrap();
         db.add_to_watchlist("AAPL").unwrap();
-        db.upsert_stock(&create_test_stock_data("AAPL")).unwrap();
+        db.upsert_stocks(&[create_test_stock_data("AAPL")]).unwrap();
 
         let app = app_with_db(db);
 
         assert!(app.is_running());
-        assert_eq!(app.news[0].headline, "Cached");
+        assert_eq!(app.news[0].item.headline, "Cached");
         assert_eq!(app.watchlist, ["AAPL"]);
         assert_eq!(app.stocks[0].symbol, "AAPL");
     }
@@ -752,7 +928,7 @@ mod tests {
             let app = App::new(config, Database::in_memory().unwrap());
 
             assert_eq!(app.watchlist, expected);
-            assert_eq!(app.db.lock().unwrap().get_watchlist().unwrap(), expected);
+            assert_eq!(app.db().get_watchlist().unwrap(), expected);
         }
     }
 
@@ -808,7 +984,10 @@ mod tests {
     #[tokio::test]
     async fn story_weather_is_looked_up_only_while_expanded_and_only_once() {
         let mut app = make_test_app();
-        app.news = vec![story("a", "Boston, MA"), create_test_news_item("b")];
+        app.news = vec![
+            story("a", "Boston, MA").into(),
+            create_test_news_item("b").into(),
+        ];
         app.process_fetch_updates();
         assert!(app.story_lookup.is_none(), "collapsed");
 
@@ -839,7 +1018,7 @@ mod tests {
         let mut app = make_test_app();
         app.weather_expanded = true;
         app.news = ["Boston, MA", "Miami, FL", "Tampa, FL"]
-            .map(|location| story(location, location))
+            .map(|location| story(location, location).into())
             .into();
         app.process_fetch_updates();
         app.news_next();
@@ -898,50 +1077,55 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let yesterday = NewsItem {
             published_at: start_of_day(fixed_today(), &Local) - chrono::Duration::hours(1),
-            url: None,
+            id: "yesterday".to_string(),
             ..create_test_news_item("Yesterday")
         };
         db.store_news(&[yesterday]).unwrap();
         db.store_news(&news(&["Today"])).unwrap();
         let mut app = app_with_db(db);
         app.today = fixed_today;
-        assert_eq!(app.news[0].headline, "Today");
+        assert_eq!(app.news[0].item.headline, "Today");
 
         app.date_prev();
         assert_eq!(app.news.len(), 1);
-        assert_eq!(app.news[0].headline, "Yesterday");
+        assert_eq!(app.news[0].item.headline, "Yesterday");
         assert!(!app.fetching);
 
         // A refresh that finishes meanwhile does not replace the day on screen
-        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["Fresh"]))]);
-        assert_eq!(app.news[0].headline, "Yesterday");
+        deliver(&mut app, vec![newsapi(news(&["Fresh"]))]);
+        assert_eq!(app.news[0].item.headline, "Yesterday");
         app.date_today();
-        assert_eq!(app.news[0].headline, "Fresh");
+        assert_eq!(app.news[0].item.headline, "Fresh");
 
         app.date_prev();
         app.date_prev();
         assert!(app.news.is_empty());
+
+        // Unless the refresh brought stories of that day
+        let late = NewsItem {
+            published_at: start_of_day(fixed_today(), &Local) - chrono::Duration::hours(30),
+            ..post(NEWSAPI, "Late", 0, 1)
+        };
+        app.db().store_news(std::slice::from_ref(&late)).unwrap();
+        deliver(&mut app, vec![newsapi(vec![late])]);
+        assert_eq!(shown(&app), ["Late"]);
     }
 
     #[test]
     fn a_day_that_fails_to_load_keeps_its_own_error() {
         let mut app = make_test_app();
-        let execute = |app: &App, sql: &str| app.db.lock().unwrap().execute_batch(sql).unwrap();
+        let execute = |app: &App, sql: &str| app.db().execute_batch(sql).unwrap();
         execute(&app, "ALTER TABLE news RENAME TO hidden");
         app.date_prev();
-        assert!(app
-            .errors
-            .news_panel()
-            .unwrap()
-            .starts_with("News not loaded"));
+        assert!(app.errors.news_panel()[0].starts_with("News not loaded"));
 
         // Fresh headlines say nothing about the day on screen
-        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["Fresh"]))]);
-        assert!(app.errors.news_panel().is_some());
+        deliver(&mut app, vec![newsapi(news(&["Fresh"]))]);
+        assert!(!app.errors.news_panel().is_empty());
 
         execute(&app, "ALTER TABLE hidden RENAME TO news");
         app.date_prev();
-        assert_eq!(app.errors.news_panel(), None);
+        assert!(app.errors.news_panel().is_empty());
     }
 
     #[test]
@@ -965,7 +1149,10 @@ mod tests {
     #[test]
     fn news_navigation_wraps() {
         let mut app = make_test_app();
-        app.news = news(&["a", "b", "c"]);
+        app.news = news(&["a", "b", "c"])
+            .into_iter()
+            .map(Ranked::from)
+            .collect();
 
         app.news_prev();
         assert_eq!(app.news_selected, 2);
@@ -981,14 +1168,364 @@ mod tests {
         assert_eq!(app.news_selected, 0);
     }
 
+    /// An app with two connectors that cannot be built, so nothing is fetched
+    fn two_site_app(db: Database) -> App {
+        let config = "[[connectors]]\ntype = 'x'\nname = 'one'\n\
+                      [[connectors]]\ntype = 'x'\nname = 'two'\n\
+                      [[connectors]]\ntype = 'x'\nname = 'off'\nenabled = false\n\
+                      [interests.topics]\nrust = 2";
+        App::new(toml::from_str(config).unwrap(), db)
+    }
+
+    fn post(connector: &str, headline: &str, minutes_old: i64, score: u32) -> NewsItem {
+        let story = Story {
+            published_at: Some(Utc::now() - chrono::Duration::minutes(minutes_old)),
+            score: Some(score),
+            ..create_test_story(headline)
+        };
+        NewsItem::new(story, connector, Utc::now())
+    }
+
+    fn posts(connector: &str, items: Vec<NewsItem>) -> FetchUpdate {
+        FetchUpdate::NewsUpdated(connector.to_string(), items)
+    }
+
+    #[test]
+    fn connectors_are_updated_one_by_one_and_ordered_together() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        app.next_view();
+        app.next_view();
+        assert_eq!(app.view, View::Latest);
+
+        deliver(
+            &mut app,
+            vec![
+                posts(
+                    "one",
+                    vec![post("one", "Old", 90, 1), post("one", "New", 10, 1)],
+                ),
+                posts("two", vec![post("two", "Middle", 50, 1)]),
+                failed("one", "HTTP 500"),
+                failed("two", "HTTP 404"),
+            ],
+        );
+        assert_eq!(shown(&app), ["New", "Middle", "Old"]);
+        let errors = app.errors.news_panel();
+        assert_eq!(errors, ["one: HTTP 500", "two: HTTP 404"]);
+
+        deliver(
+            &mut app,
+            vec![posts("one", vec![post("one", "Newest", 1, 1)])],
+        );
+        assert_eq!(shown(&app), ["Newest", "Middle"]);
+        assert_eq!(app.errors.news_panel(), ["two: HTTP 404"]);
+    }
+
+    #[test]
+    fn the_selection_follows_its_story_but_stays_at_the_top() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        app.view = View::Latest;
+        let first = || vec![post("one", "Newer", 20, 1), post("one", "Older", 40, 1)];
+        deliver(&mut app, vec![posts("one", first())]);
+        app.news_next();
+        deliver(
+            &mut app,
+            vec![posts("two", vec![post("two", "Newest", 5, 1)])],
+        );
+        assert_eq!(shown(&app), ["Newest", "Newer", "Older"]);
+        assert_eq!(app.news_selected, 2);
+
+        app.news_next();
+        assert_eq!(app.news_selected, 0);
+        deliver(
+            &mut app,
+            vec![posts("two", vec![post("two", "Later", 1, 1)])],
+        );
+        assert_eq!(app.news_selected, 0);
+    }
+
+    #[test]
+    fn the_selection_follows_its_story_to_a_more_popular_copy() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        let mut story = post("one", "Shared", 9, 1);
+        story.url = Some("https://example.com/shared".to_string());
+        let mut others = vec![post("one", "First", 1, 1), post("one", "Second", 2, 1)];
+        others.push(story.clone());
+        deliver(&mut app, vec![posts("one", others)]);
+        app.view = View::Latest;
+        app.show_from_top();
+        app.news_prev();
+        assert_eq!(shown(&app)[app.news_selected], "Shared");
+
+        let mut stories: Vec<_> = (0..5)
+            .map(|n| post("two", &format!("Usual {n}"), 5, 10))
+            .collect();
+        stories.push(NewsItem {
+            url: Some("https://www.example.com/shared?utm_source=two".to_string()),
+            ..post("two", "Shared too", 0, 100)
+        });
+        deliver(&mut app, vec![posts("two", stories)]);
+        assert_eq!(shown(&app)[app.news_selected], "Shared too");
+    }
+
+    #[test]
+    fn sources_of_the_same_name_do_not_stop_the_filter() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        app.config.connectors = ["a", "a", "b", "a"].map(ConnectorConfig::new).into();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            app.next_connector();
+            seen.push(app.connector.clone());
+        }
+        let name = |name: &str| Some(name.to_string());
+        assert_eq!(seen, [name("a"), name("b"), None, name("a")]);
+    }
+
+    #[test]
+    fn a_day_whose_midnight_is_skipped_starts_an_hour_later() {
+        let date = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let start = start_of_day(date, &SkipsMidnight);
+        assert_eq!(start.to_rfc3339(), "2026-09-06T04:00:00+00:00");
+        let start = start_of_day(date + Days::new(1), &SkipsMidnight);
+        assert_eq!(start.to_rfc3339(), "2026-09-07T03:00:00+00:00");
+    }
+
+    /// Like Santiago, where clocks go from 24:00 to 01:00 on 6 September 2026
+    #[derive(Clone)]
+    struct SkipsMidnight;
+
+    impl TimeZone for SkipsMidnight {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(_: &Self::Offset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_date(
+            &self,
+            date: &NaiveDate,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            self.offset_from_local_datetime(&date.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            let change = NaiveDate::from_ymd_opt(2026, 9, 6)
+                .unwrap()
+                .and_time(NaiveTime::MIN);
+            let summer = change + chrono::Duration::hours(1);
+            let hours = match local {
+                local if *local < change => -4,
+                local if *local < summer => return chrono::MappedLocalTime::None,
+                _ => -3,
+            };
+            chrono::MappedLocalTime::Single(chrono::FixedOffset::east_opt(hours * 3600).unwrap())
+        }
+
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> Self::Offset {
+            unreachable!()
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
+            let change = NaiveDate::from_ymd_opt(2026, 9, 6)
+                .unwrap()
+                .and_hms_opt(4, 0, 0)
+                .unwrap();
+            chrono::FixedOffset::east_opt(if *utc < change { -4 } else { -3 } * 3600).unwrap()
+        }
+    }
+
+    #[test]
+    fn view_filter_and_balance_change_what_is_shown() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        let usual = |n: i64| post("one", &format!("Topic{n} number{n}"), 60, 10);
+        let mut items: Vec<_> = (0..4).map(usual).collect();
+        items.push(post("one", "Learning Rust", 60, 2));
+        items.push(post("one", "Everyone reads this", 60, 200));
+        deliver(
+            &mut app,
+            vec![
+                posts("one", items),
+                posts("two", vec![post("two", "Elsewhere", 600, 1)]),
+            ],
+        );
+
+        app.shift_virality(-1.0);
+        assert_eq!(app.virality(), 0.0);
+        assert_eq!(shown(&app)[0], "Learning Rust");
+        app.news_next();
+        app.next_view();
+        assert_eq!((app.view, app.news_selected), (View::Rising, 0));
+        assert_eq!(shown(&app)[0], "Everyone reads this");
+        app.shift_virality(2.0);
+        assert_eq!((app.view, app.virality()), (View::ForYou, 1.0));
+        assert_eq!(shown(&app)[0], "Everyone reads this");
+
+        app.next_connector();
+        assert_eq!(app.connector.as_deref(), Some("one"));
+        app.next_connector();
+        assert_eq!(shown(&app), ["Elsewhere"]);
+        app.next_connector();
+        assert_eq!((&app.connector, app.news.len()), (&None, 7));
+    }
+
+    #[test]
+    fn the_projects_view_follows_the_projects_on_github() {
+        let project = |word: &str| Project {
+            name: "app".to_string(),
+            words: vec![word.to_string()],
+        };
+        let db = Database::in_memory().unwrap();
+        db.store_news(&[
+            post("one", "Rust news", 5, 1),
+            post("one", "Zig news", 9, 1),
+        ])
+        .unwrap();
+        db.set_projects("ana", &[project("rust")]).unwrap();
+        let config = "github.user = 'ana'\n[[connectors]]\ntype = 'x'\nname = 'one'";
+        let mut app = App::new(toml::from_str(config).unwrap(), db);
+
+        // What was saved is used until GitHub answers, and if it does not
+        for _ in 0..3 {
+            app.next_view();
+        }
+        assert_eq!((app.view, shown(&app)), (View::Projects, vec!["Rust news"]));
+        let failure = FetchUpdate::Error(FetchSource::Projects, "HTTP 500".to_string());
+        deliver(&mut app, vec![failure]);
+        assert_eq!(shown(&app), ["Rust news"]);
+        assert_eq!(app.errors.news_panel(), ["GitHub: HTTP 500"]);
+
+        let update = FetchUpdate::ProjectsUpdated(vec![project("zig")]);
+        deliver(&mut app, vec![update]);
+        assert_eq!(shown(&app), ["Zig news"]);
+        assert!(app.errors.news_panel().is_empty());
+
+        app.shift_virality(0.1);
+        assert_eq!(app.view, View::Projects);
+        app.next_view();
+        assert_eq!(app.view, View::ForYou);
+    }
+
+    #[test]
+    fn without_projects_there_is_no_view_for_them() {
+        let mut app = make_test_app();
+        for expected in [View::Rising, View::Latest, View::ForYou] {
+            app.next_view();
+            assert_eq!(app.view, expected);
+        }
+    }
+
+    #[test]
+    fn saved_stories_of_a_removed_connector_are_not_shown() {
+        let db = Database::in_memory().unwrap();
+        for connector in ["one", "off", "gone"] {
+            db.store_news(&[post(connector, connector, 5, 1)]).unwrap();
+        }
+        assert_eq!(shown(&two_site_app(db)), ["one"]);
+    }
+
+    #[test]
+    fn past_days_are_ordered_by_interest_too() {
+        let db = Database::in_memory().unwrap();
+        let day = start_of_day(fixed_today(), &Local) - chrono::Duration::hours(6);
+        for (headline, hours) in [("Learning Rust", 0), ("Something else", 1)] {
+            let mut item = post("one", headline, 0, 1);
+            item.published_at = day + chrono::Duration::hours(hours);
+            item.fetched_at = item.published_at;
+            db.store_news(&[item]).unwrap();
+        }
+        let mut app = two_site_app(db);
+        app.today = fixed_today;
+        app.date_prev();
+        assert_eq!(shown(&app), ["Learning Rust", "Something else"]);
+        app.view = View::Rising;
+        app.next_view();
+        assert_eq!(shown(&app), ["Something else", "Learning Rust"]);
+    }
+
+    #[test]
+    fn a_past_day_marks_what_was_rising_when_it_ended() {
+        let db = Database::in_memory().unwrap();
+        let end = start_of_day(fixed_today(), &Local);
+        let usual = (0..5).map(|n| (format!("Topic{n} number{n}"), 10));
+        for (headline, score) in usual.chain([("Fast".to_string(), 200)]) {
+            let mut item = post("one", &headline, 0, score);
+            item.published_at = end - chrono::Duration::hours(4);
+            item.fetched_at = end;
+            db.store_news(&[item]).unwrap();
+        }
+        let mut app = two_site_app(db);
+        app.today = fixed_today;
+        app.date_prev();
+        let rising: Vec<_> = app.news.iter().filter(|story| story.rising).collect();
+        assert_eq!(rising.len(), 1);
+        assert_eq!(rising[0].item.headline, "Fast");
+    }
+
+    #[test]
+    fn an_empty_list_says_why() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        assert_eq!(app.why_no_news(), "No news. Press 'r' to refresh.");
+        app.next_connector();
+        assert_eq!(app.why_no_news(), "No news from one. Press 'r' to refresh.");
+
+        app.config.interests.mute = vec!["election".to_string()];
+        app.profile = Profile::new(&app.config);
+        let story = post("two", "Election today", 5, 1);
+        deliver(&mut app, vec![posts("two", vec![story])]);
+        assert_eq!(app.why_no_news(), "No news from one. Press 'r' to refresh.");
+        app.next_connector();
+        let muted = "All stories from two are hidden by your muted words.";
+        assert!(app.news.is_empty());
+        assert_eq!(app.why_no_news(), muted);
+        app.next_connector();
+        let muted = "All stories are hidden by your muted words.";
+        assert_eq!(app.why_no_news(), muted);
+
+        app.view = View::Projects;
+        let none = "No GitHub projects were found. Press 'r' to look again.";
+        assert_eq!(app.why_no_news(), none);
+        app.profile.set_projects(&[Project {
+            name: "app".to_string(),
+            words: vec!["ratatui".to_string()],
+        }]);
+        assert_eq!(app.why_no_news(), "No stories fit your GitHub projects.");
+
+        app.view = View::Latest;
+        app.date_prev();
+        assert_eq!(app.why_no_news(), "No headlines were saved for this day.");
+        app.config.connectors.clear();
+        assert!(app.why_no_news().starts_with("No sources."));
+    }
+
+    #[test]
+    fn a_newsapi_connector_with_another_name_adds_stocks_too() {
+        let config = "[[connectors]]\ntype = 'newsapi'\nname = 'Headlines'";
+        let db = Database::in_memory().unwrap();
+        let mut app = App::new(toml::from_str(config).unwrap(), db);
+        let story = vec![post("Headlines", "Tesla opens factory", 5, 1)];
+        deliver(&mut app, vec![posts("Headlines", story)]);
+        assert!(app.watchlist.contains(&"TSLA".to_string()));
+    }
+
+    #[test]
+    fn only_general_news_adds_stocks() {
+        let mut app = two_site_app(Database::in_memory().unwrap());
+        let story = vec![post("one", "Tesla opens factory", 5, 1)];
+        deliver(&mut app, vec![posts("one", story)]);
+        assert!(!app.watchlist.contains(&"TSLA".to_string()));
+    }
+
     #[test]
     fn news_update_clamps_selection() {
         let mut app = make_test_app();
         app.news_selected = 9;
-        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["a", "b"]))]);
+        deliver(&mut app, vec![newsapi(news(&["a", "b"]))]);
         assert_eq!(app.news_selected, 1);
 
-        deliver(&mut app, vec![FetchUpdate::NewsUpdated(Vec::new())]);
+        deliver(&mut app, vec![newsapi(Vec::new())]);
         assert_eq!(app.news_selected, 0);
     }
 
@@ -1030,13 +1567,13 @@ mod tests {
         deliver(
             &mut app,
             vec![
-                FetchUpdate::Error(FetchSource::News, "n".to_string()),
+                failed(NEWSAPI, "n"),
                 FetchUpdate::Error(FetchSource::Weather, "w".to_string()),
                 FetchUpdate::Error(FetchSource::Stocks, "s".to_string()),
                 FetchUpdate::Complete,
             ],
         );
-        assert_eq!(app.errors.news.as_deref(), Some("n"));
+        assert_eq!(app.errors.news_panel(), ["newsapi: n"]);
         assert_eq!(app.errors.weather.as_deref(), Some("w"));
         assert_eq!(app.errors.stocks.as_deref(), Some("s"));
         assert!(!app.fetching);
@@ -1064,19 +1601,13 @@ mod tests {
         assert_eq!(requests.take(), [all]);
 
         let headlines = news(&["Tesla opens factory", "Nvidia rallies"]);
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(headlines), FetchUpdate::Complete],
-        );
+        deliver(&mut app, vec![newsapi(headlines), FetchUpdate::Complete]);
         let added = FetchRequest::Stocks(symbols(&["TSLA", "NVDA"]));
         assert_eq!(requests.take(), [added]);
 
         // Neither is new the next time
         let headlines = news(&["Tesla opens factory"]);
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(headlines), FetchUpdate::Complete],
-        );
+        deliver(&mut app, vec![newsapi(headlines), FetchUpdate::Complete]);
         assert!(requests.take().is_empty());
     }
 
@@ -1089,7 +1620,7 @@ mod tests {
         app.fetch_handle = Some(tokio::spawn(std::future::pending()));
 
         // News lands first and mentions a company outside the watchlist
-        let _ = tx.try_send(FetchUpdate::NewsUpdated(news(&["Tesla opens factory"])));
+        let _ = tx.try_send(newsapi(news(&["Tesla opens factory"])));
         app.process_fetch_updates();
         assert!(app.watchlist.contains(&"TSLA".to_string()));
 
@@ -1116,7 +1647,7 @@ mod tests {
 
         // It asked for stocks only: without keys, a full fetch would report every panel
         assert!(app.errors.stocks.is_some());
-        assert!(app.errors.news.is_none() && app.errors.weather.is_none());
+        assert!(app.errors.news_panel().is_empty() && app.errors.weather.is_none());
     }
 
     #[test]
@@ -1131,13 +1662,21 @@ mod tests {
         );
         assert_eq!(app.stocks[0].symbol, "TSLA");
         assert_eq!(app.errors.stocks.as_deref(), Some("HTTP 500"));
+
+        let added =
+            |message: &str| FetchUpdate::Error(FetchSource::AddedStocks, message.to_string());
+        deliver(&mut app, vec![added("No quote for X")]);
+        assert_eq!(app.errors.stocks.as_deref(), Some("HTTP 500"));
+        app.errors.stocks = None;
+        deliver(&mut app, vec![added("No quote for X")]);
+        assert_eq!(app.errors.stocks.as_deref(), Some("No quote for X"));
     }
 
     #[test]
     fn a_fetch_that_dies_stops_the_refresh_indicator() {
         let mut app = make_test_app();
         app.fetching = true;
-        deliver(&mut app, vec![FetchUpdate::NewsUpdated(news(&["a"]))]);
+        deliver(&mut app, vec![newsapi(news(&["a"]))]);
         assert_eq!(app.news.len(), 1);
 
         // The sender is gone by the next tick
@@ -1146,23 +1685,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_does_not_restart_a_running_fetch() {
-        let mut app = make_test_app();
-        app.fetching = true;
-        app.refresh();
-        assert!(app.fetch_handle.is_none());
-
-        app.fetching = false;
-        app.refresh();
-        assert!(app.fetching && app.fetch_handle.is_some());
-    }
-
-    #[tokio::test]
     async fn errors_stay_visible_until_their_panel_updates() {
         let mut app = make_test_app();
         let error = || Some("failed".to_string());
         app.errors = PanelErrors {
             news: error(),
+            connectors: [(NEWSAPI.to_string(), "failed".to_string())].into(),
+            projects: error(),
             weather: error(),
             stocks: error(),
             watchlist: error(),
@@ -1171,8 +1700,10 @@ mod tests {
         app.start_fetch();
         assert!(app.errors.stocks.is_some());
 
-        deliver(&mut app, vec![FetchUpdate::NewsUpdated(Vec::new())]);
-        assert!(app.errors.news.is_none() && app.errors.weather.is_some());
+        deliver(&mut app, vec![newsapi(Vec::new())]);
+        assert_eq!(app.errors.news_panel(), ["GitHub: failed"]);
+        deliver(&mut app, vec![FetchUpdate::ProjectsUpdated(Vec::new())]);
+        assert!(app.errors.news_panel().is_empty() && app.errors.weather.is_some());
         let weather = create_test_weather_data("Boston");
         deliver(&mut app, vec![FetchUpdate::WeatherUpdated(weather)]);
         assert!(app.errors.weather.is_none() && app.errors.stocks.is_some());
@@ -1220,10 +1751,7 @@ mod tests {
         assert!(error.starts_with("Watchlist not loaded"), "{error}");
 
         // Neither headlines nor the browser may change a list that was not read
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(news(&["Netflix rallies"]))],
-        );
+        deliver(&mut app, vec![newsapi(news(&["Netflix rallies"]))]);
         assert!(!app.watchlist.contains(&"NFLX".to_string()));
         app.open_stock_browser();
         app.save_stock_browser();
@@ -1231,7 +1759,7 @@ mod tests {
         let error = app.stock_browser.error.as_deref().unwrap();
         assert!(error.contains("could not be read"), "{error}");
 
-        let db = app.db.lock().unwrap();
+        let db = app.db();
         db.execute_batch("UPDATE watchlist SET symbol = 'TSLA' WHERE symbol = x'FF'")
             .unwrap();
         assert_eq!(db.get_watchlist().unwrap(), ["NFLX", "TSLA"]);
@@ -1244,24 +1772,35 @@ mod tests {
             .unwrap();
         let app = app_with_db(db);
         assert!(app.errors.watchlist.is_some());
-        assert!(app.db.lock().unwrap().get_watchlist().unwrap().is_empty());
+        assert!(app.db().get_watchlist().unwrap().is_empty());
     }
 
     #[test]
     fn a_headline_stock_that_cannot_be_saved_is_reported() {
         let mut app = make_test_app();
-        app.db
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TABLE watchlist")
-            .unwrap();
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(news(&["Tesla rallies"]))],
-        );
+        app.db().execute_batch("DROP TABLE watchlist").unwrap();
+        deliver(&mut app, vec![newsapi(news(&["Tesla rallies"]))]);
         let error = app.errors.stocks_panel().unwrap();
         assert!(error.starts_with("TSLA not added"), "{error}");
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
+    }
+
+    #[test]
+    fn defaults_that_were_not_saved_are_saved_with_the_next_stock() {
+        let db = Database::in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON watchlist
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+        let mut app = app_with_db(db);
+        assert!(app.errors.watchlist.is_some());
+        app.db().execute_batch("DROP TRIGGER full").unwrap();
+
+        deliver(&mut app, vec![newsapi(news(&["Tesla rallies"]))]);
+        assert_eq!(app.errors.watchlist, None);
+        let stored = app.db().get_watchlist().unwrap();
+        assert_eq!(stored, ["SPY", "QQQ", "DIA", "TSLA"]);
     }
 
     #[test]
@@ -1272,20 +1811,13 @@ mod tests {
             db.set_watchlist(&symbols).unwrap();
         }
         let mut app = app_with_db(db);
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(news(&["Tesla opens factory"]))],
-        );
+        deliver(&mut app, vec![newsapi(news(&["Tesla opens factory"]))]);
         assert_eq!(app.watchlist, ["SPY"]);
 
         app.open_stock_browser();
-        let listed = |symbol| {
-            app.stock_browser
-                .available
-                .iter()
-                .any(|s| s.symbol == symbol)
-        };
-        assert!(listed("NFLX"));
+        let mut available = app.stock_browser.available.iter();
+        let nflx = available.find(|s| s.symbol == "NFLX");
+        assert!(!nflx.unwrap().in_watchlist);
     }
 
     #[tokio::test]
@@ -1311,9 +1843,7 @@ mod tests {
     #[test]
     fn a_failed_save_keeps_the_stock_browser_open_and_the_watchlist_unchanged() {
         let mut app = make_test_app();
-        app.db
-            .lock()
-            .unwrap()
+        app.db()
             .execute_batch(
                 "CREATE TRIGGER full BEFORE INSERT ON watchlist
                  BEGIN SELECT RAISE(ABORT, 'disk full'); END",
@@ -1327,10 +1857,7 @@ mod tests {
         let error = app.stock_browser.error.as_deref().unwrap();
         assert!(error.contains("disk full"), "{error}");
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
-        assert_eq!(
-            app.db.lock().unwrap().get_watchlist().unwrap(),
-            app.watchlist
-        );
+        assert_eq!(app.db().get_watchlist().unwrap(), app.watchlist);
         assert!(!app.fetching);
     }
 
@@ -1346,7 +1873,7 @@ mod tests {
 
         let handle = app.fetch_handle.take().unwrap();
         handle.await.unwrap();
-        let db = std::mem::replace(&mut *app.db.lock().unwrap(), Database::in_memory().unwrap());
+        let db = std::mem::replace(&mut *app.db(), Database::in_memory().unwrap());
         assert!(app_with_db(db).watchlist.is_empty());
     }
 
@@ -1364,13 +1891,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_symbols_can_be_picked_again() {
-        let browser = StockBrowserState::new(&["SPY".to_string()], &["NFLX".to_string()]);
-        let nflx = browser.available.iter().find(|s| s.symbol == "NFLX");
-        assert!(!nflx.unwrap().in_watchlist);
-    }
-
-    #[test]
     fn mentioned_companies_join_the_watchlist_once() {
         let mut app = make_test_app();
         app.latest_news = news(&[
@@ -1381,10 +1901,7 @@ mod tests {
 
         assert_eq!(app.auto_populate_watchlist(), ["TSLA"]);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "TSLA"]);
-        assert_eq!(
-            app.db.lock().unwrap().get_watchlist().unwrap(),
-            app.watchlist
-        );
+        assert_eq!(app.db().get_watchlist().unwrap(), app.watchlist);
         assert!(app.auto_populate_watchlist().is_empty());
     }
 
@@ -1400,10 +1917,7 @@ mod tests {
 
         assert!(!app.stock_browser_open);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA", "AAPL"]);
-        assert_eq!(
-            app.db.lock().unwrap().get_watchlist().unwrap(),
-            app.watchlist
-        );
+        assert_eq!(app.db().get_watchlist().unwrap(), app.watchlist);
     }
 
     #[test]
@@ -1463,39 +1977,14 @@ mod tests {
     #[tokio::test]
     async fn removed_symbols_are_not_added_back_by_headlines() {
         let mut app = make_test_app();
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(news(&["Tesla opens factory"]))],
-        );
+        deliver(&mut app, vec![newsapi(news(&["Tesla opens factory"]))]);
         assert!(app.watchlist.contains(&"TSLA".to_string()));
 
         app.open_stock_browser();
         app.stock_browser.filter = "tsla".to_string();
         app.stock_browser_toggle();
         app.save_stock_browser();
-        deliver(
-            &mut app,
-            vec![FetchUpdate::NewsUpdated(news(&["Tesla opens factory"]))],
-        );
+        deliver(&mut app, vec![newsapi(news(&["Tesla opens factory"]))]);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
-    }
-
-    // === Simple state ===
-
-    #[test]
-    fn toggles_and_quit() {
-        let mut app = make_test_app();
-        app.toggle_weather();
-        assert!(app.weather_expanded);
-        app.toggle_weather();
-        assert!(!app.weather_expanded);
-
-        app.next_panel();
-        assert_eq!(app.active_panel, Panel::Stocks);
-        app.next_panel();
-        assert_eq!(app.active_panel, Panel::News);
-
-        app.quit();
-        assert!(!app.is_running());
     }
 }

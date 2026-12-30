@@ -3,6 +3,9 @@
 use app::App;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+/// How far one key press shifts the balance between interests and popularity
+const VIRALITY_STEP: f64 = 0.1;
+
 /// Apply a key press to the application
 pub fn handle_key(app: &mut App, key: KeyEvent) {
     // Windows also reports key releases
@@ -10,13 +13,15 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    // Windows reports AltGr, which types characters such as [ on many keyboards, as both
+    let shortcut = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if shortcut == KeyModifiers::CONTROL {
         if key.code == KeyCode::Char('c') {
             app.quit();
         }
     } else if app.help_open {
         // Any key closes help
-        app.close_help();
+        app.toggle_help();
     } else if app.stock_browser_open {
         handle_stock_browser_key(app, key.code);
     } else {
@@ -32,8 +37,8 @@ fn handle_stock_browser_key(app: &mut App, code: KeyCode) {
         KeyCode::Down => app.stock_browser_next(),
         KeyCode::Char(' ') => app.stock_browser_toggle(),
         KeyCode::Backspace => app.stock_browser_backspace(),
-        // Letters always filter, even j and k in vim mode: "JPM" must be typeable
-        KeyCode::Char(c) if c.is_alphanumeric() => app.stock_browser_type(c),
+        // The rest always filters, even j and k in vim mode: "JPM" and "BRK-B" must be typeable
+        KeyCode::Char(c) => app.stock_browser_type(c),
         _ => {}
     }
 }
@@ -56,6 +61,12 @@ fn handle_main_key(app: &mut App, code: KeyCode) {
         KeyCode::Char('l') if vim_mode => app.date_next(),
         KeyCode::Char('d') => app.date_today(),
 
+        // Order of the news
+        KeyCode::Char('m') => app.next_view(),
+        KeyCode::Char('c') => app.next_connector(),
+        KeyCode::Char('[') => app.shift_virality(-VIRALITY_STEP),
+        KeyCode::Char(']') => app.shift_virality(VIRALITY_STEP),
+
         // Headline selection
         KeyCode::Up => app.news_prev(),
         KeyCode::Down => app.news_next(),
@@ -69,12 +80,20 @@ fn handle_main_key(app: &mut App, code: KeyCode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use config::feed::ConnectorConfig;
     use config::settings::Config;
     use data::db::Database;
     use data::test_helpers::create_test_news_item;
+    use ranking::View;
 
+    /// Without an API key this connector is never built, so a refresh started here makes
+    /// no network requests
     fn test_app() -> App {
-        App::new(Config::default(), Database::in_memory().unwrap())
+        let config = Config {
+            connectors: vec![ConnectorConfig::new("newsapi")],
+            ..Config::default()
+        };
+        App::new(config, Database::in_memory().unwrap())
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -94,6 +113,14 @@ mod tests {
             );
             assert!(!app.is_running());
         }
+    }
+
+    #[test]
+    fn characters_typed_with_alt_gr_are_not_shortcuts() {
+        let mut app = test_app();
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char(']'), alt_gr));
+        assert!(app.virality() > 0.55);
     }
 
     #[test]
@@ -134,6 +161,13 @@ mod tests {
             press(&mut app, KeyCode::Char(key));
         }
         assert_eq!(app.stock_browser.filter, "jkq");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for key in "s&p".chars() {
+            press(&mut app, KeyCode::Char(key));
+        }
+        assert_eq!(app.stock_browser.filter, "s&p");
         assert!(app.is_running());
 
         press(&mut app, KeyCode::Esc);
@@ -156,7 +190,9 @@ mod tests {
     fn main_keys_do_what_the_help_says() {
         let mut app = test_app();
         app.config.general.vim_mode = true;
-        app.news = ["a", "b", "c"].map(create_test_news_item).into();
+        app.news = ["a", "b", "c"]
+            .map(|h| create_test_news_item(h).into())
+            .into();
 
         for (code, selected) in [
             (KeyCode::Down, 1),
@@ -180,6 +216,16 @@ mod tests {
             assert_eq!(shown, days_back, "{code:?}");
         }
 
+        let percent = |app: &App| (app.virality() * 100.0).round();
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(percent(&app), 60.0);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(percent(&app), 50.0);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.view, View::Rising);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.connector.as_deref(), Some("newsapi"));
+
         for code in [KeyCode::Tab, KeyCode::BackTab] {
             let before = app.active_panel;
             press(&mut app, code);
@@ -188,6 +234,8 @@ mod tests {
 
         press(&mut app, KeyCode::Char('w'));
         assert!(app.weather_expanded);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(!app.weather_expanded);
         press(&mut app, KeyCode::Char('?'));
         assert!(app.help_open);
         press(&mut app, KeyCode::Char('q'));

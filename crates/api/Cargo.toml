@@ -1,6 +1,6 @@
 [package]
 name = "api"
-description = "External API clients for news, weather, and stocks"
+description = "API clients for weather, stocks and GitHub, and the HTTP code connectors share"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+# Local HTTP servers for the tests of other crates
+test-helpers = []
+
 [dev-dependencies]
 data = { path = "../data", features = ["test-helpers"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }

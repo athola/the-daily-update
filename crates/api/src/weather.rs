@@ -11,7 +11,7 @@ use data::models::{clean_text, WeatherData};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 
-use crate::http::{fetch_json, http_client, HttpError};
+use crate::http::{fetch_json, HttpError};
 
 const WEATHER_API_BASE_URL: &str = "https://api.openweathermap.org/data/2.5";
 const GEOCODING_API_BASE_URL: &str = "https://api.openweathermap.org/geo/1.0";
@@ -174,15 +174,15 @@ fn most_severe(alerts: NwsAlertsResponse) -> Option<Alert> {
 
 impl WeatherClient {
     /// Create a new OpenWeatherMap client with the provided API key
-    pub fn new(api_key: ApiKey) -> Result<Self, HttpError> {
-        Ok(Self {
+    pub fn new(client: Client, api_key: ApiKey) -> Self {
+        Self {
             api_key,
-            client: http_client()?,
+            client,
             weather_url: WEATHER_API_BASE_URL.to_string(),
             geocoding_url: GEOCODING_API_BASE_URL.to_string(),
             alerts_url: NWS_API_BASE.to_string(),
             places: Mutex::default(),
-        })
+        }
     }
 
     /// `place` is either coordinates or a name
@@ -315,11 +315,11 @@ fn to_weather_data(weather: WeatherApiResponse, alerts: AlertCheck) -> WeatherDa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{serve, serve_each, test_client};
+    use crate::test_server::{serve, serve_each, test_client};
     use crate::WeatherProvider;
 
     fn client() -> WeatherClient {
-        WeatherClient::new(ApiKey::parse("KEY").unwrap()).unwrap()
+        WeatherClient::new(test_client(), ApiKey::parse("KEY").unwrap())
     }
 
     #[test]

@@ -9,8 +9,11 @@ advice from a timeout. Elsewhere errors are mostly passed up and shown to the us
 adding context matters more than matching on variants.
 
 ## Decision
-- **api**: Use `thiserror`. All clients return `HttpError` for transport failures and
-  unexpected responses; `NewsApiError` adds the failures only NewsAPI has.
+- **api**: Use `thiserror`. Clients return `HttpError` for transport failures and
+  unexpected responses. `GithubError` wraps it to add a missing user and the request limit.
+- **connectors**: Use `thiserror`. Every connector returns `ConnectorError`, whose messages
+  never show addresses, headers or `env` values. What a program writes to its error output is
+  shown, and is the program's responsibility (ADR-008).
 - **data, config, daily-update**: Use `anyhow::Result` for ergonomic error propagation
   with `.context()`.
 - **fetch, app**: Turn failures into per-panel messages (`FetchUpdate::Error`,
@@ -29,7 +32,3 @@ adding context matters more than matching on variants.
 - Two error libraries in the dependency tree; contributors must know which to use where
 - Crossing the boundary (thiserror -> anyhow) is automatic, but the reverse requires
   downcasting
-
-### Neutral
-- This split aligns with the Rust ecosystem convention for library-vs-application error
-  handling

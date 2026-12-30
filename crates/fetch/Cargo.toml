@@ -10,8 +10,14 @@ rust-version.workspace = true
 log = { workspace = true }
 data = { workspace = true }
 api = { workspace = true }
+chrono = { workspace = true }
 config = { workspace = true }
+connectors = { workspace = true }
+futures = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+api = { path = "../api", features = ["test-helpers"] }
 data = { path = "../data", features = ["test-helpers"] }
+tokio = { workspace = true, features = ["test-util"] }
+toml = { workspace = true }

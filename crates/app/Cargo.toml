@@ -15,9 +15,10 @@ data = { workspace = true }
 config = { workspace = true }
 api = { workspace = true }
 fetch = { workspace = true }
+ranking = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["time"] }
 data = { path = "../data", features = ["test-helpers"] }
+toml = { workspace = true }

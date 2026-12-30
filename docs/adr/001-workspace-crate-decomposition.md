@@ -1,7 +1,7 @@
 # ADR-001: Workspace Crate Decomposition
 
 ## Status
-Accepted
+Accepted (amended: connectors and ranking added)
 
 ## Context
 The Daily Update is a TUI application that aggregates news, weather, and stock data.
@@ -9,27 +9,25 @@ A monolithic single-crate design would couple presentation, networking, persiste
 and configuration concerns together, making the codebase harder to test and evolve.
 
 ## Decision
-Decompose the project into a Cargo workspace with 7 crates arranged as a directed
+Decompose the project into a Cargo workspace with 9 crates arranged as a directed
 acyclic graph:
 
 - **config** (leaf) -- settings, setup wizard, environment handling
 - **data** (leaf) -- SQLite schema and persistence types
 - **api** (depends on config, data) -- provider traits and concrete API clients
-- **fetch** (depends on api, data, config) -- background orchestration of API calls
-- **app** (depends on fetch, api, data, config) -- application state machine
-- **ui** (depends on app, data) -- Ratatui-based TUI rendering
+- **connectors** (depends on api, config, data) -- sources of stories (ADR-008)
+- **ranking** (depends on config, data) -- order of the feed (ADR-009)
+- **fetch** (depends on connectors, api, data, config) -- background orchestration of API calls
+- **app** (depends on fetch, ranking, api, data, config) -- application state machine
+- **ui** (depends on app, ranking, data) -- Ratatui-based TUI rendering
 - **daily-update** (binary, depends on ui, app, data, config) -- entry point
 
 ## Consequences
 ### Positive
-- Clean DAG ensures no circular dependencies
+- Cargo refuses circular dependencies, so the direction of the graph cannot be broken by accident
 - Independent crates compile in parallel, improving build times
-- Clear ownership boundaries make code review and refactoring easier
 - Leaf crates (config, data) can be tested in isolation
 
 ### Negative
-- Seven `Cargo.toml` files to maintain, although versions are set once in the root manifest
+- Nine `Cargo.toml` files to maintain, although shared versions are set once in the root manifest
 - New contributors must understand the crate graph before making cross-cutting changes
-
-### Neutral
-- Workspace-level `Cargo.lock` ensures reproducible builds across all crates

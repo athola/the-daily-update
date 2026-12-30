@@ -6,16 +6,23 @@
 
 use chrono::Utc;
 
-use crate::models::{NewsItem, StockData, WeatherData};
+use crate::models::{NewsItem, StockData, Story, WeatherData};
 
 pub fn create_test_news_item(headline: &str) -> NewsItem {
-    NewsItem {
-        headline: headline.to_string(),
+    let story = Story {
         source: Some("Test Source".to_string()),
         url: Some("https://example.com".to_string()),
-        location: None,
-        published_at: Utc::now(),
-        fetched_at: Utc::now(),
+        published_at: Some(Utc::now()),
+        ..create_test_story(headline)
+    };
+    NewsItem::new(story, "newsapi", Utc::now())
+}
+
+/// A story with nothing but a headline
+pub fn create_test_story(headline: &str) -> Story {
+    Story {
+        headline: headline.to_string(),
+        ..Story::default()
     }
 }
 

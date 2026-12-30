@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use data::db::Database;
+use data::models::NewsItem;
+use data::test_helpers::create_test_news_item;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::process::{kill_process, Pid, Signal};
@@ -50,8 +54,13 @@ impl Home {
         self.read("config.toml").is_some()
     }
 
-    /// Read a file by name, wherever it is: the directories differ between systems
     fn read(&self, name: &str) -> Option<String> {
+        self.find(name)
+            .map(|path| fs::read_to_string(path).unwrap())
+    }
+
+    /// Find a file by name, wherever it is: the directories differ between systems
+    fn find(&self, name: &str) -> Option<PathBuf> {
         fn find(dir: &Path, name: &str) -> Option<PathBuf> {
             fs::read_dir(dir).unwrap().find_map(|entry| {
                 let path = entry.unwrap().path();
@@ -62,7 +71,7 @@ impl Home {
                 }
             })
         }
-        find(&self.0, name).map(|path| fs::read_to_string(path).unwrap())
+        find(&self.0, name)
     }
 }
 
@@ -93,11 +102,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(command: Command) -> Self {
-        Self::start_with(command, true)
-    }
-
-    fn start_with(mut command: Command, errors_to_terminal: bool) -> Self {
+    fn start(mut command: Command, errors_to_terminal: bool) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         // Inherited by the program, it would keep the terminal open
         fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
@@ -209,7 +214,7 @@ impl Drop for Session {
 #[test]
 fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     let home = Home::new("run");
-    let mut session = Session::start(home.command(Some("key")));
+    let mut session = Session::start(home.command(Some("key")), true);
     session.wait_for("Welcome to The Daily Update!");
     // Accept every default
     session.type_text("\n\n\n");
@@ -217,28 +222,49 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     assert!(home.has_config());
     session.wait_for("⚠");
     let log = home.read("daily-update.log").expect("a log file");
-    assert!(log.contains("News fetch: Could not connect"), "{log}");
+    assert!(log.contains("newsapi fetch: Could not connect"), "{log}");
     session.type_text("q");
     assert!(session.wait_for_exit().success());
     session.wait_for(LEAVE_ALTERNATE_SCREEN);
 
+    let database = home.find("data.db").unwrap();
+    let old = NewsItem {
+        connector: "gone".to_string(),
+        published_at: Utc::now() - chrono::Duration::days(8),
+        fetched_at: Utc::now() - chrono::Duration::days(8),
+        ..create_test_news_item("Old")
+    };
+    let stored = || {
+        let db = Database::open(&database).unwrap();
+        let news = db.get_news_between(DateTime::UNIX_EPOCH, Utc::now(), 100);
+        news.unwrap().len()
+    };
+    let db = Database::open(&database).unwrap();
+    db.store_news(&[old]).unwrap();
+    assert_eq!(stored(), 1);
+    // A later fetch of that connector, so that the story is not among its latest
+    db.set_batch_time("gone", Utc::now()).unwrap();
+    drop(db);
+
     // Set up now, so it starts at once. Being asked to stop is a normal exit.
     for signal in [Signal::TERM, Signal::HUP] {
-        let mut session = Session::start(home.command(Some("key")));
+        let mut session = Session::start(home.command(Some("key")), true);
         session.wait_for("STOCKS");
         session.signal(signal);
         assert!(session.wait_for_exit().success(), "{signal:?}");
         session.wait_for(LEAVE_ALTERNATE_SCREEN);
     }
+    assert_eq!(stored(), 0, "old news is deleted at startup");
 }
 
 /// Reading from a closed terminal never returns and printing to one fails, so neither the
-/// main loop nor an error message can be relied on
+/// main loop nor an error message can be relied on. Whichever of the main loop and the
+/// signal handler is first ends the program.
 #[test]
 fn closing_the_terminal_ends_the_program() {
     let home = Home::new("close");
     for errors_to_terminal in [true, false] {
-        let mut session = Session::start_with(home.command(Some("key")), errors_to_terminal);
+        let mut session = Session::start(home.command(Some("key")), errors_to_terminal);
         if errors_to_terminal {
             session.wait_for("Welcome to The Daily Update!");
             session.type_text("\n\n\n");
@@ -252,6 +278,48 @@ fn closing_the_terminal_ends_the_program() {
     }
 }
 
+/// They are in process groups of their own, which are not told that the terminal closed
+#[test]
+fn closing_the_terminal_stops_the_programs_that_fetch_stories() {
+    let home = Home::new("programs");
+    let mut session = Session::start(home.command(Some("key")), true);
+    session.wait_for("Welcome to The Daily Update!");
+    session.type_text("\n\n\n");
+    session.wait_for("STOCKS");
+    session.type_text("q");
+    assert!(session.wait_for_exit().success());
+
+    let config = home.find("config.toml").unwrap();
+    let entry = "\n[[connectors]]\ntype = 'command'\ncommand = 'sh'\n\
+                 args = ['-c', 'echo $$ > \"$HOME/pid\"; exec sleep 60']\n";
+    let content = fs::read_to_string(&config).unwrap() + entry;
+    fs::write(&config, content).unwrap();
+
+    let mut session = Session::start(home.command(Some("key")), true);
+    session.wait_for("STOCKS");
+    let start = Instant::now();
+    let pid = loop {
+        match home.read("pid") {
+            Some(pid) if pid.ends_with('\n') => break pid,
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+        assert!(start.elapsed() < TIMEOUT, "the program was not started");
+    };
+    session.close_terminal();
+    session.wait_for_exit();
+    let running = || {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output();
+        let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
+    };
+    while running() {
+        assert!(start.elapsed() < TIMEOUT, "{pid} is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn missing_keys_stop_the_program_after_setup() {
     let home = Home::new("keys");
@@ -262,7 +330,12 @@ fn missing_keys_stop_the_program_after_setup() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"n\n\n\n\n").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"n\nn\n\n\n\n")
+        .unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let message = String::from_utf8_lossy(&output.stderr);

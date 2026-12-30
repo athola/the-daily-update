@@ -4,12 +4,13 @@ mod keys;
 mod logging;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use crossterm::event::{self, Event};
-use ratatui::DefaultTerminal;
+use ratatui::{backend::Backend, Terminal};
+use tokio::runtime::Runtime;
 
 use app::App;
 use config::settings::Config;
@@ -29,68 +30,82 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("Failed to start the async runtime")?;
-    let result = runtime.block_on(run());
-
-    // Dropping the runtime would wait for blocking work such as a stalled DNS lookup
-    runtime.shutdown_timeout(Duration::from_secs(1));
+    let handle = runtime.handle().clone();
+    let runtime = Arc::new(Mutex::new(Some(runtime)));
+    let result = handle.block_on(run(&runtime));
+    stop(&runtime);
     result
 }
 
-async fn run() -> Result<()> {
+/// The runtime, until it is stopped
+type SharedRuntime = Arc<Mutex<Option<Runtime>>>;
+
+/// End all tasks, and with them the programs that connectors started. Exiting the process
+/// would leave those running.
+fn stop(runtime: &SharedRuntime) {
+    // Held until the end, so that a second caller waits for the first
+    let mut runtime = runtime.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = runtime.take() {
+        // Dropping it would wait for blocking work such as a stalled DNS lookup
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+}
+
+async fn run(runtime: &SharedRuntime) -> Result<()> {
     // The interface covers anything printed, so problems go to a file as well
     if let Err(e) = Config::log_path().and_then(|path| logging::start(&path)) {
         eprintln!("Warning: no log will be kept: {e:#}");
     }
 
-    // Load or create configuration
     let first_run = !Config::config_path()?.exists();
     let mut config = Config::load()?;
     if !config.unknown_keys.is_empty() {
-        eprintln!(
-            "Warning: the config file has unknown settings, which are ignored: {}\n\
-             If setup runs, it leaves them out and keeps the old file as config.toml.bak",
+        warn(&format!(
+            "the config file has unknown settings, which are ignored: {}. If setup runs, it \
+             leaves them out and keeps the old file as config.toml.bak",
             config.unknown_keys.join(", ")
-        );
+        ));
+    }
+    for key in config.malformed_env_keys() {
+        warn(&format!(
+            "the environment variable {key} does not hold an API key and is ignored"
+        ));
     }
 
     // Run setup on first launch, and whenever a key is missing or malformed
-    if first_run || !config.has_api_keys() {
+    if first_run || !config.missing_api_keys().is_empty() {
         display_banner();
         run_setup_wizard(&mut config)?;
     }
 
-    // Check if we have API keys after setup
-    if !config.has_api_keys() {
+    let missing = config.missing_api_keys();
+    if !missing.is_empty() {
         eprintln!("Error: Missing or invalid API keys. Please set environment variables:");
-        for key in config.missing_api_keys() {
+        for key in missing {
             eprintln!("  export {}=\"your-key\"", key);
         }
         std::process::exit(1);
     }
 
-    // Initialize database
     let db_path = Config::database_path()?;
     let db = Database::open(&db_path)?;
 
-    // Prune stale data on startup
     if let Err(e) = db.prune_news_older_than_days(app::NEWS_HISTORY_DAYS) {
         log::warn!("Old news not deleted: {e}");
     }
 
-    // Create application state
     let mut app = App::new(config, db);
-
-    // Start initial background fetch
     app.start_fetch();
 
     // `try_init` also makes panics restore the terminal before printing
     match ratatui::try_init() {
         Ok(mut terminal) => {
             watch_for_panics();
-            let result = run_app(&mut terminal, &mut app).await;
+            let result = run_app(&mut terminal, &mut app, runtime).await;
             if ratatui::try_restore().is_err() {
-                // The terminal is gone. Dropping `terminal` would print to it and panic.
-                std::process::exit(1);
+                // Dropping `terminal` would print to it and panic
+                std::mem::forget(terminal);
+                return result.and(Err(anyhow!("The terminal is gone")));
             }
             result
         }
@@ -99,6 +114,12 @@ async fn run() -> Result<()> {
             Err(e).context("Failed to set up the terminal")
         }
     }
+}
+
+/// Report a problem before the interface starts, which then covers what was printed
+fn warn(message: &str) {
+    eprintln!("Warning: {message}");
+    log::warn!("{message}");
 }
 
 fn watch_for_panics() {
@@ -110,14 +131,21 @@ fn watch_for_panics() {
     }));
 }
 
-async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
-    let terminated = Terminated::watch();
+async fn run_app<B>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    runtime: &SharedRuntime,
+) -> Result<()>
+where
+    B: Backend<Error: std::error::Error + Send + Sync + 'static>,
+{
+    let terminated = watch_for_termination(Arc::clone(runtime));
 
     while app.is_running() {
-        // Process any pending fetch updates
+        if PANICKED.load(Ordering::Relaxed) {
+            bail!("Stopped because a background task crashed");
+        }
         app.process_fetch_updates();
-
-        // Draw UI
         terminal.draw(|frame| ui::layout::render(frame, app))?;
 
         // Handle input with timeout for async updates
@@ -127,11 +155,8 @@ async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             }
         }
 
-        if PANICKED.load(Ordering::Relaxed) {
-            bail!("Stopped because a background task crashed");
-        }
         // Leave normally when asked to stop, so the terminal is restored
-        if terminated.is_requested() {
+        if terminated.load(Ordering::Relaxed) {
             app.quit();
         }
     }
@@ -139,45 +164,66 @@ async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Notices when the process is asked to stop or its terminal closes
-struct Terminated(Arc<AtomicBool>);
+/// Set when the process is asked to stop or its terminal closes
+#[cfg(unix)]
+fn watch_for_termination(runtime: SharedRuntime) -> Arc<AtomicBool> {
+    use tokio::signal::unix::{signal, SignalKind};
 
-impl Terminated {
-    #[cfg(unix)]
-    fn watch() -> Self {
-        use tokio::signal::unix::{signal, SignalKind};
+    let requested = Arc::new(AtomicBool::new(false));
+    // Registered here, so no signal is missed once the interface is on screen
+    let signals = signal(SignalKind::terminate())
+        .and_then(|terminate| Ok((terminate, signal(SignalKind::hangup())?)));
+    let (mut terminate, mut hangup) = match signals {
+        Ok(signals) => signals,
+        Err(e) => {
+            log::warn!("Requests to stop will end the program without cleaning up: {e}");
+            return requested;
+        }
+    };
+    let request = Arc::clone(&requested);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        request.store(true, Ordering::Relaxed);
 
-        let requested = Arc::new(AtomicBool::new(false));
-        // Registered here, so no signal is missed once the interface is on screen
-        let (Ok(mut terminate), Ok(mut hangup)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return Self(requested);
-        };
-        let request = Arc::clone(&requested);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = hangup.recv() => {}
-            }
-            request.store(true, Ordering::Relaxed);
-
-            // Once the terminal is gone, `event::poll` never returns and the main loop
-            // cannot leave by itself
-            tokio::time::sleep(EXIT_GRACE).await;
+        // Once the terminal is gone, `event::poll` never returns and the main loop
+        // cannot leave by itself
+        tokio::time::sleep(EXIT_GRACE).await;
+        // A task cannot stop the runtime that it runs on
+        std::thread::spawn(move || {
             let _ = ratatui::try_restore();
+            stop(&runtime);
             std::process::exit(1);
         });
-        Self(requested)
-    }
+    });
+    requested
+}
 
-    #[cfg(not(unix))]
-    fn watch() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
-    }
+#[cfg(not(unix))]
+fn watch_for_termination(_: SharedRuntime) -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
 
-    fn is_requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer};
+
+    #[tokio::test]
+    async fn a_crash_in_the_background_ends_the_program_without_drawing() {
+        let mut app = App::new(Config::default(), Database::in_memory().unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let empty = Buffer::empty(*terminal.backend().buffer().area());
+
+        watch_for_panics();
+        let crash = tokio::spawn(async { panic!("this test crashes a task on purpose") });
+        assert!(crash.await.is_err());
+
+        let result = run_app(&mut terminal, &mut app, &SharedRuntime::default()).await;
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "Stopped because a background task crashed");
+        assert_eq!(terminal.backend().buffer(), &empty);
     }
 }

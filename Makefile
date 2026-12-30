@@ -34,7 +34,7 @@ check: ## Run cargo check for fast compilation validation
 	cargo check --workspace
 
 lint: ## Run clippy for linting with all warnings as errors
-	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	cargo clippy $(LOCKED) --workspace --all-targets --all-features -- -D warnings
 
 run: ## Run the application
 	cargo run --package daily-update
@@ -44,10 +44,10 @@ run: ## Run the application
 test: test-unit test-integration ## Run all tests (unit and integration)
 
 test-unit: ## Run unit tests only (all workspace members)
-	cargo test --workspace --lib --bins
+	cargo test $(LOCKED) --workspace --lib --bins
 
 test-integration: ## Run integration tests only
-	cargo test --workspace --test '*'
+	cargo test $(LOCKED) --workspace --test '*'
 
 test-verbose: ## Run all tests with verbose output
 	cargo test --workspace -- --nocapture
@@ -61,7 +61,7 @@ endif
 ##@ Build
 
 build: ## Build the project in debug mode
-	cargo build --workspace
+	cargo build $(LOCKED) --workspace
 
 release: ## Build the project in release mode
 	cargo build --workspace --release
@@ -80,6 +80,8 @@ all: ## Run full quality pipeline (format, lint, test, build)
 	$(MAKE) test
 	$(MAKE) build
 
+# A forgotten change to Cargo.lock must fail here and not be made silently
+ci: LOCKED = --locked
 ci: fmt-check lint test build ## Full CI pipeline (non-mutating format check)
 	@printf "$(GREEN)CI checks passed!$(RESET)\n"
 

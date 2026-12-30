@@ -4,33 +4,40 @@
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A terminal-based daily news aggregator that displays news headlines
-alongside weather and stock market data. Built with Rust using a
-Cargo workspace of 7 crates for modular compilation.
+A terminal-based daily news aggregator that displays stories from the
+sources you choose, ordered by your interests and their popularity,
+alongside weather and stock market data.
 
 ## Features
 
 - **Instant startup** with cached data from previous sessions
 - **Background refresh** fetches fresh data asynchronously on startup
 - **Date navigation** browse saved headlines from the past 7 days
-- **News headlines** from NewsAPI with source and relative timestamps
+- **Stories from many sources**: NewsAPI, Hacker News, Lobsters, any
+  RSS, Atom or JSON feed, your own scripts, and MCP servers
+- **A feed ordered for you** by topics you choose and by how fast stories
+  take off, with a line that says why the selected one is there
 - **Stock watchlist** with configurable default symbols and a modal
-  browser for adding/removing tickers; companies named in headlines are
-  added automatically unless you removed them
+  browser for adding/removing tickers; companies named in NewsAPI headlines are added
+  automatically unless you removed them
 - **Weather widget** (collapsible) for your default location, with
   temperature, conditions, and the most severe active NWS alert for US
   locations; expanded, it also shows the weather in the selected
-  headline's city when it names one
-- **Offline capable** shows cached data when network unavailable
-- **Graceful degradation** each panel handles errors independently
+  NewsAPI headline's city when it names one
+- **Works offline** with the data saved before
+- **Separate errors**: a source that fails does not affect the others
 
 ## Installation
 
 ### Prerequisites
 
 - Rust 1.89+ (install via [rustup](https://rustup.rs/))
-- API keys from:
-  - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day)
+- On Linux: a C compiler, `pkg-config` and the OpenSSL headers (`libssl-dev` or
+  `openssl-devel`)
+- API keys from these providers. The app does not start without the ones from
+  OpenWeatherMap and Tiingo:
+  - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day), optional: Hacker
+    News, Lobsters and your own sources need no key
   - [OpenWeatherMap](https://openweathermap.org/api) (free tier: 60 requests/minute)
   - [Tiingo](https://www.tiingo.com/) (free tier: 50 requests/hour, 1,000/day)
 
@@ -46,7 +53,7 @@ The binary will be at `target/release/daily-update`.
 
 ## Configuration
 
-### API Keys (Required)
+### API Keys
 
 Set your API keys via environment variables (recommended):
 
@@ -56,6 +63,8 @@ export WEATHER_API_KEY="your-openweathermap-key"
 export TIINGO_API_KEY="your-tiingo-key"
 ```
 
+`NEWS_API_KEY` is needed only while the `newsapi` connector is enabled.
+
 Add these to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) for persistence.
 
 ### First Run
@@ -64,11 +73,12 @@ On first launch, and whenever an API key is missing or malformed, the app
 runs a setup wizard that will:
 1. Check for API keys in environment variables and the config file
 2. Offer to ask for the missing ones
-3. Ask for your default location, starting watchlist, and key bindings
+3. Offer to turn NewsAPI off if its key is missing
+4. Ask for your default location, starting watchlist, and key bindings
 
 The starting watchlist is used only until you have a saved one. After that,
 edit it in the stock browser (`s`). The wizard and the config file accept any
-Tiingo ticker; the browser lists your own stocks and 10 common ones.
+Tiingo ticker; the browser lists your own stocks, 10 common ones and those you removed.
 
 ### Config File
 
@@ -85,16 +95,145 @@ vim_mode = false
 theme = "dark"
 ```
 
-Unknown settings are ignored, with a warning at startup. If the setup wizard
-rewrites the file, the old one is kept beside it as `config.toml.bak`.
+The setup wizard writes every section, including the three default sources. Edit those
+instead of adding a second section of the same name.
 
-Keys you type into the setup prompt are saved in this file. On Linux and macOS
-only you can read it. Keys from environment variables are never written to disk. `theme` is
-reserved and has no effect yet.
+Unknown settings are ignored, with a warning at startup. A wrong value in a `[[connectors]]`
+entry stops only that source and is shown in the news panel. Any other wrong value, or text
+that is not TOML, stops the app with the number of the line. If the setup wizard rewrites a
+file with comments or unknown settings, the old one is kept beside it as `config.toml.bak`.
+
+Keys you type into the setup prompt are saved in this file, as `news_api_key`,
+`weather_api_key` and `tiingo_api_key` under `[apis]`. Environment variables come first. On
+Linux and macOS only you can read it. Keys from environment variables are never written to
+disk. `theme` is reserved and has no effect yet.
 
 Cached data is stored in `~/.local/share/daily-update/data.db` (on Linux;
 other platforms use their standard data directory). Problems are logged beside it
 in `daily-update.log`, without API keys.
+
+### Sources
+
+Each `[[connectors]]` entry in the config file is a source of stories. Without any, the app
+uses `newsapi`, `hackernews` and `lobsters`. To turn all of them off, replace the entries
+with `connectors = []` at the top of the file.
+
+```toml
+[[connectors]]
+type = "hackernews"
+list = "top"                    # or new, best, ask, show, job
+
+[[connectors]]
+type = "lobsters"
+tags = ["rust", "linux"]        # or list = "hottest" or "newest"
+
+[[connectors]]
+type = "feed"                   # RSS, Atom, JSON Feed or other JSON
+name = "LWN"
+url = "https://lwn.net/headlines/rss"
+weight = 1.5
+
+[[connectors]]
+type = "command"                # a program that prints any of those formats
+name = "notes"
+command = "/home/me/bin/my-notes"
+args = ["--json"]
+
+[[connectors]]
+type = "mcp"                    # a Model Context Protocol server
+name = "tracker"
+url = "https://example.com/mcp" # or command, args and env to start one
+headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
+tool = "recent_items"           # or resource = "feed://recent"
+arguments = { count = 20 }
+```
+
+Every type also takes:
+
+| Setting | Meaning | Default |
+|---------|---------|---------|
+| `name` | Name to show and to save stories under. Two enabled entries need different names | the type |
+| `enabled` | `false` turns it off and keeps its settings | `true` |
+| `weight` | How much its stories count: 2 doubles their score | `1` |
+| `limit` | Most stories to take, up to 100 | `30` |
+
+Lobsters gives at most 25 stories. The panel shows the best 50 of all sources. After a change
+of `name`, stories saved under the old one are no longer shown.
+
+`newsapi` takes a `country` (default `us`). `feed` takes `headers`, and so does `mcp` with a
+`url`. In web addresses, `headers` and `env`, `${NAME}` is replaced by that environment
+variable, so tokens can stay out of the file.
+
+`command` and `mcp` entries run programs with your own rights, so add only ones you trust.
+The last line that such a program writes to its error output can be shown and logged, so it
+should not contain secrets.
+
+JSON can be a list of stories or an object that holds one, and JSON lines work too. Common
+names such as `title`, `url`, `score` or `points`, `comments` and `published_at` are found
+by themselves. An object that is not in a list counts as a story if it has a link or an
+`id`. For other names, `feed`, `command` and `mcp` entries can say where they are. A path
+that starts with a slash is a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901):
+
+```toml
+[[connectors]]
+type = "feed"
+name = "example"
+url = "https://example.com/api/list"
+items = "/data/children"
+fields = { title = "/data/title", url = "/data/link", score = "/data/votes" }
+```
+
+`fields` can name `title`, `url`, `id`, `source`, `score`, `comments`, `published` and `tags`.
+
+To add a type of source in Rust, see [ADR 008](docs/adr/008-story-connectors.md).
+
+### Interests and Order
+
+```toml
+[interests]
+mute = ["sponsored"]            # hide stories with these words or phrases
+
+[interests.topics]              # words or phrases, and how much they matter
+rust = 2
+"open source" = 1
+crypto = -1                     # below zero pushes stories down
+
+[ranking]
+virality = 0.5                  # 0: only interests, 1: only popularity
+half_life_hours = 24            # a story loses half its score in this time
+diversity = 0.3                 # 0 to 1: spread similar stories and sources
+explore = 0.1                   # 0 to 0.5: share of places for stories outside your topics
+```
+
+Topics and muted words are looked for in the headline, the tags and the name of the source, as
+whole words: `mute = ["hacker"]` hides everything from Hacker News.
+
+Popularity means how fast a story gathers points and comments compared with what is usual at
+its own source and for its age, so a small site can compete with a large one. `↑` marks
+stories up to a day old at three times the usual pace or more, and `◇` marks those shown to
+widen your view. A story that is both shows only `↑`.
+[ADR 009](docs/adr/009-feed-ranking.md) explains the formula.
+
+### GitHub Projects
+
+```toml
+[github]
+user = "your-github-name"       # whose public repositories to use
+
+[github.projects]               # optional: your own words for a project
+my-app = ["ratatui", "sqlite"]
+old-experiment = []             # leave this one out
+```
+
+This adds a view, reached with `m`, of only the stories that fit your projects. The line under
+the news says which one. The app looks at your ten most recently changed public repositories,
+without forks and archived ones, and searches the news for each one's main language and topics.
+Languages with everyday names, such as Go or C, count only as a story's tag, although
+"golang" in a headline counts for Go. Topics are set on the repository's GitHub page, under
+"About".
+
+Words under `[github.projects]` replace GitHub's. They also work for private repositories, and
+without `user`. No GitHub token is needed.
 
 ## Usage
 
@@ -116,15 +255,23 @@ daily-update
 | `Left/Right` | Show headlines saved for the previous/next day (past 7 days) |
 | `d` | Jump to today |
 
-NewsAPI's headlines endpoint has no date filter, so past days show what the
+Sources only give their current stories, so past days show what the
 app saved while it was running.
+
+### News
+
+| Key | Action |
+|-----|--------|
+| `m` | Switch between For you, Rising, Latest and, if set up, your GitHub projects |
+| `c` | Show one source, the next, or all |
+| `[` / `]` | Count interests / popularity more, until you quit |
 
 ### Navigation
 
 | Key | Action |
 |-----|--------|
 | `Up/Down` | Select headline |
-| `Tab` | Switch to next panel |
+| `Tab` | Highlight the next panel |
 
 ### Actions
 
@@ -164,18 +311,17 @@ the-daily-update/
 │   ├── app/            # Application state
 │   ├── ui/             # TUI components (ratatui)
 │   ├── data/           # Models, SQLite database
-│   ├── api/            # API clients (news, weather, stocks)
+│   ├── api/            # API clients (weather, stocks, GitHub) and shared HTTP code
+│   ├── connectors/     # Sources of stories
+│   ├── ranking/        # Order of the feed
 │   ├── config/         # Configuration and setup wizard
 │   └── fetch/          # Background data fetcher
 └── docs/adr/           # Architecture Decision Records
 ```
 
-Each crate compiles independently, reducing rebuild times during
-development.
-
 ### Architecture Decision Records
 
-Design rationale is documented in `docs/adr/`:
+The reasons for the design are in `docs/adr/`:
 
 | ADR | Decision |
 |-----|----------|
@@ -186,6 +332,9 @@ Design rationale is documented in `docs/adr/`:
 | [005](docs/adr/005-api-provider-traits.md) | API provider traits for dependency inversion |
 | [006](docs/adr/006-concurrent-api-fetching.md) | Concurrent API fetching with `tokio::join!` |
 | [007](docs/adr/007-cache-staleness-strategy.md) | Cached startup data and pruning |
+| [008](docs/adr/008-story-connectors.md) | Story connectors, built in and custom |
+| [009](docs/adr/009-feed-ranking.md) | Ranking by interests and popularity |
+| [010](docs/adr/010-github-projects.md) | News for the reader's GitHub projects |
 
 ## Development
 

@@ -1,0 +1,16 @@
+[package]
+name = "ranking"
+description = "Orders the feed by interests and popularity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+config = { workspace = true }
+data = { workspace = true }
+
+[dev-dependencies]
+data = { path = "../data", features = ["test-helpers"] }
+toml = { workspace = true }

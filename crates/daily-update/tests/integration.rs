@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use app::App;
+use config::feed::ConnectorConfig;
 use config::settings::Config;
 use data::db::Database;
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
@@ -15,7 +16,10 @@ fn cached_data_survives_restart_and_is_displayed() {
     let path =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("restart-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let config = Config::default();
+    let config = Config {
+        connectors: ConnectorConfig::starter_set(),
+        ..Config::default()
+    };
 
     // First session populates the cache
     {
@@ -25,7 +29,7 @@ fn cached_data_survives_restart_and_is_displayed() {
         db.upsert_weather(&create_test_weather_data(&config.general.default_location))
             .unwrap();
         db.add_to_watchlist("MSFT").unwrap();
-        db.upsert_stock(&create_test_stock_data("MSFT")).unwrap();
+        db.upsert_stocks(&[create_test_stock_data("MSFT")]).unwrap();
     }
 
     // Second session shows it before any fetch

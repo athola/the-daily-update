@@ -1,34 +1,35 @@
-//! NewsAPI client for fetching top headlines
+//! Top headlines from NewsAPI
 
+use api::http::{fetch_json, HttpError};
+use api::location::extract_location_from_news;
 use chrono::{DateTime, Utc};
 use config::ApiKey;
-use data::models::{clean_text, NewsItem};
+use data::models::{clean_text, Story};
+use futures::future::{BoxFuture, FutureExt};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
-use thiserror::Error;
 
-use crate::http::{fetch_json, http_client, HttpError};
-use crate::location::extract_location_from_news;
+use crate::options::{read, settings};
+use crate::{Connector, ConnectorError, Context, Fetched};
 
 const NEWS_API_BASE_URL: &str = "https://newsapi.org/v2";
 
-#[derive(Debug, Error)]
-pub enum NewsApiError {
-    #[error(transparent)]
-    Http(#[from] HttpError),
-
-    #[error("API error: {0}")]
-    ApiError(String),
-
-    #[error("None of the {0} headlines received had a title and a date")]
-    NoUsableHeadlines(usize),
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    #[serde(default = "us")]
+    country: String,
 }
 
-impl NewsApiError {
-    /// Whether the provider refused the API key
-    pub fn is_unauthorized(&self) -> bool {
-        matches!(self, Self::Http(error) if error.is_unauthorized())
-    }
+fn us() -> String {
+    "us".to_string()
+}
+
+struct NewsApi {
+    client: Client,
+    key: ApiKey,
+    country: String,
+    limit: usize,
 }
 
 /// Response from NewsAPI /v2/top-headlines endpoint
@@ -56,66 +57,83 @@ struct NewsApiSource {
     name: Option<String>,
 }
 
-/// Client for interacting with NewsAPI
-pub struct NewsClient {
-    api_key: ApiKey,
-    client: Client,
+pub(crate) fn build(
+    options: toml::Table,
+    context: &Context,
+) -> Result<Box<dyn Connector>, ConnectorError> {
+    let Options { country } = read(options)?;
+    let key = context.keys.news.clone();
+    Ok(Box::new(NewsApi {
+        client: context.client.clone(),
+        key: key.ok_or_else(|| settings("NEWS_API_KEY is missing or invalid"))?,
+        country,
+        limit: context.limit,
+    }))
 }
 
-impl NewsClient {
-    /// Create a new NewsAPI client with the provided API key
-    pub fn new(api_key: ApiKey) -> Result<Self, HttpError> {
-        Ok(Self {
-            api_key,
-            client: http_client()?,
-        })
-    }
-
+impl NewsApi {
     /// Build the headlines request. The endpoint has no date parameters.
-    fn headlines_request(&self, country: &str, limit: usize) -> RequestBuilder {
+    fn headlines_request(&self) -> RequestBuilder {
         self.client
-            .get(format!("{}/top-headlines", NEWS_API_BASE_URL))
-            .header("X-Api-Key", self.api_key.as_str())
-            .query(&[("country", country), ("pageSize", &limit.to_string())])
+            .get(format!("{NEWS_API_BASE_URL}/top-headlines"))
+            .header("X-Api-Key", self.key.as_str())
+            .query(&[
+                ("country", &self.country),
+                ("pageSize", &self.limit.to_string()),
+            ])
     }
 }
 
-impl crate::NewsProvider for NewsClient {
-    async fn fetch_top_headlines(
-        &self,
-        country: &str,
-        limit: usize,
-    ) -> Result<Vec<NewsItem>, NewsApiError> {
-        let response = fetch_json(self.headlines_request(country, limit)).await?;
-        parse_headlines(response, limit)
+impl Connector for NewsApi {
+    fn fetch(&self) -> BoxFuture<'_, Result<Fetched, ConnectorError>> {
+        async {
+            let response = fetch_json(self.headlines_request()).await;
+            parse_headlines(response.map_err(explain)?, self.limit)
+        }
+        .boxed()
     }
 }
 
-fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Vec<NewsItem>, NewsApiError> {
+fn explain(error: HttpError) -> ConnectorError {
+    if error.is_unauthorized() {
+        ConnectorError::Failed(format!("Check NEWS_API_KEY. {error}"))
+    } else {
+        error.into()
+    }
+}
+
+fn parse_headlines(response: NewsApiResponse, limit: usize) -> Result<Fetched, ConnectorError> {
     if response.status != "ok" {
         let message = response.message.as_deref().unwrap_or("Unknown API error");
-        return Err(NewsApiError::ApiError(clean_text(message)));
+        let message = clean_text(message);
+        return Err(ConnectorError::Failed(format!("API error: {message}")));
     }
 
-    let fetched_at = Utc::now();
     let articles = response.articles.unwrap_or_default();
     let received = articles.len();
-    let news: Vec<NewsItem> = articles
-        .into_iter()
-        .filter_map(|article| to_news_item(article, fetched_at))
-        .take(limit)
-        .collect();
-    if news.len() < received.min(limit) {
-        log::warn!("Skipped articles without a usable title or date");
+    let mut stories: Vec<Story> = articles.into_iter().filter_map(to_story).collect();
+    if stories.is_empty() {
+        return Err(ConnectorError::Content(match received {
+            0 => "No headlines returned".to_string(),
+            _ => format!("None of the {received} headlines received had a title and a date"),
+        }));
     }
-    if news.is_empty() && received > 0 {
-        return Err(NewsApiError::NoUsableHeadlines(received));
-    }
-    Ok(news)
+    let notes = match received - stories.len() {
+        0 => Vec::new(),
+        skipped => vec![format!(
+            "Skipped {skipped} of {received} headlines without a usable title or date"
+        )],
+    };
+    stories.truncate(limit);
+    Ok(Fetched {
+        stories,
+        notes,
+        ..Fetched::default()
+    })
 }
 
 /// Convert an article, or skip it if it has no usable title or date
-fn to_news_item(article: NewsApiArticle, fetched_at: DateTime<Utc>) -> Option<NewsItem> {
+fn to_story(article: NewsApiArticle) -> Option<Story> {
     let source = article.source.and_then(|s| s.name).map(|s| clean_text(&s));
     let headline = clean_text(&article.title?);
     let headline = without_publisher(&headline, source.as_deref()).to_string();
@@ -127,13 +145,13 @@ fn to_news_item(article: NewsApiArticle, fetched_at: DateTime<Utc>) -> Option<Ne
         .with_timezone(&Utc);
     let location = extract_location_from_news(&headline, article.description.as_deref());
 
-    Some(NewsItem {
+    Some(Story {
         headline,
         source,
         url: article.url,
         location,
-        published_at,
-        fetched_at,
+        published_at: Some(published_at),
+        ..Story::default()
     })
 }
 
@@ -153,15 +171,22 @@ fn without_publisher<'a>(headline: &'a str, source: Option<&str>) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api::test_server::test_client;
+    use reqwest::StatusCode;
 
-    fn parse(json: &str, limit: usize) -> Result<Vec<NewsItem>, NewsApiError> {
-        parse_headlines(serde_json::from_str(json).unwrap(), limit)
+    fn parse(json: &str, limit: usize) -> Result<Vec<Story>, ConnectorError> {
+        parse_headlines(serde_json::from_str(json).unwrap(), limit).map(|fetched| fetched.stories)
     }
 
     #[test]
     fn request_uses_documented_parameters_and_hides_the_key() {
-        let client = NewsClient::new(ApiKey::parse("SECRET").unwrap()).unwrap();
-        let request = client.headlines_request("us", 10).build().unwrap();
+        let news_api = NewsApi {
+            client: test_client(),
+            key: ApiKey::parse("SECRET").unwrap(),
+            country: us(),
+            limit: 10,
+        };
+        let request = news_api.headlines_request().build().unwrap();
         assert_eq!(
             request.url().as_str(),
             "https://newsapi.org/v2/top-headlines?country=us&pageSize=10"
@@ -187,7 +212,7 @@ mod tests {
         assert_eq!(news[0].source.as_deref(), Some("CNN"));
         assert_eq!(news[0].location.as_deref(), Some("Miami, FL"));
         assert_eq!(
-            news[0].published_at.to_rfc3339(),
+            news[0].published_at.unwrap().to_rfc3339(),
             "2026-01-02T03:04:05+00:00"
         );
     }
@@ -217,22 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_shares_its_fetch_time_and_finds_cities_in_descriptions() {
-        let news = parse(
-            r#"{"status": "ok", "articles": [
-                {"title": "One", "description": "Crews in Seattle",
-                 "publishedAt": "2026-01-02T03:04:05Z"},
-                {"title": "Two", "publishedAt": "2026-01-02T03:04:05Z"}
-            ]}"#,
-            10,
-        )
-        .unwrap();
-        assert_eq!(news[0].fetched_at, news[1].fetched_at);
-        assert_eq!(news[0].location.as_deref(), Some("Seattle, WA"));
-        assert_eq!(news[1].location, None);
-    }
-
-    #[test]
     fn the_publisher_is_not_part_of_the_story() {
         let news = parse(
             r#"{"status": "ok", "articles": [{
@@ -258,12 +267,28 @@ mod tests {
 
     #[test]
     fn unusable_headlines_differ_from_none() {
-        let empty = parse(r#"{"status": "ok", "articles": []}"#, 10).unwrap();
-        assert!(empty.is_empty());
-        let unusable = parse(
-            r#"{"status": "ok", "articles": [{"title": "No date"}]}"#,
-            10,
+        for (articles, expected) in [
+            ("[]", "No headlines returned"),
+            (
+                r#"[{"title": "No date"}]"#,
+                "None of the 1 headlines received had a title and a date",
+            ),
+        ] {
+            let json = format!(r#"{{"status": "ok", "articles": {articles}}}"#);
+            assert_eq!(parse(&json, 10).unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_key_is_named() {
+        let refused = |status| {
+            let message = "no".to_string();
+            explain(HttpError::Status { status, message }).to_string()
+        };
+        assert_eq!(
+            refused(StatusCode::UNAUTHORIZED),
+            "Check NEWS_API_KEY. HTTP 401 Unauthorized: no"
         );
-        assert!(matches!(unusable, Err(NewsApiError::NoUsableHeadlines(1))));
+        assert_eq!(refused(StatusCode::BAD_GATEWAY), "HTTP 502 Bad Gateway: no");
     }
 }

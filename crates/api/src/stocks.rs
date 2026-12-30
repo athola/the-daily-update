@@ -10,7 +10,7 @@ use data::models::{clean_text, StockData};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 
-use crate::http::{fetch_json, http_client, HttpError};
+use crate::http::{fetch_json, HttpError};
 
 const TIINGO_IEX_BASE: &str = "https://api.tiingo.com/iex";
 const TIINGO_META_BASE: &str = "https://api.tiingo.com/tiingo/daily";
@@ -59,14 +59,14 @@ pub struct StocksClient {
 
 impl StocksClient {
     /// Create a new Tiingo client
-    pub fn new(api_key: ApiKey) -> Result<Self, HttpError> {
-        Ok(Self {
+    pub fn new(client: Client, api_key: ApiKey) -> Self {
+        Self {
             api_key,
-            client: http_client()?,
+            client,
             quotes_url: TIINGO_IEX_BASE.to_string(),
             names_url: TIINGO_META_BASE.to_string(),
             name_cache: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     /// Use names saved by an earlier session instead of looking them up again
@@ -166,12 +166,12 @@ fn name_or_symbol(meta: Option<TiingoMetaResponse>, symbol: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{serve, serve_each, test_client};
+    use crate::test_server::{serve, serve_each, test_client};
     use crate::StocksProvider;
     use data::test_helpers::create_test_stock_data;
 
     fn client() -> StocksClient {
-        StocksClient::new(ApiKey::parse("KEY").unwrap()).unwrap()
+        StocksClient::new(test_client(), ApiKey::parse("KEY").unwrap())
     }
 
     #[test]
