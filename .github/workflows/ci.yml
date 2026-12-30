@@ -22,20 +22,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: rustup default stable
-      # What another compiler built is of no use, so its version is part of the cache's name
-      - id: rust
-        shell: bash
-        run: echo "version=$(rustc +stable --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: ./.github/actions/rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+          toolchain: stable
+          components: rustfmt,clippy
       - run: make ci
 
   other-platforms:
@@ -50,20 +40,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      # What another compiler built is of no use, so its version is part of the cache's name
-      - id: rust
-        shell: bash
-        run: echo "version=$(rustc +stable --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: ./.github/actions/rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-
-      - run: cargo +stable check --workspace --all-targets --locked
+          toolchain: stable
+      - run: cargo check --workspace --all-targets --locked
 
   minimum-rust:
     name: Oldest supported Rust
@@ -73,18 +53,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # Keep in step with `rust-version` in Cargo.toml
-      - run: rustup toolchain install 1.89.0 --profile minimal
-      # What another compiler built is of no use, so its version is part of the cache's name
-      - id: rust
-        shell: bash
-        run: echo "version=$(rustc +1.89.0 --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: ./.github/actions/rust
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ github.job }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-
-      - run: cargo +1.89.0 check --workspace --all-targets --locked
+          # Keep in step with `rust-version` in Cargo.toml
+          toolchain: 1.89.0
+      - run: cargo check --workspace --all-targets --locked
