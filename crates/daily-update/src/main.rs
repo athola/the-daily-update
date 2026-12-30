@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use crossterm::event::{self, Event};
-use ratatui::DefaultTerminal;
+use ratatui::{backend::Backend, Terminal};
 use tokio::runtime::Runtime;
 
 use app::App;
@@ -120,14 +120,20 @@ fn watch_for_panics() {
     }));
 }
 
-async fn run_app(
-    terminal: &mut DefaultTerminal,
+async fn run_app<B>(
+    terminal: &mut Terminal<B>,
     app: &mut App,
     runtime: &SharedRuntime,
-) -> Result<()> {
+) -> Result<()>
+where
+    B: Backend<Error: std::error::Error + Send + Sync + 'static>,
+{
     let terminated = watch_for_termination(Arc::clone(runtime));
 
     while app.is_running() {
+        if PANICKED.load(Ordering::Relaxed) {
+            bail!("Stopped because a background task crashed");
+        }
         app.process_fetch_updates();
         terminal.draw(|frame| ui::layout::render(frame, app))?;
 
@@ -138,9 +144,6 @@ async fn run_app(
             }
         }
 
-        if PANICKED.load(Ordering::Relaxed) {
-            bail!("Stopped because a background task crashed");
-        }
         // Leave normally when asked to stop, so the terminal is restored
         if terminated.load(Ordering::Relaxed) {
             app.quit();
@@ -187,4 +190,26 @@ fn watch_for_termination(runtime: SharedRuntime) -> Arc<AtomicBool> {
 #[cfg(not(unix))]
 fn watch_for_termination(_: SharedRuntime) -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer};
+
+    #[tokio::test]
+    async fn a_crash_in_the_background_ends_the_program_without_drawing() {
+        let mut app = App::new(Config::default(), Database::in_memory().unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let empty = Buffer::empty(*terminal.backend().buffer().area());
+
+        watch_for_panics();
+        let crash = tokio::spawn(async { panic!("this test crashes a task on purpose") });
+        assert!(crash.await.is_err());
+
+        let result = run_app(&mut terminal, &mut app, &SharedRuntime::default()).await;
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "Stopped because a background task crashed");
+        assert_eq!(terminal.backend().buffer(), &empty);
+    }
 }
