@@ -122,6 +122,42 @@ impl Drop for Home {
     }
 }
 
+/// Without its settings tmux has keys that reach a shell. A stand-in for tmux says what it got.
+#[test]
+fn the_browser_terminal_starts_only_with_its_settings() {
+    let unit = include_str!("../../../contrib/phone/daily-update-terminal.service");
+    let settings = include_str!("../../../contrib/phone/tmux.conf");
+    let script = unit.split_once("sh -c '").unwrap().1;
+    let script = script.split_once("' \\\n").unwrap().0;
+    // As systemd reads it
+    let script = script.replace("\\\n", " ").replace("$$", "$");
+
+    let home = Home::new("settings");
+    let tmux = home.0.join("tmux");
+    fs::write(&tmux, "#!/bin/sh\necho \"tmux $*\"\n").unwrap();
+    fs::set_permissions(&tmux, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.0.display());
+    let file = home.0.join("tmux.conf");
+    let run = || {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script, "sh"]).arg(&file).arg("app");
+        let output = command.env("PATH", &path).output().unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        (output.status.success(), said)
+    };
+    let refused = (
+        false,
+        format!("{} is missing or was changed\n", file.display()),
+    );
+    assert_eq!(run(), refused);
+    fs::write(&file, "").unwrap();
+    assert_eq!(run(), refused);
+    fs::write(&file, settings).unwrap();
+    let started = "new-session -A -s news app --no-setup";
+    let started = format!("tmux -u -L daily-update -f {} {started}\n", file.display());
+    assert_eq!(run(), (true, started));
+}
+
 /// The address of a proxy that drops every connection
 fn broken_proxy() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();

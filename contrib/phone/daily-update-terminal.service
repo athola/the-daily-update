@@ -4,13 +4,16 @@ Description=The Daily Update in a browser, for Tailscale Serve
 [Service]
 # A socket in a private folder, so other users of this computer cannot pretend to be Tailscale.
 # It answers only requests that Tailscale says who sent.
+# Without its file tmux would start with its usual keys, which reach a shell. So the file is
+# checked each time that the page is opened.
 RuntimeDirectory=daily-update
 RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/env ttyd --interface %t/daily-update/terminal.sock \
   --auth-header Tailscale-User-Login --check-origin --writable --client-option fontSize=13 \
   --client-option rendererType=dom \
-  tmux -L daily-update -f %h/.config/daily-update/tmux.conf \
-  new-session -A -s news %h/.cargo/bin/daily-update --no-setup
+  sh -c 'grep -q "^unbind-key -a -T prefix" "$$1" || { echo "$$1 is missing or was changed"; exit 1; }; \
+    exec tmux -u -L daily-update -f "$$1" new-session -A -s news "$$2" --no-setup' \
+  sh %h/.config/daily-update/tmux.conf %h/.cargo/bin/daily-update
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 
