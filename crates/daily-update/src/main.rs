@@ -25,6 +25,8 @@ use data::db::Database;
 /// must not go on drawing.
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
+const CRASHED: &str = "Stopped because a background task crashed";
+
 /// How long a normal exit may take after a request to stop
 #[cfg(unix)]
 const EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -37,6 +39,10 @@ fn main() -> Result<()> {
     let handle = runtime.handle().clone();
     let runtime = Arc::new(Mutex::new(Some(runtime)));
     let result = handle.block_on(run(&runtime));
+    if let Err(e) = &result {
+        // A timer that runs this has nobody who reads what is printed
+        log::error!("{e:#}");
+    }
     stop(&runtime);
     result
 }
@@ -74,7 +80,16 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Task
     let task = match arguments.next() {
         None => Task::Show { setup: true },
         Some(name) if name == "--no-setup" => Task::Show { setup: false },
-        Some(name) if name == "phone" => Task::Phone(arguments.next().map(PathBuf::from)),
+        Some(name) if name == "phone" => {
+            let folder = arguments.next();
+            // Most likely a wish for help or an unset variable, and not a name
+            let is_mistake =
+                |name: &OsString| name.is_empty() || name.to_string_lossy().starts_with('-');
+            if folder.as_ref().is_some_and(is_mistake) {
+                bail!(USAGE);
+            }
+            Task::Phone(folder.map(PathBuf::from))
+        }
         Some(_) => bail!(USAGE),
     };
     match arguments.next() {
@@ -90,32 +105,46 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
     if let Err(e) = Config::log_path().and_then(|path| logging::start(&path, zone.clone())) {
         eprintln!("Warning: no log will be kept: {e:#}");
     }
-    if let Some(problem) = zone_problem {
-        warn(&problem);
-    }
-
-    let first_run = !Config::config_path()?.exists();
-    let mut config = Config::load()?;
-    if !config.unknown_keys.is_empty() {
-        warn(&format!(
-            "the config file has unknown settings, which are ignored: {}. If setup runs, it \
-             leaves them out and keeps the old file as config.toml.bak",
-            config.unknown_keys.join(", ")
-        ));
-    }
-    for key in config.malformed_env_keys() {
-        warn(&format!(
-            "the environment variable {key} does not hold an API key and is ignored"
-        ));
-    }
-
+    let mut warnings: Vec<String> = zone_problem.into_iter().collect();
     match task {
-        Task::Phone(folder) => return write_phone_page(folder, config, zone, runtime).await,
-        Task::Show { setup: true } => ensure_keys(&mut config, first_run)?,
-        Task::Show { setup: false } => {}
+        Task::Phone(folder) => update_phone_page(folder, zone, warnings, runtime).await,
+        Task::Show { setup } => {
+            let first_run = !Config::config_path()?.exists();
+            let mut config = load_config(&mut warnings)?;
+            if setup {
+                ensure_keys(&mut config, first_run)?;
+            }
+            show(open_app(config, zone)?, runtime).await
+        }
     }
+}
 
-    let mut app = open_app(config, zone)?;
+/// Load the config and report what is wrong with it, after the `warnings` so far
+fn load_config(warnings: &mut Vec<String>) -> Result<Config> {
+    let config = Config::load();
+    if let Ok(config) = &config {
+        if !config.unknown_keys.is_empty() {
+            warnings.push(format!(
+                "the config file has unknown settings, which are ignored: {}. If setup runs, it \
+                 leaves them out and keeps the old file as config.toml.bak",
+                config.unknown_keys.join(", ")
+            ));
+        }
+        for key in config.malformed_env_keys() {
+            warnings.push(format!(
+                "the environment variable {key} does not hold an API key and is ignored"
+            ));
+        }
+    }
+    // Printed before the interface starts, which then covers them
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
+        log::warn!("{warning}");
+    }
+    config
+}
+
+async fn show(mut app: App, runtime: &SharedRuntime) -> Result<()> {
     app.start_fetch();
 
     // `try_init` also makes panics restore the terminal before printing
@@ -137,21 +166,46 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
     }
 }
 
-/// A timer runs this, so there is nobody to ask for keys. The page says which are missing.
-async fn write_phone_page(
+/// Fetch the news once and write the page. A timer runs this, so there is nobody to ask for
+/// keys. The page says which are missing, and also when nothing could be fetched at all.
+async fn update_phone_page(
     folder: Option<PathBuf>,
-    config: Config,
     zone: TimeZone,
+    mut warnings: Vec<String>,
     runtime: &SharedRuntime,
 ) -> Result<()> {
     let folder = match folder {
         Some(folder) => folder,
         None => Config::database_path()?.with_file_name("phone"),
     };
-    let mut app = open_app(config, zone)?;
-    fetch_once(&mut app, runtime).await?;
-    phone::write(&app, &folder)?;
+    // Before anything is fetched for nothing
+    phone::refuse_other_site(&folder)?;
+
+    let opened = load_config(&mut warnings).and_then(|config| open_app(config, zone));
+    let mut app = match opened {
+        Ok(app) => app,
+        Err(e) => {
+            if let Err(e) = phone::write_failure(&folder) {
+                log::error!("The page does not say that the update failed: {e:#}");
+            }
+            return Err(e);
+        }
+    };
+    let end = fetch_once(&mut app, runtime).await;
+    match end {
+        End::Stopped => bail!("Asked to stop before everything was fetched"),
+        End::Crashed => {
+            let missing = "a part of the update crashed, so something can be missing, \
+                           see daily-update.log";
+            warnings.push(missing.to_string());
+        }
+        End::Finished => {}
+    }
+    phone::write(&app, warnings, &folder)?;
     println!("{}", folder.join("index.html").display());
+    if end == End::Crashed {
+        bail!(CRASHED);
+    }
     Ok(())
 }
 
@@ -180,22 +234,33 @@ fn open_app(config: Config, zone: TimeZone) -> Result<App> {
     Ok(App::new(config, db, zone))
 }
 
+/// How a fetch ended
+#[derive(Debug, PartialEq)]
+enum End {
+    Finished,
+    /// A part of it crashed, and the rest is there
+    Crashed,
+    /// Someone asked the program to stop
+    Stopped,
+}
+
 /// Fetch everything and wait for it
-async fn fetch_once(app: &mut App, runtime: &SharedRuntime) -> Result<()> {
+async fn fetch_once(app: &mut App, runtime: &SharedRuntime) -> End {
     watch_for_panics();
     let terminated = watch_for_termination(Arc::clone(runtime));
     app.start_fetch();
     while app.fetching {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if terminated.load(Ordering::Relaxed) {
-            bail!("Asked to stop before everything was fetched");
+            return End::Stopped;
         }
         app.process_fetch_updates();
     }
     if PANICKED.load(Ordering::Relaxed) {
-        bail!("Stopped because a background task crashed");
+        End::Crashed
+    } else {
+        End::Finished
     }
-    Ok(())
 }
 
 /// The time zone to use, and what is wrong with the configured one. A typing error in `TZ`
@@ -219,12 +284,6 @@ fn local_zone(configured: Option<&OsStr>) -> (TimeZone, Option<String>) {
     }
 }
 
-/// Report a problem before the interface starts, which then covers what was printed
-fn warn(message: &str) {
-    eprintln!("Warning: {message}");
-    log::warn!("{message}");
-}
-
 fn watch_for_panics() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -246,7 +305,7 @@ where
 
     while app.is_running() {
         if PANICKED.load(Ordering::Relaxed) {
-            bail!("Stopped because a background task crashed");
+            bail!(CRASHED);
         }
         app.process_fetch_updates();
         terminal.draw(|frame| ui::layout::render(frame, app))?;
@@ -267,16 +326,22 @@ where
     Ok(())
 }
 
-/// Set when the process is asked to stop or its terminal closes
+/// Set when the process is asked to stop or its terminal closes. Ctrl-C asks too, except
+/// while the interface is on screen, which reads it as a key.
 #[cfg(unix)]
 fn watch_for_termination(runtime: SharedRuntime) -> Arc<AtomicBool> {
     use tokio::signal::unix::{signal, SignalKind};
 
     let requested = Arc::new(AtomicBool::new(false));
     // Registered here, so no signal is missed once the interface is on screen
-    let signals = signal(SignalKind::terminate())
-        .and_then(|terminate| Ok((terminate, signal(SignalKind::hangup())?)));
-    let (mut terminate, mut hangup) = match signals {
+    let listen = || -> std::io::Result<_> {
+        Ok((
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    };
+    let (mut terminate, mut hangup, mut interrupt) = match listen() {
         Ok(signals) => signals,
         Err(e) => {
             log::warn!("Requests to stop will end the program without cleaning up: {e}");
@@ -288,6 +353,7 @@ fn watch_for_termination(runtime: SharedRuntime) -> Arc<AtomicBool> {
         tokio::select! {
             _ = terminate.recv() => {}
             _ = hangup.recv() => {}
+            _ = interrupt.recv() => {}
         }
         request.store(true, Ordering::Relaxed);
 
@@ -323,7 +389,13 @@ mod tests {
         assert_eq!(parse(&["phone"]).unwrap(), Task::Phone(None));
         let folder = Task::Phone(Some("site".into()));
         assert_eq!(parse(&["phone", "site"]).unwrap(), folder);
-        for wrong in [&["--help"][..], &["phone", "a", "b"], &["--no-setup", "a"]] {
+        for wrong in [
+            &["--help"][..],
+            &["phone", "a", "b"],
+            &["phone", "--help"],
+            &["phone", ""],
+            &["--no-setup", "a"],
+        ] {
             assert_eq!(parse(wrong).unwrap_err().to_string(), USAGE);
         }
     }
@@ -361,5 +433,9 @@ mod tests {
         let error = result.unwrap_err().to_string();
         assert_eq!(error, "Stopped because a background task crashed");
         assert_eq!(terminal.backend().buffer(), &empty);
+
+        // The page is written with what is there, and says that something is missing
+        let end = fetch_once(&mut app, &SharedRuntime::default()).await;
+        assert_eq!(end, End::Crashed);
     }
 }

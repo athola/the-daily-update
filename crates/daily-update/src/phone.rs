@@ -6,11 +6,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use app::App;
 use data::models::Alerts;
 use jiff::Timestamp;
-use ranking::{Ranked, View};
+use ranking::{Ranked, View, RISING_PACE};
 use serde::Serialize;
 
 /// The files that are the same for everyone
@@ -27,7 +27,12 @@ const FILES: [(&str, &[u8]); 4] = [
 /// Everything the page and the widget show. Times are milliseconds since 1970.
 #[derive(Serialize)]
 struct Today {
+    /// When this file was written, whether or not anything new was fetched
     written: i64,
+    /// When a connector last answered, which is how old the news is
+    fetched: Option<i64>,
+    /// From this pace a story can count as rising
+    rising_pace: f64,
     views: Vec<ViewOfNews>,
     weather: Option<Weather>,
     stocks: Vec<Stock>,
@@ -39,6 +44,8 @@ struct Today {
 struct ViewOfNews {
     name: &'static str,
     stories: Vec<Story>,
+    /// Why there are no stories, if so
+    empty: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +58,8 @@ struct Story {
     source: String,
     why: String,
     published: i64,
+    /// Whether the source gave the date. If not, `published` is when the story was first seen.
+    dated: bool,
     score: Option<u32>,
     comments: Option<u32>,
     /// How fast it takes off, where 1 is usual at its source
@@ -74,13 +83,46 @@ struct Stock {
     name: Option<String>,
     price: Option<f64>,
     change_percent: Option<f64>,
+    fetched: i64,
 }
 
-/// Write the page and its data into a folder, creating it if needed
-pub fn write(app: &App, folder: &Path) -> Result<()> {
+/// Write the page and its data into a folder, creating it if needed. `warnings` are problems
+/// that the app does not know of.
+pub fn write(app: &App, warnings: Vec<String>, folder: &Path) -> Result<()> {
+    let today = serde_json::to_vec(&today(app, warnings))?;
+    write_files(folder, &today)
+}
+
+/// Say on the page that the last try failed. The news on it stays, with its own time.
+pub fn write_failure(folder: &Path) -> Result<()> {
+    let old = fs::read(folder.join("today.json")).ok();
+    let old = old.and_then(|old| serde_json::from_slice(&old).ok());
+    // The reason can hold paths and settings, so it stays in the log
+    let problem = "The last update failed, see daily-update.log";
+    let mut today: serde_json::Value = match old {
+        Some(old) => old,
+        None => serde_json::to_value(Today {
+            written: Timestamp::now().as_millisecond(),
+            fetched: None,
+            rising_pace: RISING_PACE,
+            views: vec![ViewOfNews {
+                name: view_name(View::default()),
+                stories: Vec::new(),
+                empty: Some("No news was saved.".to_string()),
+            }],
+            weather: None,
+            stocks: Vec::new(),
+            problems: Vec::new(),
+        })?,
+    };
+    today["problems"] = [problem].into();
+    write_files(folder, &serde_json::to_vec(&today)?)
+}
+
+fn write_files(folder: &Path, today: &[u8]) -> Result<()> {
     create_private_folder(folder).with_context(|| format!("Failed to create {folder:?}"))?;
-    let today = serde_json::to_vec(&today(app))?;
-    for (name, content) in FILES.into_iter().chain([("today.json", today.as_slice())]) {
+    refuse_other_site(folder)?;
+    for (name, content) in FILES.into_iter().chain([("today.json", today)]) {
         // Replaced in one step, so a phone never reads half a file
         let unfinished = folder.join(format!("{name}.new"));
         write_private(&unfinished, content)
@@ -90,8 +132,22 @@ pub fn write(app: &App, folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A typing error in the folder must not replace the start page of a website
+pub fn refuse_other_site(folder: &Path) -> Result<()> {
+    let page = folder.join("index.html");
+    match fs::read(&page) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("Failed to read {page:?}")),
+        // Any version of the page has this title
+        Ok(old) if String::from_utf8_lossy(&old).contains("<title>The Daily Update</title>") => {
+            Ok(())
+        }
+        Ok(_) => bail!("{page:?} is another website, so nothing is written there"),
+    }
+}
+
 /// Other users of this computer have no business with the reader's interests and stocks. A
-/// folder that exists keeps its rights, since the reader may share it on purpose.
+/// folder that exists keeps its rights, but the files in it are always private.
 fn create_private_folder(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -122,23 +178,28 @@ fn problems(app: &App) -> Vec<String> {
             *error = "failed, see daily-update.log".to_string();
         }
     }
-    let others = [
-        errors.weather.as_deref().map(|e| ("Weather", e)),
-        errors.stocks_panel().map(|e| ("Stocks", e)),
-    ];
-    let others = others.into_iter().flatten();
+    let weather = errors.weather.as_deref().map(|e| ("Weather", e));
+    let stocks = errors.stocks_panel().into_iter().map(|e| ("Stocks", e));
+    let others = weather.into_iter().chain(stocks);
     let mut problems = errors.news_panel();
     problems.extend(others.map(|(what, error)| format!("{what}: {error}")));
     problems
 }
 
-fn today(app: &App) -> Today {
-    let views = app.views().into_iter().map(|view| ViewOfNews {
-        name: view_name(view),
-        stories: app.ranked(view).iter().map(story).collect(),
+fn today(app: &App, mut warnings: Vec<String>) -> Today {
+    let views = app.views().into_iter().map(|view| {
+        let stories: Vec<Story> = app.ranked(view).iter().map(story).collect();
+        ViewOfNews {
+            name: view_name(view),
+            empty: stories.is_empty().then(|| app.why_empty(view).0),
+            stories,
+        }
     });
+    warnings.extend(problems(app));
     Today {
         written: Timestamp::now().as_millisecond(),
+        fetched: app.news_fetched().map(Timestamp::as_millisecond),
+        rising_pace: RISING_PACE,
         views: views.collect(),
         weather: app.weather.as_ref().map(|weather| Weather {
             place: weather.location.clone(),
@@ -156,9 +217,10 @@ fn today(app: &App) -> Today {
                 name: stock.company_name().map(str::to_string),
                 price: stock.price,
                 change_percent: stock.change_percent,
+                fetched: stock.fetched_at.as_millisecond(),
             })
             .collect(),
-        problems: problems(app),
+        problems: warnings,
     }
 }
 
@@ -182,6 +244,7 @@ fn story(ranked: &Ranked) -> Story {
         source: item.publisher().to_string(),
         why: ranked.reasons(),
         published: item.published_at.as_millisecond(),
+        dated: item.dated,
         score: item.score,
         comments: item.comments,
         pace: ranked.pace,
@@ -194,7 +257,7 @@ mod tests {
     use super::*;
     use config::settings::Config;
     use data::db::Database;
-    use data::models::NewsItem;
+    use data::models::{Alert, NewsItem, StockData, WeatherData};
     use data::test_helpers::{
         create_test_news_item, create_test_stock_data, create_test_weather_data,
     };
@@ -209,56 +272,154 @@ mod tests {
     }
 
     fn json_of(app: &App) -> Value {
-        serde_json::to_value(today(app)).unwrap()
+        serde_json::to_value(today(app, Vec::new())).unwrap()
+    }
+
+    /// Where the page and the widget get everything from, so each value is compared
+    #[test]
+    fn the_whole_export_is_as_expected() {
+        let start = Timestamp::now().as_millisecond();
+        let ago = |minutes: i64| start - minutes * 60_000;
+        let time = |minutes| Timestamp::from_millisecond(ago(minutes)).unwrap();
+        let post = |id: &str, minutes, score| NewsItem {
+            connector: "hackernews".to_string(),
+            id: id.to_string(),
+            headline: format!("The <b>{id}</b> story"),
+            url: Some(format!("https://a.example/{id}")),
+            score: Some(score),
+            comments: None,
+            published_at: time(minutes),
+            fetched_at: time(30),
+            ..create_test_news_item("")
+        };
+        let config = "[general]\ndefault_location = 'Boston, MA'
+            [interests.topics]\nhit = 1
+            [[connectors]]\ntype = 'hackernews'\n[[connectors]]\ntype = 'lobsters'";
+        let app = app(config, |db, _| {
+            // Five make clear what is usual, and the sixth stands out
+            let mut posts = vec![post("hit", 300, 900)];
+            posts.extend((1..=5).map(|n| post(&format!("usual {n}"), 300 + n, 10)));
+            db.store_news(&posts).unwrap();
+            db.store_news(&[NewsItem {
+                connector: "lobsters".to_string(),
+                source: None,
+                url: Some("javascript:alert(1)".to_string()),
+                comments: Some(3),
+                dated: false,
+                fetched_at: time(20),
+                ..post("undated", 90, 1)
+            }])
+            .unwrap();
+            db.upsert_weather(&WeatherData {
+                alerts: Alerts::Active(Alert {
+                    title: "Flood Warning".to_string(),
+                    description: "Water".to_string(),
+                    severity: "Severe".to_string(),
+                }),
+                fetched_at: time(40),
+                ..create_test_weather_data("Boston, MA")
+            })
+            .unwrap();
+            for symbol in ["MSFT", "ZZZ"] {
+                db.add_to_watchlist(symbol).unwrap();
+            }
+            db.upsert_stocks(&[
+                StockData {
+                    fetched_at: time(50),
+                    ..create_test_stock_data("MSFT")
+                },
+                StockData {
+                    name: Some("ZZZ".to_string()),
+                    price: None,
+                    change_percent: None,
+                    fetched_at: time(60),
+                    ..create_test_stock_data("ZZZ")
+                },
+            ])
+            .unwrap();
+        });
+
+        let mut today = json_of(&app);
+        let written = today["written"].take().as_i64().unwrap();
+        // The clock can be set back in the meantime
+        assert!((written - start).abs() < 60_000, "{written}");
+
+        let mut views = today["views"].take();
+        let views = views.as_array_mut().unwrap();
+        for (view, name) in views.iter().zip(["For you", "Rising", "Latest"]) {
+            assert_eq!(
+                (&view["name"], &view["empty"]),
+                (&json!(name), &json!(null))
+            );
+            assert_eq!(view["stories"].as_array().unwrap().len(), 7, "{name}");
+        }
+        assert_eq!(views.len(), 3);
+
+        // The pace depends on the moment
+        let mut hit = views[1]["stories"][0].take();
+        let pace = hit["pace"].take().as_f64().unwrap();
+        assert!(pace >= RISING_PACE, "{pace}");
+        let expected = json!({
+            "title": "The <b>hit</b> story", "url": "https://a.example/hit",
+            "from": "hackernews", "source": "Test Source",
+            "why": format!("matches hit · {pace:.1}x the usual pace"),
+            "published": ago(300), "dated": true, "score": 900, "comments": null,
+            "pace": null, "rising": true,
+        });
+        assert_eq!(hit, expected);
+        let mut undated = views[2]["stories"][0].take();
+        for depends_on_the_moment in ["pace", "why"] {
+            undated[depends_on_the_moment].take();
+        }
+        let expected = json!({
+            "title": "The <b>undated</b> story", "url": null,
+            "from": "lobsters", "source": "lobsters", "why": null,
+            "published": ago(90), "dated": false, "score": 1, "comments": 3,
+            "pace": null, "rising": false,
+        });
+        assert_eq!(undated, expected);
+
+        let expected = json!({
+            "written": null, "fetched": ago(20), "rising_pace": 3.0, "views": null,
+            "weather": {
+                "place": "Boston, MA", "fahrenheit": 72.5, "condition": "Sunny",
+                "alert": "Flood Warning", "alerts_unknown": false, "fetched": ago(40),
+            },
+            "stocks": [
+                {"symbol": "MSFT", "name": "MSFT Inc.", "price": 150.0, "change_percent": 1.5,
+                 "fetched": ago(50)},
+                {"symbol": "ZZZ", "name": null, "price": null, "change_percent": null,
+                 "fetched": ago(60)},
+            ],
+            "problems": [],
+        });
+        assert_eq!(today, expected);
     }
 
     #[test]
-    fn holds_every_view_and_panel() {
-        let app = app("[[connectors]]\ntype = 'hackernews'", |db, config| {
-            let item = NewsItem {
-                connector: "hackernews".to_string(),
-                url: Some("https://a.example/1".to_string()),
-                score: Some(12),
-                comments: Some(3),
-                ..create_test_news_item("A <b>story</b>")
-            };
-            db.store_news(&[item]).unwrap();
-            let place = &config.general.default_location;
-            db.upsert_weather(&create_test_weather_data(place)).unwrap();
-            db.set_watchlist(&["MSFT".to_string()]).unwrap();
-            db.upsert_stocks(&[create_test_stock_data("MSFT")]).unwrap();
+    fn missing_data_is_not_shown_as_no_news() {
+        let app = app("[general]\ndefault_location = 'Boston, MA'", |db, _| {
+            db.upsert_weather(&WeatherData {
+                alerts: Alerts::Unknown,
+                ..create_test_weather_data("Boston, MA")
+            })
+            .unwrap();
         });
-        let before = app.view;
         let today = json_of(&app);
-
-        let views = today["views"].as_array().unwrap();
-        let names: Vec<&Value> = views.iter().map(|view| &view["name"]).collect();
-        assert_eq!(names, ["For you", "Rising", "Latest"]);
-        for view in views {
-            let story = &view["stories"][0];
-            assert_eq!(story["title"], "A <b>story</b>");
-            assert_eq!(story["url"], "https://a.example/1");
-            assert_eq!(story["from"], "hackernews");
-            assert_eq!(
-                (&story["score"], &story["comments"]),
-                (&json!(12), &json!(3))
-            );
-        }
-        assert_eq!(
-            today["weather"]["place"],
-            app.config.general.default_location
-        );
-        assert_eq!(today["stocks"][0]["symbol"], "MSFT");
-        assert_eq!(today["stocks"][0]["price"], 150.0);
-        assert_eq!(today["problems"], json!([]));
-        assert_eq!(app.view, before);
+        assert_eq!(today["fetched"], json!(null));
+        assert_eq!(today["weather"]["alert"], json!(null));
+        assert_eq!(today["weather"]["alerts_unknown"], json!(true));
+        let why = "No sources. Add [[connectors]] to the config file.";
+        assert_eq!(today["views"][0]["empty"], why);
     }
 
     #[test]
     fn github_adds_its_view() {
-        let app = app("[github]\nuser = 'someone'", |_, _| ());
+        let config = "[github]\nuser = 'someone'\n[[connectors]]\ntype = 'hackernews'";
+        let app = app(config, |_, _| ());
         let today = json_of(&app);
         assert_eq!(today["views"][3]["name"], "Projects");
+        assert_eq!(today["views"][3]["empty"], "No GitHub projects were found.");
     }
 
     #[test]
@@ -300,19 +461,94 @@ mod tests {
             format!("notes: {hidden}"),
             format!("tracker: {hidden}"),
         ];
-        assert_eq!(today(&app).problems, expected);
+        assert_eq!(today(&app, Vec::new()).problems, expected);
+    }
+
+    /// A folder for one test, which is removed after it
+    struct Folder(std::path::PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("daily-phone-{}-{name}", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+
+        fn write(&self) {
+            write(&app("", |_, _| ()), Vec::new(), &self.0).unwrap();
+        }
+
+        fn today(&self) -> Value {
+            serde_json::from_slice(&fs::read(self.0.join("today.json")).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     #[cfg(unix)]
     fn only_the_owner_can_read_the_files() {
         use std::os::unix::fs::PermissionsExt;
-        let folder = std::env::temp_dir().join(format!("daily-phone-{}", std::process::id()));
-        write(&app("", |_, _| ()), &folder).unwrap();
+        let folder = Folder::new("rights");
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let modes = (mode(&folder), mode(&folder.join("today.json")));
-        fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(modes, (0o700, 0o600));
+        folder.write();
+        assert_eq!(mode(&folder.0), 0o700);
+
+        // Left by a run that was interrupted, with the wrong rights
+        let leftover = folder.0.join("today.json.new");
+        fs::write(&leftover, "half").unwrap();
+        fs::set_permissions(&leftover, PermissionsExt::from_mode(0o644)).unwrap();
+        folder.write();
+        assert!(!leftover.exists());
+        for (name, _) in FILES.into_iter().chain([("today.json", &b""[..])]) {
+            assert_eq!(mode(&folder.0.join(name)), 0o600, "{name}");
+        }
+        assert_eq!(folder.today()["problems"], json!([]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_phone_that_is_reading_gets_the_whole_old_file() {
+        use std::io::Read;
+        let folder = Folder::new("replace");
+        folder.write();
+        let old = fs::read(folder.0.join("today.json")).unwrap();
+        let mut reader = fs::File::open(folder.0.join("today.json")).unwrap();
+        write_files(&folder.0, b"{}").unwrap();
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, old);
+        assert_eq!(folder.today(), json!({}));
+    }
+
+    #[test]
+    fn another_website_is_not_replaced() {
+        let folder = Folder::new("site");
+        fs::create_dir_all(&folder.0).unwrap();
+        let page = folder.0.join("index.html");
+        fs::write(&page, "<title>My garden</title>").unwrap();
+        let error = write(&app("", |_, _| ()), Vec::new(), &folder.0).unwrap_err();
+        assert!(error.to_string().contains("another website"), "{error}");
+        assert_eq!(fs::read(&page).unwrap(), b"<title>My garden</title>");
+        assert!(!folder.0.join("today.json").exists());
+    }
+
+    #[test]
+    fn a_failure_is_reported_beside_the_old_news() {
+        let folder = Folder::new("failure");
+        let failed = json!(["The last update failed, see daily-update.log"]);
+        write_failure(&folder.0).unwrap();
+        assert_eq!(folder.today()["problems"], failed);
+        assert_eq!(folder.today()["views"][0]["empty"], "No news was saved.");
+
+        folder.write();
+        let mut expected = folder.today();
+        expected["problems"] = failed;
+        write_failure(&folder.0).unwrap();
+        assert_eq!(folder.today(), expected);
     }
 
     #[test]
@@ -324,6 +560,6 @@ mod tests {
         app.errors.weather = Some("no key".into());
         app.errors.stocks = Some("limit reached".into());
         let expected = ["lobsters: down", "Weather: no key", "Stocks: limit reached"];
-        assert_eq!(today(&app).problems, expected);
+        assert_eq!(today(&app, Vec::new()).problems, expected);
     }
 }

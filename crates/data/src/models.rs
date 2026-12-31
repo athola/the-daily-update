@@ -213,6 +213,15 @@ impl StockData {
     }
 }
 
+/// The stocks to show prices of
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watchlist {
+    /// In display order
+    pub symbols: Vec<String>,
+    /// Symbols that the user removed, so headlines don't add them back
+    pub dismissed: Vec<String>,
+}
+
 /// Available stock for the stock browser
 #[derive(Debug, Clone)]
 pub struct AvailableStock {

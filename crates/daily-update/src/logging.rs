@@ -1,9 +1,8 @@
 //! Log file for problems that happen while the interface is on screen
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use jiff::{tz::TimeZone, Timestamp};
@@ -26,8 +25,9 @@ const OWN_CRATES: &[&str] = &[
     "ranking",
 ];
 
+/// Opens the file for each message, because another process can have set it aside
 struct FileLog {
-    file: Mutex<File>,
+    path: PathBuf,
     zone: TimeZone,
 }
 
@@ -39,31 +39,40 @@ impl Log for FileLog {
 
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
-            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
             let time = self.zone.to_datetime(Timestamp::now());
             let time = time.strftime("%Y-%m-%d %H:%M:%S");
-            // A failure to log has nowhere to be reported
-            let _ = writeln!(file, "{time} {} {}", record.level(), record.args());
+            let line = format!("{time} {} {}\n", record.level(), record.args());
+            // In one piece, so that two processes do not mix their lines. A failure to log has
+            // nowhere to be reported.
+            let _ = append_to(&self.path).and_then(|mut file| file.write_all(line.as_bytes()));
         }
     }
 
     fn flush(&self) {}
 }
 
-fn open(path: &Path, zone: TimeZone) -> Result<FileLog> {
-    if fs::metadata(path).is_ok_and(|log| log.len() >= MAX_BYTES) {
-        fs::rename(path, path.with_extension("log.old"))
-            .with_context(|| format!("Failed to rename {path:?}"))?;
-    }
+fn append_to(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options
-        .open(path)
-        .with_context(|| format!("Failed to open {path:?}"))?;
+    options.open(path)
+}
+
+fn open(path: &Path, zone: TimeZone) -> Result<FileLog> {
+    let is_full = || fs::metadata(path).is_ok_and(|log| log.len() >= MAX_BYTES);
+    let file = append_to(path).with_context(|| format!("Failed to open {path:?}"))?;
+    if is_full() {
+        // Another process can start now too. The one that waits finds a new log, and must not
+        // set that aside.
+        let _ = file.lock();
+        if is_full() {
+            fs::rename(path, path.with_extension("log.old"))
+                .with_context(|| format!("Failed to rename {path:?}"))?;
+        }
+    }
     Ok(FileLog {
-        file: Mutex::new(file),
+        path: path.to_path_buf(),
         zone,
     })
 }
@@ -93,6 +102,12 @@ mod tests {
             record.target(target).level(log::Level::Warn);
             log.log(&record.args(format_args!("{text}")).build());
         }
+        // Another process sets the log aside, and the first goes on in the new one
+        fs::write(&path, vec![b'y'; MAX_BYTES as usize]).unwrap();
+        open(&path, TimeZone::UTC).unwrap();
+        let mut record = Record::builder();
+        record.target("app").level(log::Level::Warn);
+        log.log(&record.args(format_args!("ours")).build());
         // A second start continues the same file
         let again = open(&path, TimeZone::UTC).unwrap();
         let mut record = Record::builder();

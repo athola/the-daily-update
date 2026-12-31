@@ -50,6 +50,27 @@ impl Home {
         command
     }
 
+    /// Write a config file where the program looks for it
+    fn configure(&self, content: &str) {
+        let dirs = [
+            ".config/daily-update",
+            "Library/Application Support/daily-update",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(self.0.join(dir)).unwrap();
+            fs::write(self.0.join(dir).join("config.toml"), content).unwrap();
+        }
+    }
+
+    /// The process id that an `ENDLESS` connector wrote
+    #[track_caller]
+    fn wait_for_pid(&self) -> String {
+        wait_until("the program was started", || {
+            self.read("pid").is_some_and(|pid| pid.ends_with('\n'))
+        });
+        self.read("pid").unwrap().trim().to_string()
+    }
+
     fn has_config(&self) -> bool {
         self.read("config.toml").is_some()
     }
@@ -74,6 +95,26 @@ impl Home {
         find(&self.0, name)
     }
 }
+
+/// Whether a process has not ended
+fn is_running(pid: &str) -> bool {
+    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+#[track_caller]
+fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < TIMEOUT, "still not: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A connector whose program writes its process id and then never answers
+const ENDLESS: &str = "\n[[connectors]]\ntype = 'command'\ncommand = 'sh'\n\
+                       args = ['-c', 'echo $$ > \"$HOME/pid\"; exec sleep 60']\n";
 
 impl Drop for Home {
     fn drop(&mut self) {
@@ -240,10 +281,11 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     session.wait_for(LEAVE_ALTERNATE_SCREEN);
 
     let database = home.find("data.db").unwrap();
-    let old = NewsItem {
+    let aged = |days: i64| NewsItem {
         connector: "gone".to_string(),
-        published_at: Timestamp::now() - SignedDuration::from_hours(24 * 8),
-        fetched_at: Timestamp::now() - SignedDuration::from_hours(24 * 8),
+        id: format!("{days} days"),
+        published_at: Timestamp::now() - SignedDuration::from_hours(24 * days),
+        fetched_at: Timestamp::now() - SignedDuration::from_hours(24 * days),
         ..create_test_news_item("Old")
     };
     let stored = || {
@@ -252,8 +294,11 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
         news.unwrap().len()
     };
     let db = Database::open(&database).unwrap();
-    db.store_news(&[old]).unwrap();
-    assert_eq!(stored(), 1);
+    // The older of them can no longer be browsed
+    for days in [8, 6] {
+        db.store_news(&[aged(days)]).unwrap();
+    }
+    assert_eq!(stored(), 2);
     // A later fetch of that connector, so that the story is not among its latest
     db.set_batch_time("gone", Timestamp::now()).unwrap();
     drop(db);
@@ -266,7 +311,7 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
         assert!(session.wait_for_exit().success(), "{signal:?}");
         session.wait_for(LEAVE_ALTERNATE_SCREEN);
     }
-    assert_eq!(stored(), 0, "old news is deleted at startup");
+    assert_eq!(stored(), 1, "old news is deleted at startup");
 }
 
 /// Reading from a closed terminal never returns and printing to one fails, so neither the
@@ -302,34 +347,15 @@ fn closing_the_terminal_stops_the_programs_that_fetch_stories() {
     assert!(session.wait_for_exit().success());
 
     let config = home.find("config.toml").unwrap();
-    let entry = "\n[[connectors]]\ntype = 'command'\ncommand = 'sh'\n\
-                 args = ['-c', 'echo $$ > \"$HOME/pid\"; exec sleep 60']\n";
-    let content = fs::read_to_string(&config).unwrap() + entry;
+    let content = fs::read_to_string(&config).unwrap() + ENDLESS;
     fs::write(&config, content).unwrap();
 
     let mut session = Session::start(home.command(Some("key")), true);
     session.wait_for("STOCKS");
-    let start = Instant::now();
-    let pid = loop {
-        match home.read("pid") {
-            Some(pid) if pid.ends_with('\n') => break pid,
-            _ => std::thread::sleep(Duration::from_millis(20)),
-        }
-        assert!(start.elapsed() < TIMEOUT, "the program was not started");
-    };
+    let pid = home.wait_for_pid();
     session.close_terminal();
     session.wait_for_exit();
-    let running = || {
-        let ps = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
-            .output();
-        let state = String::from_utf8(ps.unwrap().stdout).unwrap();
-        !state.trim().is_empty() && !state.trim().starts_with('Z')
-    };
-    while running() {
-        assert!(start.elapsed() < TIMEOUT, "{pid} is still running");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until("the program has ended", || !is_running(&pid));
 }
 
 #[test]
@@ -421,6 +447,68 @@ fn the_phone_page_is_written_without_a_terminal_and_keeps_saved_stories() {
         name.to_string_lossy().contains("new")
     });
     assert_eq!(unfinished.count(), 0);
+}
+
+/// Ctrl-C included, which a terminal sends as a signal while there is no interface
+#[test]
+fn stopping_the_phone_page_changes_nothing_and_stops_programs() {
+    let home = Home::new("phone-stop");
+    let folder = home.0.join("site");
+    let phone = || {
+        let mut command = home.command(None);
+        command.arg("phone").arg(&folder).stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command
+    };
+    home.configure("connectors = []");
+    assert!(phone().status().unwrap().success());
+    let today = fs::read(folder.join("today.json")).unwrap();
+
+    home.configure(ENDLESS);
+    for signal in [Signal::TERM, Signal::INT] {
+        let mut child = phone().spawn().unwrap();
+        let pid = home.wait_for_pid();
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1), "{signal:?}");
+        wait_until("the program has ended", || !is_running(&pid));
+        assert_eq!(fs::read(folder.join("today.json")).unwrap(), today);
+        fs::remove_file(home.0.join("pid")).unwrap();
+    }
+    let log = home.read("daily-update.log").unwrap();
+    assert!(log.contains("ERROR Asked to stop"), "{log}");
+}
+
+#[test]
+fn the_phone_page_goes_beside_the_database_and_names_what_is_wrong_with_the_config() {
+    let home = Home::new("phone-config");
+    home.configure("connectors = []\n[general]\nvim = true");
+    let run = || {
+        let mut command = home.command(None);
+        command.env("NEWS_API_KEY", "not a key").arg("phone");
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+    let output = run();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{message}");
+    let page = home.find("data.db").unwrap().with_file_name("phone");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(Path::new(printed.trim()), page.join("index.html"));
+
+    let today = home.read("today.json").unwrap();
+    for text in ["ignored: general.vim.", "NEWS_API_KEY does not hold"] {
+        assert!(message.contains(text), "{message}");
+        assert!(today.contains(text), "{today}");
+    }
+
+    // An error that stops everything is in the log, and the page says that there is one
+    home.configure("connectors = 'SECRET'");
+    let output = run();
+    assert_eq!(output.status.code(), Some(1));
+    let today = home.read("today.json").unwrap();
+    assert!(today.contains("The last update failed"), "{today}");
+    let log = home.read("daily-update.log").unwrap();
+    assert!(log.contains(" ERROR "), "{log}");
+    assert!(!(log + &today).contains("SECRET"));
 }
 
 #[test]

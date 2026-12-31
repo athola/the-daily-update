@@ -9,7 +9,7 @@ use api::stocks::POPULAR_STOCKS;
 use config::feed::{ConnectorConfig, NEWSAPI};
 use config::settings::{default_watchlist, Config};
 use data::db::Database;
-use data::models::{AvailableStock, NewsItem, StockData, WeatherData};
+use data::models::{AvailableStock, NewsItem, StockData, Watchlist, WeatherData};
 use fetch::background::{
     BackgroundFetcher, FetchRequest, FetchSource, FetchUpdate, SharedDatabase,
 };
@@ -25,11 +25,25 @@ pub const NEWS_HISTORY_DAYS: u32 = 7;
 /// Stories of a past day to choose from. It collects them from many fetches.
 const MAX_PAST_NEWS_ITEMS: usize = 1000;
 
+/// How often to look for what another process stored
+const LOOK_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
+
 const ONE_DAY: SignedDuration = SignedDuration::from_hours(24);
 
 /// Starts a fetch in the background
 type StartFetch =
     Box<dyn Fn(FetchRequest, SharedDatabase, mpsc::Sender<FetchUpdate>) -> JoinHandle<()>>;
+
+/// What another process can have changed
+struct Stored {
+    /// Connectors that answered after the last answer known here, with the time
+    news_times: HashMap<String, Timestamp>,
+    /// Their latest stories
+    news: Vec<NewsItem>,
+    weather: Option<WeatherData>,
+    watchlist: Watchlist,
+    stocks: Vec<StockData>,
+}
 
 pub struct App {
     running: bool,
@@ -39,6 +53,8 @@ pub struct App {
     pub news: Vec<Ranked>,
     /// The latest stories of every connector, unordered
     latest_news: Vec<NewsItem>,
+    /// When each connector last answered
+    news_times: HashMap<String, Timestamp>,
     /// The stories of `selected_date`, unordered
     past_news: Vec<NewsItem>,
     /// How the news is ordered
@@ -58,6 +74,8 @@ pub struct App {
     pub watchlist: Vec<String>,
     /// Whether the stored watchlist was read. If not, it must not be replaced.
     watchlist_loaded: bool,
+    /// Whether the watchlist holds first-run defaults that could not be stored
+    defaults_unsaved: bool,
     /// Symbols the user removed, which headlines must not add back
     dismissed: Vec<String>,
     pub news_selected: usize,
@@ -80,6 +98,8 @@ pub struct App {
     pub selected_date: Option<Date>,
     /// The clock, which tests replace
     now: fn() -> Timestamp,
+    /// When the database was last read for what another process stored
+    looked: Timestamp,
     /// Where days begin and end
     zone: TimeZone,
 }
@@ -129,8 +149,9 @@ impl PanelErrors {
             .collect()
     }
 
-    pub fn stocks_panel(&self) -> Option<&str> {
-        self.watchlist.as_deref().or(self.stocks.as_deref())
+    pub fn stocks_panel(&self) -> Vec<&str> {
+        let errors = [&self.watchlist, &self.stocks];
+        errors.into_iter().filter_map(|e| e.as_deref()).collect()
     }
 }
 
@@ -138,6 +159,7 @@ impl App {
     pub fn new(config: Config, db: Database, zone: TimeZone) -> Self {
         let mut errors = PanelErrors::default();
         let latest_news = or_report(db.get_latest_news(), &mut errors.news, "Saved news");
+        let news_times = or_report(db.get_batch_times(), &mut errors.news, "Saved news");
         let mut profile = Profile::new(&config);
         if let Some(user) = config.github.user() {
             let projects = db.get_projects(user);
@@ -149,24 +171,30 @@ impl App {
             "Saved weather",
         );
 
-        let stored = db
-            .get_watchlist()
-            .and_then(|watchlist| Ok((watchlist, db.get_dismissed_symbols()?)));
+        let stored = db.get_watchlist_and_dismissed();
         let watchlist_loaded = stored.is_ok();
-        let (watchlist, dismissed) = match stored {
+        let mut defaults_unsaved = false;
+        let Watchlist {
+            symbols: watchlist,
+            dismissed,
+        } = match stored {
             // Never set up. A list the user emptied has dismissed symbols instead.
-            Ok((symbols, dismissed)) if symbols.is_empty() && dismissed.is_empty() => {
-                let defaults = configured_watchlist(&config);
-                if let Err(e) = db.set_watchlist(&defaults) {
-                    errors.watchlist = Some(logged(format!("Watchlist not saved: {}", e)));
-                }
-                (defaults, dismissed)
+            Ok(stored) if stored == Watchlist::default() => {
+                let symbols = configured_watchlist(&config);
+                db.change_watchlist(&symbols, &[]).unwrap_or_else(|e| {
+                    defaults_unsaved = true;
+                    errors.watchlist = Some(logged(format!("Watchlist not saved: {e}")));
+                    Watchlist { symbols, ..stored }
+                })
             }
             Ok(stored) => stored,
             // Show the defaults, but leave the stored list alone
             Err(e) => {
-                errors.watchlist = Some(logged(format!("Watchlist not loaded: {}", e)));
-                (configured_watchlist(&config), Vec::new())
+                errors.watchlist = Some(logged(format!("Watchlist not loaded: {e}")));
+                Watchlist {
+                    symbols: configured_watchlist(&config),
+                    dismissed: Vec::new(),
+                }
             }
         };
         let stocks = or_report(
@@ -191,6 +219,7 @@ impl App {
             db: Arc::new(Mutex::new(db)),
             news: Vec::new(),
             latest_news,
+            news_times,
             past_news: Vec::new(),
             view: View::default(),
             connector: None,
@@ -200,6 +229,7 @@ impl App {
             stocks,
             watchlist,
             watchlist_loaded,
+            defaults_unsaved,
             dismissed,
             news_selected: 0,
             active_panel: Panel::News,
@@ -216,6 +246,7 @@ impl App {
             pending_symbols: Vec::new(),
             selected_date: None,
             now: Timestamp::now,
+            looked: Timestamp::now(),
             zone,
         };
         app.order_news();
@@ -269,12 +300,93 @@ impl App {
                 }
             }
         }
+        self.take_over_stored_data();
         self.update_story_weather();
+    }
+
+    /// Show what another process stored, such as the timer behind the phone page. An app that
+    /// is always open would otherwise show the news of the day it was started, and fetching by
+    /// itself would use up the sources' daily limits.
+    fn take_over_stored_data(&mut self) {
+        let now = (self.now)();
+        // The clock can be set back
+        if self.fetching || (now - self.looked).abs() < LOOK_INTERVAL {
+            return;
+        }
+        self.looked = now;
+        let location = &self.config.general.default_location;
+        let read = |db: &Database| {
+            let news_times = db.get_batch_times()?;
+            let is_newer = |name: &str| news_times.get(name) > self.news_times.get(name);
+            let newer: Vec<String> = self
+                .connector_names()
+                .filter(|name| is_newer(name))
+                .map(String::from)
+                .collect();
+            let mut news = Vec::new();
+            if !newer.is_empty() {
+                news = db.get_latest_news()?;
+                news.retain(|item| newer.contains(&item.connector));
+            }
+            let newer = newer.into_iter().map(|name| {
+                let answered = news_times[&name];
+                (name, answered)
+            });
+            Ok(Stored {
+                news_times: newer.collect(),
+                news,
+                weather: db.get_weather(location)?,
+                watchlist: db.get_watchlist_and_dismissed()?,
+                stocks: db.get_watchlist_stocks()?,
+            })
+        };
+        let stored: Result<Stored, Box<dyn std::error::Error + Send + Sync>> = read(&self.db());
+        match stored {
+            Ok(stored) => self.take_over(stored),
+            Err(e) => log::warn!("Saved data not read again: {e}"),
+        }
+    }
+
+    fn take_over(&mut self, stored: Stored) {
+        if !stored.news_times.is_empty() {
+            for name in stored.news_times.keys() {
+                self.latest_news.retain(|item| item.connector != *name);
+                self.errors.connectors.remove(name);
+            }
+            self.latest_news.extend(stored.news);
+            self.news_times.extend(stored.news_times);
+            self.load_past_news();
+            self.reorder_around_selection();
+        }
+
+        let shown = self.weather.as_ref();
+        if let Some(mut weather) = stored.weather {
+            if shown.is_none_or(|shown| shown.fetched_at < weather.fetched_at) {
+                // It is stored under the name in the config, not the provider's
+                if let Some(shown) = shown {
+                    weather.location = shown.location.clone();
+                }
+                self.weather = Some(weather);
+                self.errors.weather = None;
+            }
+        }
+
+        if self.watchlist_loaded && !self.defaults_unsaved {
+            self.follow_watchlist(stored.watchlist);
+        }
+        let latest = |stocks: &[StockData]| stocks.iter().map(|stock| stock.fetched_at).max();
+        if latest(&stored.stocks) > latest(&self.stocks) {
+            self.stocks = stored.stocks;
+            self.errors.stocks = None;
+            self.sort_stocks();
+        }
     }
 
     fn apply_update(&mut self, update: FetchUpdate) {
         match update {
             FetchUpdate::NewsUpdated(connector, items) => {
+                let answered = items.first().map_or_else(self.now, |item| item.fetched_at);
+                self.news_times.insert(connector.clone(), answered);
                 self.latest_news.retain(|item| item.connector != connector);
                 self.latest_news.extend(items);
                 self.errors.news = None;
@@ -435,32 +547,54 @@ impl App {
             return;
         }
 
-        // The browser lists the current watchlist first, in order, so this keeps its order
-        let new_watchlist: Vec<String> = self
-            .stock_browser
-            .available
-            .iter()
-            .filter(|s| s.in_watchlist)
-            .map(|s| s.symbol.clone())
-            .collect();
+        // Only what was changed here, because another process can have changed the rest
+        let is_known = |symbol: &String| !self.defaults_unsaved && self.watchlist.contains(symbol);
+        let listed = self.stock_browser.available.iter();
+        let (ticked, unticked): (Vec<_>, Vec<_>) = listed.partition(|stock| stock.in_watchlist);
+        let symbols = |stocks: Vec<&AvailableStock>, changed: &dyn Fn(&String) -> bool| {
+            let symbols = stocks.into_iter().map(|stock| stock.symbol.clone());
+            symbols.filter(changed).collect::<Vec<String>>()
+        };
+        let added = symbols(ticked, &|symbol| !is_known(symbol));
+        let removed = symbols(unticked, &|symbol| self.watchlist.contains(symbol));
 
-        let saved = self.db().set_watchlist(&new_watchlist);
+        let saved = self.db().change_watchlist(&added, &removed);
         match saved {
-            Ok(dismissed) => self.dismissed = dismissed,
+            Ok(watchlist) => {
+                self.follow_watchlist(watchlist);
+            }
             Err(e) => {
                 let error = logged(format!("Watchlist not saved: {e}"));
                 self.stock_browser.error = Some(error);
                 return;
             }
         }
-
+        self.defaults_unsaved = false;
         self.errors.watchlist = None;
-        self.watchlist = new_watchlist;
-        // The refresh may fail, and removed stocks should go either way
-        self.stocks.retain(|s| self.watchlist.contains(&s.symbol));
         self.stock_browser_open = false;
 
         self.start_fetch();
+    }
+
+    /// Use the watchlist as it is stored now, also in an open browser. Returns the symbols
+    /// that were not known here.
+    fn follow_watchlist(&mut self, stored: Watchlist) -> Vec<String> {
+        let old = std::mem::replace(&mut self.watchlist, stored.symbols);
+        self.dismissed = stored.dismissed;
+        for symbol in &old {
+            if !self.watchlist.contains(symbol) {
+                self.stock_browser.set(symbol, false);
+                // The refresh may fail, and removed stocks should go either way
+                self.stocks.retain(|stock| stock.symbol != *symbol);
+            }
+        }
+        let mut added = self.watchlist.clone();
+        added.retain(|symbol| !old.contains(symbol));
+        for symbol in &added {
+            // An open browser would otherwise remove the symbol again on save
+            self.stock_browser.set(symbol, true);
+        }
+        added
     }
 
     fn order_news(&mut self) {
@@ -484,8 +618,25 @@ impl App {
         rank(&shown, &self.profile, view, source, MAX_NEWS_ITEMS, now)
     }
 
-    /// Say why no stories are shown
+    /// When a connector last answered. Those that did not are in `errors`.
+    pub fn news_fetched(&self) -> Option<Timestamp> {
+        let times = self.connector_names();
+        times
+            .filter_map(|name| self.news_times.get(name))
+            .max()
+            .copied()
+    }
+
+    /// Say why no stories are shown, and what can help
     pub fn why_no_news(&self) -> String {
+        match self.why_empty(self.view) {
+            (why, true) => format!("{why} Press 'r' to refresh."),
+            (why, false) => why,
+        }
+    }
+
+    /// Why a view has no stories, and whether a refresh can help
+    pub fn why_empty(&self, view: View) -> (String, bool) {
         let source = self.connector.as_deref();
         let is_from_source = |item: &&NewsItem| match source {
             Some(source) => item.connector == source,
@@ -497,15 +648,17 @@ impl App {
         };
         let from_source = source.map_or(String::new(), |source| format!(" from {source}"));
 
-        if self.errors.past_news.is_some() {
+        let mut refresh_helps = false;
+        let why = if self.errors.past_news.is_some() {
             "The headlines for this day could not be loaded.".to_string()
         } else if self.connector_names().next().is_none() {
             "No sources. Add [[connectors]] to the config file.".to_string()
-        } else if self.view == View::Projects && !self.profile.has_projects() {
-            "No GitHub projects were found. Press 'r' to look again.".to_string()
+        } else if view == View::Projects && !self.profile.has_projects() {
+            refresh_helps = true;
+            "No GitHub projects were found.".to_string()
         } else if stories.iter().any(|item| is_from_source(&item)) {
             // They were left out by the order, and only muting and projects do that
-            if self.view == View::Projects {
+            if view == View::Projects {
                 format!("No stories{from_source} fit your GitHub projects.")
             } else {
                 format!("All stories{from_source} are hidden by your muted words.")
@@ -513,8 +666,10 @@ impl App {
         } else if self.selected_date.is_some() {
             format!("No headlines{from_source} were saved for this day.")
         } else {
-            format!("No news{from_source}. Press 'r' to refresh.")
-        }
+            refresh_helps = true;
+            format!("No news{from_source}.")
+        };
+        (why, refresh_helps)
     }
 
     /// Order the stories again after some arrived. The selection stays on its story, so
@@ -744,22 +899,28 @@ impl App {
             return added;
         }
 
-        // All of it, because saving the defaults at startup can have failed
-        let watchlist = [self.watchlist.as_slice(), &added].concat();
-        let saved = self.db().extend_watchlist(&watchlist);
-        if let Err(e) = saved {
-            let symbols = added.join(", ");
-            let error = format!("{symbols} not added to watchlist: {e}");
-            self.errors.watchlist = Some(logged(error));
-            return Vec::new();
+        let saved = {
+            let db = self.db();
+            // Saving the defaults at startup can have failed
+            let defaults = match self.defaults_unsaved {
+                true => db.change_watchlist(&self.watchlist, &[]).map(|_| ()),
+                false => Ok(()),
+            };
+            defaults.and_then(|()| db.suggest_to_watchlist(&added))
+        };
+        match saved {
+            Ok(watchlist) => {
+                self.defaults_unsaved = false;
+                self.errors.watchlist = None;
+                self.follow_watchlist(watchlist)
+            }
+            Err(e) => {
+                let symbols = added.join(", ");
+                let error = format!("{symbols} not added to watchlist: {e}");
+                self.errors.watchlist = Some(logged(error));
+                Vec::new()
+            }
         }
-        self.errors.watchlist = None;
-        self.watchlist = watchlist;
-        for symbol in &added {
-            // An open browser would otherwise remove the symbol again on save
-            self.stock_browser.select(symbol);
-        }
-        added
     }
 }
 
@@ -835,14 +996,14 @@ impl StockBrowserState {
         }
     }
 
-    /// Tick a symbol, listing it first if needed
-    fn select(&mut self, symbol: &str) {
+    /// Tick or untick a symbol, listing it first if needed
+    fn set(&mut self, symbol: &str, in_watchlist: bool) {
         match self.available.iter_mut().find(|s| s.symbol == symbol) {
-            Some(stock) => stock.in_watchlist = true,
+            Some(stock) => stock.in_watchlist = in_watchlist,
             None => self.available.push(AvailableStock {
                 symbol: symbol.to_string(),
                 name: String::new(),
-                in_watchlist: true,
+                in_watchlist,
             }),
         }
     }
@@ -1425,6 +1586,31 @@ mod tests {
         assert_eq!(rising[0].item.headline, "Fast");
     }
 
+    /// Failed refreshes must not make old news look new
+    #[test]
+    fn news_is_as_old_as_the_last_answer_of_a_connector_in_use() {
+        let at = |hour| midnight() + SignedDuration::from_hours(hour);
+        let db = Database::in_memory().unwrap();
+        db.set_batch_time("one", at(2)).unwrap();
+        db.set_batch_time("removed", at(9)).unwrap();
+        let mut app = two_site_app(db);
+        app.now = evening;
+        assert_eq!(app.news_fetched(), Some(at(2)));
+
+        deliver(&mut app, vec![failed("one", "down"), failed("two", "down")]);
+        assert_eq!(app.news_fetched(), Some(at(2)));
+
+        let story = NewsItem {
+            fetched_at: at(5),
+            ..post("two", "New", 5, 1)
+        };
+        deliver(&mut app, vec![posts("two", vec![story])]);
+        assert_eq!(app.news_fetched(), Some(at(5)));
+        // An answer without stories is an answer
+        deliver(&mut app, vec![posts("one", Vec::new())]);
+        assert_eq!(app.news_fetched(), Some(evening()));
+    }
+
     #[test]
     fn an_empty_list_says_why() {
         let mut app = two_site_app(Database::in_memory().unwrap());
@@ -1446,7 +1632,7 @@ mod tests {
         assert_eq!(app.why_no_news(), muted);
 
         app.view = View::Projects;
-        let none = "No GitHub projects were found. Press 'r' to look again.";
+        let none = "No GitHub projects were found. Press 'r' to refresh.";
         assert_eq!(app.why_no_news(), none);
         app.profile.set_projects(&[Project {
             name: "app".to_string(),
@@ -1672,7 +1858,9 @@ mod tests {
         assert!(app.errors.stocks.is_none());
 
         // Prices say nothing about the watchlist
-        assert_eq!(app.errors.stocks_panel(), Some("failed"));
+        assert_eq!(app.errors.stocks_panel(), ["failed"]);
+        app.errors.stocks = Some("HTTP 500".to_string());
+        assert_eq!(app.errors.stocks_panel(), ["failed", "HTTP 500"]);
     }
 
     #[tokio::test]
@@ -1708,7 +1896,7 @@ mod tests {
 
         let mut app = app_with_db(db);
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
-        let error = app.errors.stocks_panel().unwrap();
+        let error = app.errors.stocks_panel()[0];
         assert!(error.starts_with("Watchlist not loaded"), "{error}");
 
         // Neither headlines nor the browser may change a list that was not read
@@ -1741,7 +1929,7 @@ mod tests {
         let mut app = make_test_app();
         app.db().execute_batch("DROP TABLE watchlist").unwrap();
         deliver(&mut app, vec![newsapi(news(&["Tesla rallies"]))]);
-        let error = app.errors.stocks_panel().unwrap();
+        let error = app.errors.stocks_panel()[0];
         assert!(error.starts_with("TSLA not added"), "{error}");
         assert_eq!(app.watchlist, ["SPY", "QQQ", "DIA"]);
     }
@@ -1767,10 +1955,9 @@ mod tests {
     #[test]
     fn removed_symbols_are_remembered_across_restarts() {
         let db = Database::in_memory().unwrap();
-        for symbols in [&["SPY", "NFLX", "TSLA"][..], &["SPY"]] {
-            let symbols: Vec<_> = symbols.iter().map(|s| s.to_string()).collect();
-            db.set_watchlist(&symbols).unwrap();
-        }
+        let symbols = ["SPY", "NFLX", "TSLA"].map(String::from);
+        db.change_watchlist(&symbols, &[]).unwrap();
+        db.change_watchlist(&[], &symbols[1..]).unwrap();
         let mut app = app_with_db(db);
         deliver(&mut app, vec![newsapi(news(&["Tesla opens factory"]))]);
         assert_eq!(app.watchlist, ["SPY"]);
@@ -1779,6 +1966,90 @@ mod tests {
         let mut available = app.stock_browser.available.iter();
         let nflx = available.find(|s| s.symbol == "NFLX");
         assert!(!nflx.unwrap().in_watchlist);
+    }
+
+    /// Two processes with one database: the terminal, and the timer behind the phone page
+    fn two_apps(name: &str) -> (App, App, std::path::PathBuf) {
+        let name = format!("two-apps-{}-{name}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let open = || app_with_db(Database::open(&path).unwrap());
+        (open(), open(), path)
+    }
+
+    #[tokio::test]
+    async fn saving_the_browser_keeps_what_another_process_changed() {
+        let (mut terminal, mut timer, path) = two_apps("save");
+        // The timer adds a stock that the terminal does not know of
+        deliver(&mut timer, vec![newsapi(news(&["Nvidia rallies"]))]);
+        assert_eq!(timer.watchlist, ["SPY", "QQQ", "DIA", "NVDA"]);
+
+        terminal.open_stock_browser();
+        terminal.stock_browser_toggle();
+        terminal.save_stock_browser();
+        assert_eq!(terminal.watchlist, ["QQQ", "DIA", "NVDA"]);
+        assert_eq!(terminal.dismissed, ["SPY"]);
+
+        // The timer does not know yet that SPY was removed
+        timer.watchlist.retain(|symbol| symbol != "SPY");
+        timer.latest_news = news(&["Tesla and Netflix rally"]);
+        terminal
+            .db()
+            .change_watchlist(&[], &["TSLA".to_string()])
+            .unwrap();
+        assert_eq!(timer.auto_populate_watchlist(), ["NFLX"]);
+        assert_eq!(timer.watchlist, ["QQQ", "DIA", "NVDA", "NFLX"]);
+        assert_eq!(timer.dismissed, ["SPY", "TSLA"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn what_another_process_stored_is_shown_without_fetching() {
+        let (mut terminal, timer, path) = two_apps("follow");
+        let requests = record_requests(&mut terminal);
+        let later = Timestamp::now() + SignedDuration::from_mins(5);
+        terminal
+            .errors
+            .connectors
+            .insert(NEWSAPI.into(), "down".into());
+        terminal.errors.weather = Some("down".into());
+        terminal.errors.stocks = Some("down".into());
+        terminal.weather = Some(create_test_weather_data("New York"));
+        terminal.open_stock_browser();
+        {
+            let db = timer.db();
+            let story = NewsItem {
+                fetched_at: later,
+                ..create_test_news_item("New")
+            };
+            db.store_news(&[story]).unwrap();
+            let mut weather = create_test_weather_data(&terminal.config.general.default_location);
+            (weather.temperature, weather.fetched_at) = (Some(1.0), later);
+            db.upsert_weather(&weather).unwrap();
+            let change = |symbol: &str| [symbol.to_string()];
+            db.change_watchlist(&change("AMD"), &change("QQQ")).unwrap();
+            let stocks = ["DIA", "AMD"].map(create_test_stock_data);
+            db.upsert_stocks(&stocks).unwrap();
+        }
+        terminal.process_fetch_updates();
+        assert!(terminal.news.is_empty(), "it does not look all the time");
+
+        terminal.looked -= LOOK_INTERVAL;
+        terminal.process_fetch_updates();
+        assert_eq!(shown(&terminal), ["New"]);
+        assert_eq!(terminal.news_fetched(), Some(later));
+        let weather = terminal.weather.as_ref().unwrap();
+        assert_eq!(weather.temperature, Some(1.0));
+        assert_eq!(weather.location, "New York");
+        assert_eq!(terminal.watchlist, ["SPY", "DIA", "AMD"]);
+        let symbols: Vec<_> = terminal.stocks.iter().map(|s| &s.symbol).collect();
+        assert_eq!(symbols, ["DIA", "AMD"]);
+        let ticked = terminal.stock_browser.available.iter();
+        let ticked = ticked.filter(|s| s.in_watchlist).count();
+        assert_eq!(ticked, 3);
+        assert!(terminal.errors.news_panel().is_empty());
+        assert!(terminal.errors.weather.is_none() && terminal.errors.stocks.is_none());
+        assert!(requests.borrow().is_empty(), "nothing was fetched");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -1806,7 +2077,7 @@ mod tests {
         let mut app = make_test_app();
         app.db()
             .execute_batch(
-                "CREATE TRIGGER full BEFORE INSERT ON watchlist
+                "CREATE TRIGGER full BEFORE DELETE ON watchlist
                  BEGIN SELECT RAISE(ABORT, 'disk full'); END",
             )
             .unwrap();

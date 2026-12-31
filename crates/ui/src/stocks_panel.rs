@@ -47,7 +47,7 @@ pub(crate) fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
         frame,
         area,
         title_parts,
-        app.errors.stocks_panel().as_slice(),
+        &app.errors.stocks_panel(),
         is_active,
     );
 
