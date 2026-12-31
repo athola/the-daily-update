@@ -41,8 +41,7 @@ fn story_lines(ranked: &Ranked) -> Vec<Line<'_>> {
 /// Where a story is from, its numbers and its age
 pub(crate) fn details(ranked: &Ranked) -> String {
     let item = &ranked.item;
-    let source = item.source.as_deref().unwrap_or(&item.connector);
-    let mut details = vec![source.to_string()];
+    let mut details = vec![item.publisher().to_string()];
     if let Some(score) = item.score {
         details.push(counted(score, "point"));
     }

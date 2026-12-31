@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use config::ApiKey;
-use data::models::{clean_text, WeatherData};
+use data::models::{clean_text, Alert, Alerts, WeatherData};
 use jiff::Timestamp;
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
@@ -131,21 +131,6 @@ struct NwsAlertProperties {
     severity: Option<String>,
 }
 
-/// The parts of an NWS alert that are shown
-#[derive(Debug, PartialEq)]
-struct Alert {
-    title: String,
-    description: String,
-    severity: String,
-}
-
-#[derive(Debug, PartialEq)]
-enum AlertCheck {
-    NoAlert,
-    Active(Alert),
-    Failed,
-}
-
 /// Pick the most severe alert; NWS does not sort them
 fn most_severe(alerts: NwsAlertsResponse) -> Option<Alert> {
     const SEVERITIES: &[&str] = &["Extreme", "Severe", "Moderate", "Minor"];
@@ -258,21 +243,21 @@ impl WeatherClient {
 
     /// Check for the most severe active alert. NWS covers only the US and its
     /// territories, so elsewhere there is nothing to check.
-    async fn check_alerts(&self, weather: &WeatherApiResponse) -> AlertCheck {
+    async fn check_alerts(&self, weather: &WeatherApiResponse) -> Alerts {
         let country = weather.sys.as_ref().and_then(|sys| sys.country.as_deref());
         let covered =
             country.is_none_or(|country| ["US", "PR", "GU", "VI", "AS", "MP"].contains(&country));
         if !covered {
-            return AlertCheck::NoAlert;
+            return Alerts::None;
         }
         let Some(point) = &weather.coord else {
-            return AlertCheck::Failed;
+            return Alerts::Unknown;
         };
         match fetch_json(self.alerts_request(point)).await {
-            Ok(alerts) => most_severe(alerts).map_or(AlertCheck::NoAlert, AlertCheck::Active),
+            Ok(alerts) => most_severe(alerts).map_or(Alerts::None, Alerts::Active),
             Err(e) => {
                 log::warn!("Weather alert check: {e}");
-                AlertCheck::Failed
+                Alerts::Unknown
             }
         }
     }
@@ -287,27 +272,14 @@ impl crate::WeatherProvider for WeatherClient {
 }
 
 /// Combine the weather with the outcome of the alert check
-fn to_weather_data(weather: WeatherApiResponse, alerts: AlertCheck) -> WeatherData {
-    let alerts_unavailable = alerts == AlertCheck::Failed;
-    let (alert_title, alert_description, alert_severity) = match alerts {
-        AlertCheck::Active(alert) => (
-            Some(alert.title),
-            Some(alert.description),
-            Some(alert.severity),
-        ),
-        AlertCheck::NoAlert | AlertCheck::Failed => (None, None, None),
-    };
-
+fn to_weather_data(weather: WeatherApiResponse, alerts: Alerts) -> WeatherData {
     WeatherData {
         location: clean_text(&weather.name),
         temperature: Some(weather.main.temp),
         condition: weather.weather.first().map(|w| clean_text(&w.main)),
         humidity: Some(weather.main.humidity),
         wind_speed: weather.wind.map(|w| w.speed),
-        alert_title,
-        alert_description,
-        alert_severity,
-        alerts_unavailable,
+        alerts,
         fetched_at: Timestamp::now(),
     }
 }
@@ -407,31 +379,20 @@ mod tests {
 
     #[test]
     fn weather_is_converted() {
+        let alerts = Alerts::Active(Alert {
+            title: "Flood Warning".to_string(),
+            ..Alert::default()
+        });
         let data = to_weather_data(
             weather_response(r#", "wind": {"speed": 10.5}"#),
-            AlertCheck::Active(Alert {
-                title: "Flood Warning".to_string(),
-                description: "Water".to_string(),
-                severity: "Severe".to_string(),
-            }),
+            alerts.clone(),
         );
         assert_eq!(data.location, "New York");
         assert_eq!(data.temperature, Some(72.5));
         assert_eq!(data.condition.as_deref(), Some("Clear"));
         assert_eq!(data.humidity, Some(65));
         assert_eq!(data.wind_speed, Some(10.5));
-        assert_eq!(data.alert_title.as_deref(), Some("Flood Warning"));
-        assert!(!data.alerts_unavailable);
-    }
-
-    #[test]
-    fn failed_alert_check_differs_from_no_alert() {
-        let none = to_weather_data(weather_response(""), AlertCheck::NoAlert);
-        assert!(none.alert_title.is_none() && !none.alerts_unavailable);
-
-        let failed = to_weather_data(weather_response(""), AlertCheck::Failed);
-        assert!(failed.alert_title.is_none() && failed.alerts_unavailable);
-        assert_eq!(failed.temperature, Some(72.5));
+        assert_eq!(data.alerts, alerts);
     }
 
     const AUSTIN: &str = r#"[{"name": "Austin", "local_names": {"en": "Austin"},
@@ -459,8 +420,8 @@ mod tests {
         // Without a country the place may be in the US, so alerts are still checked
         for sys in [r#", "sys": {"country": "US"}"#, r#", "sys": {}"#, ""] {
             let data = fetch_from_servers(sys, "200 OK", alerts).await;
-            assert_eq!(data.alert_title.as_deref(), Some("Flood Warning"), "{sys}");
-            assert!(!data.alerts_unavailable);
+            let title = data.alerts.active().map(|alert| alert.title.as_str());
+            assert_eq!(title, Some("Flood Warning"), "{sys}");
         }
     }
 
@@ -469,20 +430,20 @@ mod tests {
         let sys = r#", "sys": {"country": "US"}"#;
         let data = fetch_from_servers(sys, "500 Internal Server Error", "").await;
         assert_eq!(data.temperature, Some(72.5));
-        assert!(data.alerts_unavailable);
+        assert_eq!(data.alerts, Alerts::Unknown);
     }
 
     #[tokio::test]
     async fn alerts_are_not_checked_outside_the_us() {
         let london =
             weather_response(r#", "coord": {"lat": 51.5, "lon": -0.1}, "sys": {"country": "GB"}"#);
-        assert_eq!(client().check_alerts(&london).await, AlertCheck::NoAlert);
+        assert_eq!(client().check_alerts(&london).await, Alerts::None);
     }
 
     #[tokio::test]
     async fn a_us_place_without_coordinates_cannot_be_checked() {
         let weather = weather_response(r#", "sys": {"country": "US"}"#);
-        assert_eq!(client().check_alerts(&weather).await, AlertCheck::Failed);
+        assert_eq!(client().check_alerts(&weather).await, Alerts::Unknown);
     }
 
     const REPORT: &str = r#"{"main": {"temp": 1.0, "humidity": 1}, "weather": [],

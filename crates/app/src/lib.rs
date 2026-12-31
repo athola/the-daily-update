@@ -463,8 +463,12 @@ impl App {
         self.start_fetch();
     }
 
-    /// Order the stories to show by the current view, filter and balance
     fn order_news(&mut self) {
+        self.news = self.ranked(self.view);
+    }
+
+    /// The stories to show in a view, ordered by it, the filter and the balance
+    pub fn ranked(&self, view: View) -> Vec<Ranked> {
         let (stories, now) = match self.selected_date {
             None => (&self.latest_news, (self.now)()),
             // A past day looks as it did when it ended
@@ -477,14 +481,7 @@ impl App {
             .cloned()
             .collect();
         let source = self.connector.as_deref();
-        self.news = rank(
-            &shown,
-            &self.profile,
-            self.view,
-            source,
-            MAX_NEWS_ITEMS,
-            now,
-        );
+        rank(&shown, &self.profile, view, source, MAX_NEWS_ITEMS, now)
     }
 
     /// Say why no stories are shown
@@ -551,13 +548,20 @@ impl App {
 
     /// Switch between the orders the news can be shown in
     pub fn next_view(&mut self) {
-        self.view = match self.view {
-            View::ForYou => View::Rising,
-            View::Rising => View::Latest,
-            View::Latest if self.config.github.is_set() => View::Projects,
-            View::Latest | View::Projects => View::ForYou,
-        };
+        let views = self.views();
+        let current = views.iter().position(|view| *view == self.view);
+        let next = current.and_then(|position| views.get(position + 1));
+        self.view = next.copied().unwrap_or_default();
         self.show_from_top();
+    }
+
+    /// The views to choose from
+    pub fn views(&self) -> Vec<View> {
+        let mut views = vec![View::ForYou, View::Rising, View::Latest];
+        if self.config.github.is_set() {
+            views.push(View::Projects);
+        }
+        views
     }
 
     /// Show only the first connector, then the next, and after the last all of them

@@ -5,7 +5,9 @@ use jiff::{tz::Offset, SignedDuration, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-use super::models::{clean_text, NewsItem, Project, Snapshot, StockData, WeatherData, MAX_TAGS};
+use super::models::{
+    clean_text, Alert, Alerts, NewsItem, Project, Snapshot, StockData, WeatherData, MAX_TAGS,
+};
 
 /// A change in popularity over less time than this is mostly noise
 const MIN_SNAPSHOT_AGE: SignedDuration = SignedDuration::from_mins(30);
@@ -389,6 +391,7 @@ impl Database {
 
     /// Insert or update weather for a location
     pub fn upsert_weather(&self, data: &WeatherData) -> Result<()> {
+        let alert = data.alerts.active();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM weather WHERE location = ?1", [&data.location])?;
         tx.execute(
@@ -402,10 +405,10 @@ impl Database {
                 data.condition,
                 data.humidity,
                 data.wind_speed,
-                data.alert_title,
-                data.alert_description,
-                data.alert_severity,
-                data.alerts_unavailable,
+                alert.map(|alert| &alert.title),
+                alert.map(|alert| &alert.description),
+                alert.map(|alert| &alert.severity),
+                data.alerts == Alerts::Unknown,
                 stored_time(data.fetched_at),
             ],
         )?;
@@ -424,16 +427,22 @@ impl Database {
                  FROM weather WHERE location = ?1 ORDER BY fetched_at DESC LIMIT 1",
                 [location],
                 |row| {
+                    let alerts = match clean_column(row, 5)? {
+                        Some(title) => Alerts::Active(Alert {
+                            title,
+                            description: clean_column(row, 6)?.unwrap_or_default(),
+                            severity: clean_column(row, 7)?.unwrap_or_default(),
+                        }),
+                        None if row.get(8)? => Alerts::Unknown,
+                        None => Alerts::None,
+                    };
                     Ok(WeatherData {
                         location: clean_text(&row.get::<_, String>(0)?),
                         temperature: row.get(1)?,
                         condition: clean_column(row, 2)?,
                         humidity: row.get(3)?,
                         wind_speed: row.get(4)?,
-                        alert_title: clean_column(row, 5)?,
-                        alert_description: clean_column(row, 6)?,
-                        alert_severity: clean_column(row, 7)?,
-                        alerts_unavailable: row.get(8)?,
+                        alerts,
                         fetched_at: parse_datetime(row.get::<_, String>(9)?),
                     })
                 },
@@ -946,7 +955,7 @@ mod tests {
             Some("Miami, FL")
         );
         let weather = db.get_weather("Miami, FL").unwrap().unwrap();
-        assert!(!weather.alerts_unavailable);
+        assert_eq!(weather.alerts, Alerts::None);
     }
 
     #[test]
@@ -1108,16 +1117,19 @@ mod tests {
     #[test]
     fn weather_round_trips_all_fields() {
         let db = Database::in_memory().unwrap();
-        let data = WeatherData {
-            alert_title: Some("Wind Advisory".to_string()),
-            alert_description: Some("High winds expected".to_string()),
-            alert_severity: Some("moderate".to_string()),
-            alerts_unavailable: true,
-            ..create_test_weather_data("San Francisco")
+        let alert = Alert {
+            title: "Wind Advisory".to_string(),
+            description: "High winds expected".to_string(),
+            severity: "Moderate".to_string(),
         };
-        db.upsert_weather(&data).unwrap();
-
-        assert_eq!(db.get_weather("San Francisco").unwrap(), Some(data));
+        for alerts in [Alerts::None, Alerts::Unknown, Alerts::Active(alert)] {
+            let data = WeatherData {
+                alerts,
+                ..create_test_weather_data("San Francisco")
+            };
+            db.upsert_weather(&data).unwrap();
+            assert_eq!(db.get_weather("San Francisco").unwrap(), Some(data));
+        }
     }
 
     #[test]

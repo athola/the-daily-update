@@ -9,7 +9,7 @@ use app::{App, Panel};
 use config::feed::ConnectorConfig;
 use config::settings::Config;
 use data::db::Database;
-use data::models::{NewsItem, StockData, WeatherData};
+use data::models::{Alert, Alerts, NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
 use jiff::tz::TimeZone;
 use ranking::{Ranked, View};
@@ -69,6 +69,13 @@ fn weather(location: &str, condition: &str) -> WeatherData {
         condition: Some(condition.to_string()),
         ..create_test_weather_data(location)
     }
+}
+
+fn alert(title: &str) -> Alerts {
+    Alerts::Active(Alert {
+        title: title.to_string(),
+        ..Alert::default()
+    })
 }
 
 fn app_with_data() -> App {
@@ -313,7 +320,7 @@ fn collapsed_weather_shows_summary_and_alert_marker() {
     assert_shows(&output, &["☀", "Miami", "72°F"]);
     assert!(!output.contains("⚠"));
 
-    app.weather.as_mut().unwrap().alert_title = Some("Tornado Warning".to_string());
+    app.weather.as_mut().unwrap().alerts = alert("Tornado Warning");
     assert_shows(&render(&app), &["⚠"]);
 }
 
@@ -322,9 +329,11 @@ fn expanded_weather_shows_details_and_alert() {
     let mut app = empty_app();
     app.weather = Some(WeatherData {
         humidity: None,
-        alert_title: Some("Hurricane Warning".to_string()),
-        alert_description: Some("Major hurricane approaching".to_string()),
-        alert_severity: Some("Extreme".to_string()),
+        alerts: Alerts::Active(Alert {
+            title: "Hurricane Warning".to_string(),
+            description: "Major hurricane approaching".to_string(),
+            severity: "Extreme".to_string(),
+        }),
         ..weather("Miami", "Stormy")
     });
     app.weather_expanded = true;
@@ -599,7 +608,7 @@ fn weather_errors_are_shown() {
 fn collapsed_weather_fits_long_city_names() {
     let mut app = empty_app();
     app.weather = Some(WeatherData {
-        alert_title: Some("Flood Warning".to_string()),
+        alerts: alert("Flood Warning"),
         ..weather("San Francisco", "Clear")
     });
     assert_shows(&render(&app), &["San Francisco 72°F", "⚠ Flood Warning"]);
@@ -635,7 +644,7 @@ fn stocks_in_two_columns_stay_apart() {
 fn a_failed_alert_check_is_visible() {
     let mut app = empty_app();
     app.weather = Some(WeatherData {
-        alerts_unavailable: true,
+        alerts: Alerts::Unknown,
         ..weather("Miami", "Clear")
     });
     assert_shows(&render(&app), &["alerts?"]);
@@ -727,7 +736,7 @@ fn the_selected_storys_weather_is_a_line_in_the_expanded_view() {
     assert!(!render(&app).contains("alerts?"));
 
     let unchecked = WeatherData {
-        alerts_unavailable: true,
+        alerts: Alerts::Unknown,
         ..weather("Boston", "Rain")
     };
     app.set_story_weather("Boston, MA", Ok(unchecked));

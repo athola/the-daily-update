@@ -159,7 +159,6 @@ impl Columns {
             Span::styled(fit(&item.headline, self.headline), Color::White),
         ];
 
-        let source = item.source.as_deref().unwrap_or(&item.connector);
         let count = |count: Option<u32>, unit| {
             count.map_or_else(String::new, |count| format!("{count} {unit}"))
         };
@@ -168,7 +167,7 @@ impl Columns {
         let quiet = Color::DarkGray;
         for (width, text, colour, right) in [
             (self.why, ranked.reasons(), Color::Cyan, false),
-            (self.source, source.to_string(), quiet, false),
+            (self.source, item.publisher().to_string(), quiet, false),
             (self.score, count(item.score, "pts"), quiet, true),
             (self.comments, count(item.comments, "cmts"), quiet, true),
             // The day it was first seen is not its date

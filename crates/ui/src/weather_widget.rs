@@ -11,7 +11,7 @@ use ratatui::{
 use super::layout::{format_or_na, render_on_bottom_border, render_panel, MEDIUM};
 use super::relative_time::format_relative_time;
 use app::App;
-use data::models::WeatherData;
+use data::models::{Alerts, WeatherData};
 
 /// The weather in one line, for a screen without room for its panel
 pub(crate) fn weather_summary(app: &App) -> Line<'_> {
@@ -41,8 +41,8 @@ pub(crate) fn render_weather_panel(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let mut lines = vec![Line::from(place_and_temperature(weather))];
-    if let Some(alert) = &weather.alert_title {
-        lines.push(Line::styled(format!("⚠ {alert}"), Color::Yellow));
+    if let Some(alert) = weather.alerts.active() {
+        lines.push(Line::styled(format!("⚠ {}", alert.title), Color::Yellow));
     }
     lines.extend([
         Line::raw(weather.condition.as_deref().unwrap_or("Unknown")),
@@ -92,12 +92,11 @@ fn expanded_lines(app: &App) -> Vec<Line<'_>> {
 
 fn place_and_temperature(weather: &WeatherData) -> Vec<Span<'_>> {
     // The alert comes first so that nothing can cut it off
-    let mut spans = Vec::new();
-    if weather.alert_title.is_some() {
-        spans.push(Span::styled("⚠ ", Color::Yellow));
-    } else if weather.alerts_unavailable {
-        spans.push(Span::styled("alerts? ", Color::Yellow));
-    }
+    let mut spans = match weather.alerts {
+        Alerts::Active(_) => vec![Span::styled("⚠ ", Color::Yellow)],
+        Alerts::Unknown => vec![Span::styled("alerts? ", Color::Yellow)],
+        Alerts::None => Vec::new(),
+    };
     spans.extend([
         Span::raw(get_weather_icon(weather.condition.as_deref())),
         Span::raw(" "),
@@ -159,28 +158,27 @@ fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
 
 fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
     let warning = Color::Yellow;
-    let Some(title) = &weather.alert_title else {
-        return if weather.alerts_unavailable {
-            vec![Line::styled(
+    let alert = match &weather.alerts {
+        Alerts::None => return Vec::new(),
+        Alerts::Unknown => {
+            return vec![Line::styled(
                 "Alerts unavailable: the National Weather Service check failed",
                 warning,
             )]
-        } else {
-            Vec::new()
-        };
+        }
+        Alerts::Active(alert) => alert,
     };
-
-    let severity = match weather.alert_severity.as_deref() {
-        None | Some("Unknown") => String::new(),
-        Some(severity) => format!(" ({severity})"),
+    let severity = match alert.severity.as_str() {
+        "" | "Unknown" => String::new(),
+        severity => format!(" ({severity})"),
     };
     let mut lines = vec![Line::styled(
-        format!("⚠ ALERT{severity}: {title}"),
+        format!("⚠ ALERT{severity}: {}", alert.title),
         Style::from(warning).add_modifier(Modifier::BOLD),
     )];
-    if let Some(description) = &weather.alert_description {
+    if !alert.description.is_empty() {
         // Truncate long descriptions
-        let start: String = description.chars().take(80).collect();
+        let start: String = alert.description.chars().take(80).collect();
         lines.push(Line::styled(start, warning));
     }
     lines
@@ -203,10 +201,12 @@ fn story_line<'a>(location: &'a str, weather: Option<&'a Result<WeatherData, Str
                 spans.push(Span::raw(format!(", {condition}")));
             }
             let warning = Color::Yellow;
-            if let Some(alert) = &weather.alert_title {
-                spans.push(Span::styled(format!("  ⚠ {alert}"), warning));
-            } else if weather.alerts_unavailable {
-                spans.push(Span::styled("  alerts?", warning));
+            match &weather.alerts {
+                Alerts::Active(alert) => {
+                    spans.push(Span::styled(format!("  ⚠ {}", alert.title), warning));
+                }
+                Alerts::Unknown => spans.push(Span::styled("  alerts?", warning)),
+                Alerts::None => {}
             }
         }
     }

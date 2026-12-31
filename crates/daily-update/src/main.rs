@@ -109,21 +109,10 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
         ));
     }
 
-    // A timer runs this, so there is nobody to ask for keys. The page says which are missing.
-    if let Task::Phone(folder) = task {
-        let folder = match folder {
-            Some(folder) => folder,
-            None => Config::database_path()?.with_file_name("phone"),
-        };
-        let mut app = open_app(config, zone)?;
-        fetch_once(&mut app, runtime).await?;
-        phone::write(&mut app, &folder)?;
-        println!("{}", folder.join("index.html").display());
-        return Ok(());
-    }
-
-    if task == (Task::Show { setup: true }) {
-        ensure_keys(&mut config, first_run)?;
+    match task {
+        Task::Phone(folder) => return write_phone_page(folder, config, zone, runtime).await,
+        Task::Show { setup: true } => ensure_keys(&mut config, first_run)?,
+        Task::Show { setup: false } => {}
     }
 
     let mut app = open_app(config, zone)?;
@@ -146,6 +135,24 @@ async fn run(runtime: &SharedRuntime) -> Result<()> {
             Err(e).context("Failed to set up the terminal")
         }
     }
+}
+
+/// A timer runs this, so there is nobody to ask for keys. The page says which are missing.
+async fn write_phone_page(
+    folder: Option<PathBuf>,
+    config: Config,
+    zone: TimeZone,
+    runtime: &SharedRuntime,
+) -> Result<()> {
+    let folder = match folder {
+        Some(folder) => folder,
+        None => Config::database_path()?.with_file_name("phone"),
+    };
+    let mut app = open_app(config, zone)?;
+    fetch_once(&mut app, runtime).await?;
+    phone::write(&app, &folder)?;
+    println!("{}", folder.join("index.html").display());
+    Ok(())
 }
 
 /// Run setup on first launch, and whenever a key is missing or malformed

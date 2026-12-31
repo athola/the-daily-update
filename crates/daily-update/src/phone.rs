@@ -8,6 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use app::App;
+use data::models::Alerts;
 use jiff::Timestamp;
 use ranking::{Ranked, View};
 use serde::Serialize;
@@ -76,7 +77,7 @@ struct Stock {
 }
 
 /// Write the page and its data into a folder, creating it if needed
-pub fn write(app: &mut App, folder: &Path) -> Result<()> {
+pub fn write(app: &App, folder: &Path) -> Result<()> {
     create_private_folder(folder).with_context(|| format!("Failed to create {folder:?}"))?;
     let today = serde_json::to_vec(&today(app))?;
     for (name, content) in FILES.into_iter().chain([("today.json", today.as_slice())]) {
@@ -109,34 +110,18 @@ fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
     options.open(path)?.write_all(content)
 }
 
-/// The words of a program that the reader added can hold anything, so they stay in the log
-fn hide_output_of_programs(app: &mut App) {
+/// What could not be loaded or is out of date. The words of a program that the reader added
+/// can hold anything, so they stay in the log.
+fn problems(app: &App) -> Vec<String> {
+    let mut errors = app.errors.clone();
     for connector in &app.config.connectors {
-        if !matches!(connector.kind.as_str(), "command" | "mcp") {
+        if !connector.has_private_errors() {
             continue;
         }
-        if let Some(error) = app.errors.connectors.get_mut(connector.name()) {
+        if let Some(error) = errors.connectors.get_mut(connector.name()) {
             *error = "failed, see daily-update.log".to_string();
         }
     }
-}
-
-fn today(app: &mut App) -> Today {
-    hide_output_of_programs(app);
-    let first = app.view;
-    let mut views = Vec::new();
-    loop {
-        views.push(ViewOfNews {
-            name: view_name(app.view),
-            stories: app.news.iter().map(story).collect(),
-        });
-        app.next_view();
-        if app.view == first {
-            break;
-        }
-    }
-
-    let errors = &app.errors;
     let others = [
         errors.weather.as_deref().map(|e| ("Weather", e)),
         errors.stocks_panel().map(|e| ("Stocks", e)),
@@ -144,16 +129,23 @@ fn today(app: &mut App) -> Today {
     let others = others.into_iter().flatten();
     let mut problems = errors.news_panel();
     problems.extend(others.map(|(what, error)| format!("{what}: {error}")));
+    problems
+}
 
+fn today(app: &App) -> Today {
+    let views = app.views().into_iter().map(|view| ViewOfNews {
+        name: view_name(view),
+        stories: app.ranked(view).iter().map(story).collect(),
+    });
     Today {
         written: Timestamp::now().as_millisecond(),
-        views,
+        views: views.collect(),
         weather: app.weather.as_ref().map(|weather| Weather {
             place: weather.location.clone(),
             fahrenheit: weather.temperature,
             condition: weather.condition.clone(),
-            alert: weather.alert_title.clone(),
-            alerts_unknown: weather.alerts_unavailable,
+            alert: weather.alerts.active().map(|alert| alert.title.clone()),
+            alerts_unknown: weather.alerts == Alerts::Unknown,
             fetched: weather.fetched_at.as_millisecond(),
         }),
         stocks: app
@@ -166,7 +158,7 @@ fn today(app: &mut App) -> Today {
                 change_percent: stock.change_percent,
             })
             .collect(),
-        problems,
+        problems: problems(app),
     }
 }
 
@@ -187,7 +179,7 @@ fn story(ranked: &Ranked) -> Story {
         title: item.headline.clone(),
         url: item.url.as_ref().filter(is_web).cloned(),
         from: item.connector.clone(),
-        source: item.source.as_ref().unwrap_or(&item.connector).clone(),
+        source: item.publisher().to_string(),
         why: ranked.reasons(),
         published: item.published_at.as_millisecond(),
         score: item.score,
@@ -216,13 +208,13 @@ mod tests {
         App::new(config, db, TimeZone::UTC)
     }
 
-    fn json_of(app: &mut App) -> Value {
+    fn json_of(app: &App) -> Value {
         serde_json::to_value(today(app)).unwrap()
     }
 
     #[test]
     fn holds_every_view_and_panel() {
-        let mut app = app("[[connectors]]\ntype = 'hackernews'", |db, config| {
+        let app = app("[[connectors]]\ntype = 'hackernews'", |db, config| {
             let item = NewsItem {
                 connector: "hackernews".to_string(),
                 url: Some("https://a.example/1".to_string()),
@@ -237,7 +229,7 @@ mod tests {
             db.upsert_stocks(&[create_test_stock_data("MSFT")]).unwrap();
         });
         let before = app.view;
-        let today = json_of(&mut app);
+        let today = json_of(&app);
 
         let views = today["views"].as_array().unwrap();
         let names: Vec<&Value> = views.iter().map(|view| &view["name"]).collect();
@@ -264,8 +256,8 @@ mod tests {
 
     #[test]
     fn github_adds_its_view() {
-        let mut app = app("[github]\nuser = 'someone'", |_, _| ());
-        let today = json_of(&mut app);
+        let app = app("[github]\nuser = 'someone'", |_, _| ());
+        let today = json_of(&app);
         assert_eq!(today["views"][3]["name"], "Projects");
     }
 
@@ -308,7 +300,7 @@ mod tests {
             format!("notes: {hidden}"),
             format!("tracker: {hidden}"),
         ];
-        assert_eq!(today(&mut app).problems, expected);
+        assert_eq!(today(&app).problems, expected);
     }
 
     #[test]
@@ -316,7 +308,7 @@ mod tests {
     fn only_the_owner_can_read_the_files() {
         use std::os::unix::fs::PermissionsExt;
         let folder = std::env::temp_dir().join(format!("daily-phone-{}", std::process::id()));
-        write(&mut app("", |_, _| ()), &folder).unwrap();
+        write(&app("", |_, _| ()), &folder).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let modes = (mode(&folder), mode(&folder.join("today.json")));
         fs::remove_dir_all(&folder).unwrap();
@@ -332,6 +324,6 @@ mod tests {
         app.errors.weather = Some("no key".into());
         app.errors.stocks = Some("limit reached".into());
         let expected = ["lobsters: down", "Weather: no key", "Stocks: limit reached"];
-        assert_eq!(today(&mut app).problems, expected);
+        assert_eq!(today(&app).problems, expected);
     }
 }

@@ -122,6 +122,15 @@ impl ConnectorConfig {
         [NEWSAPI, "hackernews", "lobsters"].map(Self::new).into()
     }
 
+    /// Whether its error messages can hold the words of a program or server that the reader
+    /// added, which nobody else should see. A type counts until it is known here to be safe.
+    pub fn has_private_errors(&self) -> bool {
+        !matches!(
+            self.kind.as_str(),
+            NEWSAPI | "hackernews" | "lobsters" | "feed"
+        )
+    }
+
     pub fn name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.kind)
     }
