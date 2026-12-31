@@ -1999,6 +1999,13 @@ mod tests {
         assert_eq!(timer.auto_populate_watchlist(), ["NFLX"]);
         assert_eq!(timer.watchlist, ["QQQ", "DIA", "NVDA", "NFLX"]);
         assert_eq!(timer.dismissed, ["SPY", "TSLA"]);
+
+        // Nor does the terminal add back what it does not know to be removed
+        let dia = ["DIA".to_string()];
+        timer.db().change_watchlist(&[], &dia).unwrap();
+        terminal.open_stock_browser();
+        terminal.save_stock_browser();
+        assert_eq!(terminal.watchlist, ["QQQ", "NVDA", "NFLX"]);
         std::fs::remove_file(path).unwrap();
     }
 

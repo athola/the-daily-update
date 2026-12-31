@@ -72,8 +72,8 @@ pub(crate) fn render_expanded_weather(frame: &mut Frame, app: &App, area: Rect) 
 }
 
 /// Room for the usual lines and the weather of the selected story, whether or not they are
-/// known, so that the panels do not move with a refresh or the selection. Only an alert, which
-/// is rare and matters, makes the panel higher.
+/// known, so that the panels do not move with a refresh or the selection. Only an alert, or a
+/// failed check for one, makes the panel higher. Both are rare and matter.
 pub(crate) fn expanded_weather_height(app: &App, width: u16) -> u16 {
     let inside = width.saturating_sub(BORDERS);
     // The place, the update and the story
