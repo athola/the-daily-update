@@ -2,10 +2,14 @@
 
 use anyhow::{Context, Result};
 use jiff::{tz::Offset, SignedDuration, Timestamp};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::HashMap;
 use std::path::Path;
 
-use super::models::{clean_text, NewsItem, Project, Snapshot, StockData, WeatherData, MAX_TAGS};
+use super::models::{
+    clean_text, Alert, Alerts, NewsItem, Project, Snapshot, StockData, Watchlist, WeatherData,
+    MAX_TAGS,
+};
 
 /// A change in popularity over less time than this is mostly noise
 const MIN_SNAPSHOT_AGE: SignedDuration = SignedDuration::from_mins(30);
@@ -185,6 +189,12 @@ impl Database {
         Ok(())
     }
 
+    /// Start a change. The write lock is taken at once: this app and the one behind the phone
+    /// page share the file, and SQLite waits for a lock only if nothing was read before.
+    fn change(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+    }
+
     // === News Operations ===
 
     /// Get the latest batch of each connector, in the order the source sent it
@@ -278,7 +288,7 @@ impl Database {
         let Some(fetched_at) = items.first().map(|item| item.fetched_at) else {
             return Ok(Vec::new());
         };
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.change()?;
         let mut stored = Vec::with_capacity(items.len());
         for item in items {
             let mut item = NewsItem {
@@ -325,6 +335,16 @@ impl Database {
             [connector, &stored_time(fetched_at)],
         )?;
         Ok(())
+    }
+
+    /// When each connector last answered, whether or not it had stories
+    pub fn get_batch_times(&self) -> Result<HashMap<String, Timestamp>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT connector, fetched_at FROM batches")?;
+        let times =
+            statement.query_map([], |row| Ok((row.get(0)?, parse_datetime(row.get(1)?))))?;
+        Ok(times.collect::<rusqlite::Result<_>>()?)
     }
 
     fn publication_time(&self, item: &NewsItem) -> Result<Option<Timestamp>> {
@@ -389,7 +409,8 @@ impl Database {
 
     /// Insert or update weather for a location
     pub fn upsert_weather(&self, data: &WeatherData) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let alert = data.alerts.active();
+        let tx = self.change()?;
         tx.execute("DELETE FROM weather WHERE location = ?1", [&data.location])?;
         tx.execute(
             "INSERT INTO weather (location, temperature, condition, humidity, wind_speed,
@@ -402,10 +423,10 @@ impl Database {
                 data.condition,
                 data.humidity,
                 data.wind_speed,
-                data.alert_title,
-                data.alert_description,
-                data.alert_severity,
-                data.alerts_unavailable,
+                alert.map(|alert| &alert.title),
+                alert.map(|alert| &alert.description),
+                alert.map(|alert| &alert.severity),
+                data.alerts == Alerts::Unknown,
                 stored_time(data.fetched_at),
             ],
         )?;
@@ -424,16 +445,22 @@ impl Database {
                  FROM weather WHERE location = ?1 ORDER BY fetched_at DESC LIMIT 1",
                 [location],
                 |row| {
+                    let alerts = match clean_column(row, 5)? {
+                        Some(title) => Alerts::Active(Alert {
+                            title,
+                            description: clean_column(row, 6)?.unwrap_or_default(),
+                            severity: clean_column(row, 7)?.unwrap_or_default(),
+                        }),
+                        None if row.get(8)? => Alerts::Unknown,
+                        None => Alerts::None,
+                    };
                     Ok(WeatherData {
                         location: clean_text(&row.get::<_, String>(0)?),
                         temperature: row.get(1)?,
                         condition: clean_column(row, 2)?,
                         humidity: row.get(3)?,
                         wind_speed: row.get(4)?,
-                        alert_title: clean_column(row, 5)?,
-                        alert_description: clean_column(row, 6)?,
-                        alert_severity: clean_column(row, 7)?,
-                        alerts_unavailable: row.get(8)?,
+                        alerts,
                         fetched_at: parse_datetime(row.get::<_, String>(9)?),
                     })
                 },
@@ -446,7 +473,7 @@ impl Database {
 
     /// Atomically insert or update stocks
     pub fn upsert_stocks(&self, stocks: &[StockData]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.change()?;
         for stock in stocks {
             tx.execute("DELETE FROM stocks WHERE symbol = ?1", [&stock.symbol])?;
             tx.execute(
@@ -514,32 +541,45 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically add the symbols that are not in the watchlist yet
-    pub fn extend_watchlist(&self, symbols: &[String]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        for symbol in symbols {
-            self.add_to_watchlist(symbol)?;
-        }
-        tx.commit()?;
-        Ok(())
+    /// Get the watchlist with the symbols that the user removed
+    pub fn get_watchlist_and_dismissed(&self) -> Result<Watchlist> {
+        Ok(Watchlist {
+            symbols: self.get_watchlist()?,
+            dismissed: self.get_dismissed_symbols()?,
+        })
     }
 
-    /// Atomically replace the watchlist. Returns every symbol removed so far, which is
-    /// remembered.
-    pub fn set_watchlist(&self, symbols: &[String]) -> Result<Vec<String>> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO dismissed_symbols SELECT symbol FROM watchlist",
-            [],
-        )?;
-        tx.execute("DELETE FROM watchlist", [])?;
-        for symbol in symbols {
+    /// Atomically make the changes that the user asked for, and return the result. Only the
+    /// changes, because another process can have changed the rest.
+    pub fn change_watchlist(&self, added: &[String], removed: &[String]) -> Result<Watchlist> {
+        let tx = self.change()?;
+        for symbol in removed {
+            tx.execute("DELETE FROM watchlist WHERE symbol = ?1", [symbol])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO dismissed_symbols (symbol) VALUES (?1)",
+                [symbol],
+            )?;
+        }
+        for symbol in added {
             tx.execute("DELETE FROM dismissed_symbols WHERE symbol = ?1", [symbol])?;
             self.add_to_watchlist(symbol)?;
         }
-        let dismissed = self.get_dismissed_symbols()?;
+        let watchlist = self.get_watchlist_and_dismissed()?;
         tx.commit()?;
-        Ok(dismissed)
+        Ok(watchlist)
+    }
+
+    /// Atomically add symbols that the news mentions, except those that the user removed, and
+    /// return the result
+    pub fn suggest_to_watchlist(&self, symbols: &[String]) -> Result<Watchlist> {
+        let tx = self.change()?;
+        let dismissed = self.get_dismissed_symbols()?;
+        for symbol in symbols.iter().filter(|symbol| !dismissed.contains(symbol)) {
+            self.add_to_watchlist(symbol)?;
+        }
+        let symbols = self.get_watchlist()?;
+        tx.commit()?;
+        Ok(Watchlist { symbols, dismissed })
     }
 
     /// Get symbols the user removed from the watchlist
@@ -551,7 +591,7 @@ impl Database {
 
     /// Replace the stored projects with those of this GitHub user
     pub fn set_projects(&self, owner: &str, projects: &[Project]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.change()?;
         tx.execute("DELETE FROM projects", [])?;
         for project in projects {
             tx.execute(
@@ -946,7 +986,7 @@ mod tests {
             Some("Miami, FL")
         );
         let weather = db.get_weather("Miami, FL").unwrap().unwrap();
-        assert!(!weather.alerts_unavailable);
+        assert_eq!(weather.alerts, Alerts::None);
     }
 
     #[test]
@@ -1108,16 +1148,19 @@ mod tests {
     #[test]
     fn weather_round_trips_all_fields() {
         let db = Database::in_memory().unwrap();
-        let data = WeatherData {
-            alert_title: Some("Wind Advisory".to_string()),
-            alert_description: Some("High winds expected".to_string()),
-            alert_severity: Some("moderate".to_string()),
-            alerts_unavailable: true,
-            ..create_test_weather_data("San Francisco")
+        let alert = Alert {
+            title: "Wind Advisory".to_string(),
+            description: "High winds expected".to_string(),
+            severity: "Moderate".to_string(),
         };
-        db.upsert_weather(&data).unwrap();
-
-        assert_eq!(db.get_weather("San Francisco").unwrap(), Some(data));
+        for alerts in [Alerts::None, Alerts::Unknown, Alerts::Active(alert)] {
+            let data = WeatherData {
+                alerts,
+                ..create_test_weather_data("San Francisco")
+            };
+            db.upsert_weather(&data).unwrap();
+            assert_eq!(db.get_weather("San Francisco").unwrap(), Some(data));
+        }
     }
 
     #[test]
@@ -1194,22 +1237,61 @@ mod tests {
         assert_eq!(db.get_watchlist().unwrap(), ["AAPL", "GOOGL", "MSFT"]);
     }
 
+    fn symbols(symbols: &[&str]) -> Vec<String> {
+        symbols.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn set_watchlist_tracks_removed_symbols() {
+    fn watchlist_changes_are_remembered() {
         let db = Database::in_memory().unwrap();
-        let set = |symbols: &[&str]| {
-            let symbols: Vec<_> = symbols.iter().map(|s| s.to_string()).collect();
-            db.set_watchlist(&symbols).unwrap();
+        let change = |added: &[&str], removed: &[&str]| {
+            let changed = db.change_watchlist(&symbols(added), &symbols(removed));
+            let Watchlist { symbols, dismissed } = changed.unwrap();
+            assert_eq!(db.get_watchlist().unwrap(), symbols);
+            assert_eq!(db.get_dismissed_symbols().unwrap(), dismissed);
+            (symbols, dismissed)
         };
-        set(&["AAPL", "MSFT"]);
-        assert!(db.get_dismissed_symbols().unwrap().is_empty());
+        let both = |list: &[&str], dismissed: &[&str]| (symbols(list), symbols(dismissed));
+        assert_eq!(change(&["AAPL", "MSFT"], &[]), both(&["AAPL", "MSFT"], &[]));
+        assert_eq!(
+            change(&["TSLA"], &["AAPL"]),
+            both(&["MSFT", "TSLA"], &["AAPL"])
+        );
+        assert_eq!(
+            change(&["AAPL"], &["TSLA"]),
+            both(&["MSFT", "AAPL"], &["TSLA"])
+        );
 
-        set(&["TSLA", "MSFT"]);
-        assert_eq!(db.get_watchlist().unwrap(), ["TSLA", "MSFT"]);
-        assert_eq!(db.get_dismissed_symbols().unwrap(), ["AAPL"]);
+        let suggested = db.suggest_to_watchlist(&symbols(&["TSLA", "NVDA", "MSFT"]));
+        assert_eq!(suggested.unwrap().symbols, ["MSFT", "AAPL", "NVDA"]);
+        assert_eq!(db.get_dismissed_symbols().unwrap(), ["TSLA"]);
+    }
 
-        set(&["AAPL"]);
-        assert_eq!(db.get_dismissed_symbols().unwrap(), ["MSFT", "TSLA"]);
+    /// The terminal and the timer behind the phone page can write at the same time
+    #[test]
+    fn a_write_waits_for_another_process() {
+        let path = std::env::temp_dir().join(format!("shared-{}.db", std::process::id()));
+        let db = Database::open(&path).unwrap();
+        let undated = [NewsItem {
+            dated: false,
+            ..create_test_news_item("Undated")
+        }];
+        let writes: [&dyn Fn() -> Result<()>; 3] = [
+            &|| db.store_news(&undated).map(|_| ()),
+            &|| db.suggest_to_watchlist(&symbols(&["SPY"])).map(|_| ()),
+            &|| db.change_watchlist(&symbols(&["QQQ"]), &[]).map(|_| ()),
+        ];
+        for write in writes {
+            let other = Database::open(&path).unwrap();
+            other.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                other.conn.execute_batch("COMMIT").unwrap();
+            });
+            write().unwrap();
+            other.join().unwrap();
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1240,7 +1322,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = db.set_watchlist(&["MSFT".to_string(), "BAD".to_string()]);
+        let result = db.change_watchlist(&symbols(&["MSFT", "BAD"]), &symbols(&["AAPL"]));
 
         assert!(result.is_err());
         assert_eq!(db.get_watchlist().unwrap(), ["AAPL"]);

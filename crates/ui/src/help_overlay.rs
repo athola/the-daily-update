@@ -40,7 +40,7 @@ pub(crate) fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
             "Actions",
             vec![
                 ("r", "Refresh all data"),
-                ("w", "Toggle weather panel"),
+                ("w", "Open or close the weather"),
                 ("s", "Open stock browser"),
                 ("?", "Show this help"),
                 ("q", "Quit application"),
@@ -56,7 +56,7 @@ pub(crate) fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::styled(title, Modifier::BOLD));
         for (key, desc) in keybinds {
             lines.push(Line::from(vec![
-                Span::styled(format!("{key:12}"), Color::Cyan),
+                Span::styled(format!("{key:10}"), Color::Cyan),
                 Span::raw(desc),
             ]));
         }
@@ -72,7 +72,10 @@ pub(crate) fn render_help_overlay(frame: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Color::Cyan);
     let height = Constraint::Length(lines.len() as u16 + 2);
-    let modal_area = area.centered(Constraint::Percentage(60), height);
+    // Most of a phone's width, because every line has to fit
+    let needed = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
+    let width = Constraint::Length(needed.max(area.width / 5 * 3));
+    let modal_area = area.centered(width, height);
     let inner = block.inner(modal_area);
     frame.render_widget(Clear, modal_area);
     frame.render_widget(block, modal_area);

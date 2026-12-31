@@ -29,7 +29,7 @@ const MAX_NAMED_PROJECTS: usize = 2;
 const RECENT_PLACES: usize = 5;
 
 /// A story this many times as fast as usual is rising
-const RISING_PACE: f64 = 3.0;
+pub const RISING_PACE: f64 = 3.0;
 
 /// Most of the attention is spent by this age, so an older story has already risen
 const RISING_MAX_AGE_HOURS: f64 = 24.0;

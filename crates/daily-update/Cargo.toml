@@ -15,16 +15,19 @@ log = { workspace = true }
 app = { workspace = true }
 config = { workspace = true }
 data = { workspace = true }
+ranking = { workspace = true }
 ui = { workspace = true }
 anyhow = { workspace = true }
 jiff = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
 tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
+toml = { workspace = true }
 data = { path = "../data", features = ["test-helpers"] }
-ranking = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["event", "process", "pty", "termios"] }

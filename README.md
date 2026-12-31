@@ -20,10 +20,11 @@ alongside weather and stock market data.
 - **Stock watchlist** with configurable default symbols and a modal
   browser for adding/removing tickers; companies named in NewsAPI headlines are added
   automatically unless you removed them
-- **Weather widget** (collapsible) for your default location, with
+- **Weather** (`w` for more) for your default location, with
   temperature, conditions, and the most severe active NWS alert for US
   locations; expanded, it also shows the weather in the selected
   NewsAPI headline's city when it names one
+- **On your phone** as a web page, as the app itself in a browser, and as data for a widget
 - **Works offline** with the data saved before
 - **Separate errors**: a source that fails does not affect the others
 
@@ -34,8 +35,8 @@ alongside weather and stock market data.
 - Rust 1.89+ (install via [rustup](https://rustup.rs/))
 - On Linux: a C compiler, `pkg-config` and the OpenSSL headers (`libssl-dev` or
   `openssl-devel`)
-- API keys from these providers. The app does not start without the ones from
-  OpenWeatherMap and Tiingo:
+- API keys from these providers. The setup wizard asks for the ones from OpenWeatherMap and
+  Tiingo. With `--no-setup` the app starts without them, and so does `daily-update phone`:
   - [NewsAPI](https://newsapi.org/) (free tier: 100 requests/day), optional: Hacker
     News, Lobsters and your own sources need no key
   - [OpenWeatherMap](https://openweathermap.org/api) (free tier: 60 requests/minute)
@@ -225,8 +226,8 @@ my-app = ["ratatui", "sqlite"]
 old-experiment = []             # leave this one out
 ```
 
-This adds a view, reached with `m`, of only the stories that fit your projects. The line under
-the news says which one. The app looks at your ten most recently changed public repositories,
+This adds a view, reached with `m`, of only the stories that fit your projects. The
+selected story says which one. The app looks at your ten most recently changed public repositories,
 without forks and archived ones, and searches the news for each one's main language and topics.
 Languages with everyday names, such as Go or C, count only as a story's tag, although
 "golang" in a headline counts for Go. Topics are set on the repository's GitHub page, under
@@ -245,6 +246,70 @@ Or after adding to PATH:
 ```bash
 daily-update
 ```
+
+With `--no-setup` it starts without the wizard, and missing keys are shown in the panels.
+
+### On a Phone
+
+```bash
+daily-update phone [FOLDER]
+```
+
+This fetches the news once and writes a web page into the folder, by default `phone` beside
+`data.db`. The page shows the same views, weather and stocks as the app, and adapts to small,
+large and folding screens. `today.json` in the same folder holds the same data for a widget
+or a script. A missing key does not stop it: the page says which one is missing.
+
+To reach it from a phone, use [Tailscale](https://tailscale.com/), a private network between
+your own devices. On Linux with systemd, and with `tmux` and
+[`ttyd`](https://github.com/tsl0922/ttyd) 1.7.7 or newer installed, `make install-phone`
+installs the app and starts two user services:
+
+- a timer that writes the page every 30 minutes
+- the app itself in a browser, with buttons for the keys that a phone lacks
+
+Run it again after an update. The services stop when you log out, unless you allow them to go
+on, which also starts them with the computer:
+
+```bash
+loginctl enable-linger
+```
+
+The timer makes 48 of the 100 requests a day that NewsAPI allows without payment. The app counts
+towards the same limit when it starts and when you press `r`.
+
+Services do not see the variables from your shell profile, so put the API keys in the config
+file. The app in the browser never asks for keys. Then connect both to Tailscale, on a port that
+`tailscale serve status` does not list yet. On Linux, a folder and a socket need `sudo`, and the
+socket needs Tailscale 1.94 or newer:
+
+```bash
+sudo tailscale serve --bg --https=8450 ~/.local/share/daily-update/phone
+sudo tailscale serve --bg --https=8450 --set-path=/terminal unix:$XDG_RUNTIME_DIR/daily-update/terminal.sock
+```
+
+Open the address that it prints in Safari, and add it to the Home Screen from the Share menu.
+
+- Everyone in your Tailscale network whose access rules allow it can read the page and use the
+  app, including its watchlist. The app in the browser has no way to a shell.
+- `tailscale funnel` makes a port public. Do not use it for this one: the page has no password.
+- To undo it: `sudo tailscale serve --https=8450 off`, then
+  `systemctl --user disable --now daily-update-phone.timer daily-update-terminal.service`.
+
+iOS does not allow a web page as a widget, but the free app
+[Scriptable](https://scriptable.app/) can show one on the Home and Lock Screen:
+
+1. Copy [`contrib/phone/widget.js`](contrib/phone/widget.js) into a new script and run it.
+   Enter the address of the page.
+2. Add a Scriptable widget and choose the script. Its parameter can name a view, such as
+   `Rising`.
+
+The bar beside a story fills with its pace, and is full only where the app shows `↑`. `~` marks
+an age that counts from when the story was first seen. If the computer does not answer, the
+widget keeps the last news and says how old it is. It does not update itself: after an update of
+the app, copy it again.
+
+[ADR 011](docs/adr/011-phone.md) compares the ways to do this.
 
 ## Keybindings
 
@@ -278,7 +343,7 @@ app saved while it was running.
 | Key | Action |
 |-----|--------|
 | `r` | Refresh all data |
-| `w` | Toggle weather widget expand/collapse |
+| `w` | Show more or less about the weather |
 | `s` | Open stock browser modal |
 | `?` | Show help overlay |
 | `q` | Quit application |
@@ -316,6 +381,7 @@ the-daily-update/
 │   ├── ranking/        # Order of the feed
 │   ├── config/         # Configuration and setup wizard
 │   └── fetch/          # Background data fetcher
+├── contrib/phone/      # Services for the page and the app on a phone
 └── docs/adr/           # Architecture Decision Records
 ```
 
@@ -335,6 +401,8 @@ The reasons for the design are in `docs/adr/`:
 | [008](docs/adr/008-story-connectors.md) | Story connectors, built in and custom |
 | [009](docs/adr/009-feed-ranking.md) | Ranking by interests and popularity |
 | [010](docs/adr/010-github-projects.md) | News for the reader's GitHub projects |
+| [011](docs/adr/011-phone.md) | The news on a phone |
+| [012](docs/adr/012-content-sized-layout.md) | Panels as large as their content |
 
 ## Development
 
@@ -344,7 +412,8 @@ Run `make help` to list all targets. The common ones:
 make run          # Run the application
 make test         # Run all tests (unit and integration)
 make lint         # Run clippy with strict warnings
-make ci           # Full CI pipeline (fmt-check, lint, test, build)
+make test-phone   # Test the phone page and widget (needs Node.js 20 and Chrome or Chromium)
+make ci           # Full CI pipeline (fmt-check, lint, test, test-phone, build)
 ```
 
 ### Pre-commit Hooks

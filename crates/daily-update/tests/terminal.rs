@@ -50,6 +50,27 @@ impl Home {
         command
     }
 
+    /// Write a config file where the program looks for it
+    fn configure(&self, content: &str) {
+        let dirs = [
+            ".config/daily-update",
+            "Library/Application Support/daily-update",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(self.0.join(dir)).unwrap();
+            fs::write(self.0.join(dir).join("config.toml"), content).unwrap();
+        }
+    }
+
+    /// The process id that an `ENDLESS` connector wrote
+    #[track_caller]
+    fn wait_for_pid(&self) -> String {
+        wait_until("the program was started", || {
+            self.read("pid").is_some_and(|pid| pid.ends_with('\n'))
+        });
+        self.read("pid").unwrap().trim().to_string()
+    }
+
     fn has_config(&self) -> bool {
         self.read("config.toml").is_some()
     }
@@ -75,10 +96,66 @@ impl Home {
     }
 }
 
+/// Whether a process has not ended
+fn is_running(pid: &str) -> bool {
+    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+#[track_caller]
+fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < TIMEOUT, "still not: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A connector whose program writes its process id and then never answers
+const ENDLESS: &str = "\n[[connectors]]\ntype = 'command'\ncommand = 'sh'\n\
+                       args = ['-c', 'echo $$ > \"$HOME/pid\"; exec sleep 60']\n";
+
 impl Drop for Home {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Without its settings tmux has keys that reach a shell. A stand-in for tmux says what it got.
+#[test]
+fn the_browser_terminal_starts_only_with_its_settings() {
+    let unit = include_str!("../../../contrib/phone/daily-update-terminal.service");
+    let settings = include_str!("../../../contrib/phone/tmux.conf");
+    let script = unit.split_once("sh -c '").unwrap().1;
+    let script = script.split_once("' \\\n").unwrap().0;
+    // As systemd reads it
+    let script = script.replace("\\\n", " ").replace("$$", "$");
+
+    let home = Home::new("settings");
+    let tmux = home.0.join("tmux");
+    fs::write(&tmux, "#!/bin/sh\necho \"tmux $*\"\n").unwrap();
+    fs::set_permissions(&tmux, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.0.display());
+    let file = home.0.join("tmux.conf");
+    let run = || {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script, "sh"]).arg(&file).arg("app");
+        let output = command.env("PATH", &path).output().unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        (output.status.success(), said)
+    };
+    let refused = (
+        false,
+        format!("{} is missing or was changed\n", file.display()),
+    );
+    assert_eq!(run(), refused);
+    fs::write(&file, "").unwrap();
+    assert_eq!(run(), refused);
+    fs::write(&file, settings).unwrap();
+    let started = "new-session -A -s news app --no-setup";
+    let started = format!("tmux -u -L daily-update -f {} {started}\n", file.display());
+    assert_eq!(run(), (true, started));
 }
 
 /// The address of a proxy that drops every connection
@@ -240,10 +317,11 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
     session.wait_for(LEAVE_ALTERNATE_SCREEN);
 
     let database = home.find("data.db").unwrap();
-    let old = NewsItem {
+    let aged = |days: i64| NewsItem {
         connector: "gone".to_string(),
-        published_at: Timestamp::now() - SignedDuration::from_hours(24 * 8),
-        fetched_at: Timestamp::now() - SignedDuration::from_hours(24 * 8),
+        id: format!("{days} days"),
+        published_at: Timestamp::now() - SignedDuration::from_hours(24 * days),
+        fetched_at: Timestamp::now() - SignedDuration::from_hours(24 * days),
         ..create_test_news_item("Old")
     };
     let stored = || {
@@ -252,8 +330,11 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
         news.unwrap().len()
     };
     let db = Database::open(&database).unwrap();
-    db.store_news(&[old]).unwrap();
-    assert_eq!(stored(), 1);
+    // The older of them can no longer be browsed
+    for days in [8, 6] {
+        db.store_news(&[aged(days)]).unwrap();
+    }
+    assert_eq!(stored(), 2);
     // A later fetch of that connector, so that the story is not among its latest
     db.set_batch_time("gone", Timestamp::now()).unwrap();
     drop(db);
@@ -266,7 +347,7 @@ fn first_run_sets_up_and_the_terminal_is_restored_on_exit() {
         assert!(session.wait_for_exit().success(), "{signal:?}");
         session.wait_for(LEAVE_ALTERNATE_SCREEN);
     }
-    assert_eq!(stored(), 0, "old news is deleted at startup");
+    assert_eq!(stored(), 1, "old news is deleted at startup");
 }
 
 /// Reading from a closed terminal never returns and printing to one fails, so neither the
@@ -302,34 +383,15 @@ fn closing_the_terminal_stops_the_programs_that_fetch_stories() {
     assert!(session.wait_for_exit().success());
 
     let config = home.find("config.toml").unwrap();
-    let entry = "\n[[connectors]]\ntype = 'command'\ncommand = 'sh'\n\
-                 args = ['-c', 'echo $$ > \"$HOME/pid\"; exec sleep 60']\n";
-    let content = fs::read_to_string(&config).unwrap() + entry;
+    let content = fs::read_to_string(&config).unwrap() + ENDLESS;
     fs::write(&config, content).unwrap();
 
     let mut session = Session::start(home.command(Some("key")), true);
     session.wait_for("STOCKS");
-    let start = Instant::now();
-    let pid = loop {
-        match home.read("pid") {
-            Some(pid) if pid.ends_with('\n') => break pid,
-            _ => std::thread::sleep(Duration::from_millis(20)),
-        }
-        assert!(start.elapsed() < TIMEOUT, "the program was not started");
-    };
+    let pid = home.wait_for_pid();
     session.close_terminal();
     session.wait_for_exit();
-    let running = || {
-        let ps = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.trim()])
-            .output();
-        let state = String::from_utf8(ps.unwrap().stdout).unwrap();
-        !state.trim().is_empty() && !state.trim().starts_with('Z')
-    };
-    while running() {
-        assert!(start.elapsed() < TIMEOUT, "{pid} is still running");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until("the program has ended", || !is_running(&pid));
 }
 
 #[test]
@@ -355,6 +417,19 @@ fn missing_keys_stop_the_program_after_setup() {
     assert!(home.has_config());
 }
 
+/// Whoever reaches the app in a browser must not be able to enter keys
+#[test]
+fn without_setup_missing_keys_are_shown_and_not_asked_for() {
+    let home = Home::new("no-setup");
+    let mut command = home.command(None);
+    command.arg("--no-setup");
+    let mut session = Session::start(command, false);
+    session.wait_for("TIINGO_API_KEY");
+    session.type_text("q");
+    assert!(session.wait_for_exit().success());
+    assert!(!home.has_config());
+}
+
 #[test]
 fn closing_the_input_cancels_setup_without_saving() {
     let home = Home::new("cancel");
@@ -362,5 +437,122 @@ fn closing_the_input_cancels_setup_without_saving() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("Setup cancelled"), "{message}");
+    assert!(!home.has_config());
+}
+
+/// Neither a terminal nor keys are needed, so a timer can run it. Without a connection the
+/// page says what is wrong and keeps the stories saved before.
+#[test]
+fn the_phone_page_is_written_without_a_terminal_and_keeps_saved_stories() {
+    let home = Home::new("phone");
+    let folder = home.0.join("site");
+    let run = || {
+        let mut command = home.command(None);
+        command.arg("phone").arg(&folder).stdin(Stdio::null());
+        command.output().unwrap()
+    };
+    let today = || fs::read_to_string(folder.join("today.json")).unwrap();
+
+    let output = run();
+    let message = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{message}");
+    assert!(
+        today().contains("hackernews: Could not connect"),
+        "{}",
+        today()
+    );
+    assert!(
+        today().contains("WEATHER_API_KEY is missing"),
+        "{}",
+        today()
+    );
+    let page = fs::read_to_string(folder.join("index.html")).unwrap();
+    assert!(page.contains("today.json"));
+
+    let db = Database::open(&home.find("data.db").unwrap()).unwrap();
+    db.store_news(&[NewsItem {
+        connector: "hackernews".to_string(),
+        ..create_test_news_item("Saved before")
+    }])
+    .unwrap();
+    drop(db);
+    assert!(run().status.success());
+    assert!(today().contains("Saved before"), "{}", today());
+    let unfinished = fs::read_dir(&folder).unwrap().filter(|entry| {
+        let name = entry.as_ref().unwrap().file_name();
+        name.to_string_lossy().contains("new")
+    });
+    assert_eq!(unfinished.count(), 0);
+}
+
+/// Ctrl-C included, which a terminal sends as a signal while there is no interface
+#[test]
+fn stopping_the_phone_page_changes_nothing_and_stops_programs() {
+    let home = Home::new("phone-stop");
+    let folder = home.0.join("site");
+    let phone = || {
+        let mut command = home.command(None);
+        command.arg("phone").arg(&folder).stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        command
+    };
+    home.configure("connectors = []");
+    assert!(phone().status().unwrap().success());
+    let today = fs::read(folder.join("today.json")).unwrap();
+
+    home.configure(ENDLESS);
+    for signal in [Signal::TERM, Signal::INT] {
+        let mut child = phone().spawn().unwrap();
+        let pid = home.wait_for_pid();
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1), "{signal:?}");
+        wait_until("the program has ended", || !is_running(&pid));
+        assert_eq!(fs::read(folder.join("today.json")).unwrap(), today);
+        fs::remove_file(home.0.join("pid")).unwrap();
+    }
+    let log = home.read("daily-update.log").unwrap();
+    assert!(log.contains("ERROR Asked to stop"), "{log}");
+}
+
+#[test]
+fn the_phone_page_goes_beside_the_database_and_names_what_is_wrong_with_the_config() {
+    let home = Home::new("phone-config");
+    home.configure("connectors = []\n[general]\nvim = true");
+    let run = || {
+        let mut command = home.command(None);
+        command.env("NEWS_API_KEY", "not a key").arg("phone");
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+    let output = run();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{message}");
+    let page = home.find("data.db").unwrap().with_file_name("phone");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(Path::new(printed.trim()), page.join("index.html"));
+
+    let today = home.read("today.json").unwrap();
+    for text in ["ignored: general.vim.", "NEWS_API_KEY does not hold"] {
+        assert!(message.contains(text), "{message}");
+        assert!(today.contains(text), "{today}");
+    }
+
+    // An error that stops everything is in the log, and the page says that there is one
+    home.configure("connectors = 'SECRET'");
+    let output = run();
+    assert_eq!(output.status.code(), Some(1));
+    let today = home.read("today.json").unwrap();
+    assert!(today.contains("The last update failed"), "{today}");
+    let log = home.read("daily-update.log").unwrap();
+    assert!(log.contains(" ERROR "), "{log}");
+    assert!(!(log + &today).contains("SECRET"));
+}
+
+#[test]
+fn an_unknown_command_is_refused() {
+    let home = Home::new("usage");
+    let output = home.command(None).arg("fone").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("daily-update phone"), "{message}");
     assert!(!home.has_config());
 }

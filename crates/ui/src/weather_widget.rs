@@ -1,102 +1,136 @@
-//! Floating weather widget
+//! Weather: a panel beside the stocks, one line, or everything
 
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 
-use super::layout::{format_or_na, render_panel};
+use super::layout::{format_or_na, render_on_bottom_border, render_panel, wrapped_height, BORDERS};
 use super::relative_time::format_relative_time;
 use app::App;
-use data::models::WeatherData;
+use data::models::{Alerts, WeatherData};
 
-pub(crate) fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
-    if app.weather_expanded {
-        render_expanded_weather(frame, app, parent_area);
-    } else {
-        render_collapsed_weather(frame, app, parent_area);
-    }
-}
-
-fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
-    let content = match &app.weather {
-        Some(weather) => {
-            let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
-            let icon = get_weather_icon(weather.condition.as_deref());
-            let mut spans = Vec::new();
-
-            // The alert comes first so a narrow terminal cannot cut it off
-            if weather.alert_title.is_some() {
-                spans.push(Span::styled("⚠ ", Color::Yellow));
-            } else if weather.alerts_unavailable {
-                spans.push(Span::styled("alerts? ", Color::Yellow));
-            }
-            spans.extend([
-                Span::raw(icon),
-                Span::raw(" "),
-                Span::styled(&weather.location, Color::White),
-                Span::raw(" "),
-                Span::styled(temp, Color::Cyan),
-            ]);
-            Line::from(spans)
-        }
-        None => Line::styled("Weather unavailable", Color::DarkGray),
-    };
-
-    let mut title = vec![Span::styled("[w]", Color::DarkGray)];
+/// The weather in one line, for a screen without room for its panel
+pub(crate) fn weather_summary(app: &App) -> Line<'_> {
+    let mut spans = vec![Span::styled("[w] ", Color::DarkGray)];
     if app.errors.weather.is_some() {
-        title.push(Span::styled(" error ", Color::Yellow));
+        spans.push(Span::styled("error ", Color::Yellow));
     }
-
-    // Position in bottom-left, as wide as the content needs
-    let width = (content.width() as u16).saturating_add(2).max(22);
-    let height = 3;
-    let area = Rect::new(
-        parent_area.x + 2,
-        parent_area.y + parent_area.height.saturating_sub(height + 1),
-        width.min(parent_area.width.saturating_sub(4)),
-        height,
-    )
-    .intersection(parent_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Color::DarkGray)
-        .title(Line::from(title));
-
-    // Clear the area behind the widget
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(content).block(block), area);
+    match &app.weather {
+        Some(weather) => {
+            spans.extend(place_and_temperature(weather));
+            spans.push(Span::raw(" "));
+        }
+        None => spans.push(Span::styled("Weather unavailable ", Color::DarkGray)),
+    }
+    Line::from(spans)
 }
 
-fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
-    let mut lines = match &app.weather {
-        Some(weather) => weather_lines(weather),
-        None => vec![Line::styled(
-            "Weather unavailable. Press 'r' to refresh.",
-            Color::DarkGray,
-        )],
+/// The weather beside the stocks, the most important first
+pub(crate) fn render_weather_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let title = vec![Span::raw(" WEATHER ")];
+    let content = render_panel(frame, area, title, app.errors.weather.as_slice(), false);
+    render_on_bottom_border(frame, area, Line::styled("[w] more ", Color::DarkGray));
+
+    let Some(weather) = &app.weather else {
+        let text = Line::styled("Weather unavailable", Color::DarkGray);
+        frame.render_widget(text, content);
+        return;
     };
+    let mut lines = vec![Line::from(place_and_temperature(weather))];
+    if let Some(alert) = weather.alerts.active() {
+        lines.push(Line::styled(format!("⚠ {}", alert.title), Color::Yellow));
+    }
+    lines.extend([
+        Line::raw(weather.condition.as_deref().unwrap_or("Unknown")),
+        Line::from(vec![Span::raw("Humidity: "), humidity(weather)]),
+        Line::from(vec![Span::raw("Wind: "), wind(weather)]),
+        updated(weather),
+    ]);
+    frame.render_widget(Paragraph::new(lines), content);
+}
+
+/// All that is known about the weather, over the full width
+pub(crate) fn render_expanded_weather(frame: &mut Frame, app: &App, area: Rect) {
+    let title = vec![Span::styled(" WEATHER ", Color::Cyan)];
+    let content = render_panel(frame, area, title, app.errors.weather.as_slice(), true);
+    let mut lines = expanded_lines(app);
     // The selected story comes before the alert text, which is the part to lose if the
     // terminal is too short
     if let Some((location, weather)) = app.selected_story_weather() {
         let position = lines.len().min(3);
         lines.insert(position, story_line(location, weather));
     }
+    if wrapped_height(&lines, content.width) > content.height {
+        let more = Line::styled(" … ", Color::Yellow).right_aligned();
+        render_on_bottom_border(frame, area, more);
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), content);
+}
 
-    // At the bottom of the parent area, with room for a wrapped error
-    let error_room = if app.errors.weather.is_some() { 2 } else { 0 };
-    let height = (lines.len() as u16 + 2 + error_room).max(8);
-    let y = parent_area.y + parent_area.height.saturating_sub(height);
-    let area = Rect::new(parent_area.x, y, parent_area.width, height).intersection(parent_area);
-    frame.render_widget(Clear, area);
+/// Room for the usual lines and the weather of the selected story, whether or not they are
+/// known, so that the panels do not move with a refresh or the selection. Only an alert, or a
+/// failed check for one, makes the panel higher. Both are rare and matter.
+pub(crate) fn expanded_weather_height(app: &App, width: u16) -> u16 {
+    let inside = width.saturating_sub(BORDERS);
+    // The place, the update and the story
+    let others = 3;
+    let numbers = wrapped_height(&[Line::raw(LONGEST_NUMBERS)], inside);
+    let alert = app.weather.as_ref().map(alert_lines).unwrap_or_default();
+    others + numbers + wrapped_height(&alert, inside) + BORDERS
+}
 
-    let title = vec![Span::styled(" WEATHER ", Color::Cyan)];
-    let content = render_panel(frame, area, title, app.errors.weather.as_slice(), true);
-    frame.render_widget(Paragraph::new(lines), content);
+/// As in `weather_lines`
+const LONGEST_NUMBERS: &str = "Temperature: 100°F  │  Humidity: 100%  │  Wind: 100.0 mph";
+
+fn expanded_lines(app: &App) -> Vec<Line<'_>> {
+    match &app.weather {
+        Some(weather) => weather_lines(weather),
+        None => vec![Line::styled(
+            "Weather unavailable. Press 'r' to refresh.",
+            Color::DarkGray,
+        )],
+    }
+}
+
+fn place_and_temperature(weather: &WeatherData) -> Vec<Span<'_>> {
+    // The alert comes first so that nothing can cut it off
+    let mut spans = match weather.alerts {
+        Alerts::Active(_) => vec![Span::styled("⚠ ", Color::Yellow)],
+        Alerts::Unknown => vec![Span::styled("alerts? ", Color::Yellow)],
+        Alerts::None => Vec::new(),
+    };
+    spans.extend([
+        Span::raw(get_weather_icon(weather.condition.as_deref())),
+        Span::raw(" "),
+        Span::styled(&weather.location, Color::White),
+        Span::raw(" "),
+        temperature(weather),
+    ]);
+    spans
+}
+
+fn temperature(weather: &WeatherData) -> Span<'static> {
+    let text = format_or_na(weather.temperature, |t| format!("{t:.0}°F"));
+    Span::styled(text, Color::Cyan)
+}
+
+fn humidity(weather: &WeatherData) -> Span<'static> {
+    let text = format_or_na(weather.humidity, |h| format!("{h}%"));
+    Span::styled(text, Color::Blue)
+}
+
+fn wind(weather: &WeatherData) -> Span<'static> {
+    let text = format_or_na(weather.wind_speed, |w| format!("{w:.1} mph"));
+    Span::styled(text, Color::Green)
+}
+
+fn updated(weather: &WeatherData) -> Line<'static> {
+    let age = format_relative_time(weather.fetched_at);
+    Line::styled(format!("Updated: {age}"), Color::DarkGray)
 }
 
 fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
@@ -116,25 +150,13 @@ fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
         ]),
         Line::from(vec![
             Span::raw("Temperature: "),
-            Span::styled(
-                format_or_na(weather.temperature, |t| format!("{:.0}°F", t)),
-                Color::Cyan,
-            ),
+            temperature(weather),
             Span::raw("  │  Humidity: "),
-            Span::styled(
-                format_or_na(weather.humidity, |h| format!("{}%", h)),
-                Color::Blue,
-            ),
+            humidity(weather),
             Span::raw("  │  Wind: "),
-            Span::styled(
-                format_or_na(weather.wind_speed, |w| format!("{:.1} mph", w)),
-                Color::Green,
-            ),
+            wind(weather),
         ]),
-        Line::styled(
-            format!("Updated: {}", format_relative_time(weather.fetched_at)),
-            Color::DarkGray,
-        ),
+        updated(weather),
     ];
     lines.extend(alert_lines(weather));
     lines
@@ -142,35 +164,26 @@ fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
 
 fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
     let warning = Color::Yellow;
-    let Some(title) = &weather.alert_title else {
-        return if weather.alerts_unavailable {
-            vec![
-                Line::default(),
-                Line::styled(
-                    "Alerts unavailable: the National Weather Service check failed",
-                    warning,
-                ),
-            ]
-        } else {
-            Vec::new()
-        };
+    let alert = match &weather.alerts {
+        Alerts::None => return Vec::new(),
+        Alerts::Unknown => {
+            return vec![Line::styled(
+                "Alerts unavailable: the National Weather Service check failed",
+                warning,
+            )]
+        }
+        Alerts::Active(alert) => alert,
     };
-
-    let severity = match weather.alert_severity.as_deref() {
-        None | Some("Unknown") => String::new(),
-        Some(severity) => format!(" ({severity})"),
+    let severity = match alert.severity.as_str() {
+        "" | "Unknown" => String::new(),
+        severity => format!(" ({severity})"),
     };
-    let mut lines = vec![
-        Line::default(),
-        Line::styled(
-            format!("⚠ ALERT{severity}: {title}"),
-            Style::from(warning).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if let Some(description) = &weather.alert_description {
-        // Truncate long descriptions
-        let start: String = description.chars().take(80).collect();
-        lines.push(Line::styled(start, warning));
+    let mut lines = vec![Line::styled(
+        format!("⚠ ALERT{severity}: {}", alert.title),
+        Style::from(warning).add_modifier(Modifier::BOLD),
+    )];
+    if !alert.description.is_empty() {
+        lines.push(Line::styled(&alert.description, warning));
     }
     lines
 }
@@ -187,16 +200,17 @@ fn story_line<'a>(location: &'a str, weather: Option<&'a Result<WeatherData, Str
         None => spans.push(Span::styled("loading...", quiet)),
         Some(Err(e)) => spans.push(Span::styled(format!("unavailable: {e}"), quiet)),
         Some(Ok(weather)) => {
-            let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
-            spans.push(Span::styled(temp, Color::Cyan));
+            spans.push(temperature(weather));
             if let Some(condition) = &weather.condition {
                 spans.push(Span::raw(format!(", {condition}")));
             }
             let warning = Color::Yellow;
-            if let Some(alert) = &weather.alert_title {
-                spans.push(Span::styled(format!("  ⚠ {alert}"), warning));
-            } else if weather.alerts_unavailable {
-                spans.push(Span::styled("  alerts?", warning));
+            match &weather.alerts {
+                Alerts::Active(alert) => {
+                    spans.push(Span::styled(format!("  ⚠ {}", alert.title), warning));
+                }
+                Alerts::Unknown => spans.push(Span::styled("  alerts?", warning)),
+                Alerts::None => {}
             }
         }
     }

@@ -91,6 +91,11 @@ pub struct Snapshot {
 pub(crate) const MAX_TAGS: usize = 20;
 
 impl NewsItem {
+    /// Who published it, or the connector if that is not known
+    pub fn publisher(&self) -> &str {
+        self.source.as_deref().unwrap_or(&self.connector)
+    }
+
     /// Add what the connector does not know, its name in the config and the time, and make
     /// the text safe
     pub fn new(story: Story, connector: &str, fetched_at: Timestamp) -> Self {
@@ -158,12 +163,37 @@ pub struct WeatherData {
     pub condition: Option<String>,
     pub humidity: Option<i32>,
     pub wind_speed: Option<f64>,
-    pub alert_title: Option<String>,
-    pub alert_description: Option<String>,
-    pub alert_severity: Option<String>,
-    /// The alert check failed, so a missing alert does not mean there is none
-    pub alerts_unavailable: bool,
+    pub alerts: Alerts,
     pub fetched_at: Timestamp,
+}
+
+/// What is known about official weather alerts for a place
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Alerts {
+    #[default]
+    None,
+    /// The check failed, so there can be one
+    Unknown,
+    /// The most severe one
+    Active(Alert),
+}
+
+impl Alerts {
+    pub fn active(&self) -> Option<&Alert> {
+        match self {
+            Self::Active(alert) => Some(alert),
+            Self::None | Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Alert {
+    pub title: String,
+    /// Empty if there is none
+    pub description: String,
+    /// Extreme, Severe, Moderate, Minor or Unknown
+    pub severity: String,
 }
 
 /// Stock/index data from Tiingo
@@ -181,6 +211,15 @@ impl StockData {
     pub fn company_name(&self) -> Option<&str> {
         self.name.as_deref().filter(|name| *name != self.symbol)
     }
+}
+
+/// The stocks to show prices of
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watchlist {
+    /// In display order
+    pub symbols: Vec<String>,
+    /// Symbols that the user removed, so headlines don't add them back
+    pub dismissed: Vec<String>,
 }
 
 /// Available stock for the stock browser

@@ -1,0 +1,869 @@
+//! Main layout composition
+
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Frame,
+};
+
+use app::App;
+
+use super::help_overlay::render_help_overlay;
+use super::news_panel::render_news_panel;
+use super::stock_browser::render_stock_browser;
+use super::stocks_panel::render_stocks_panel;
+use super::weather_widget::render_weather_widget;
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+
+    let [news, stocks, status] = Layout::vertical([
+        Constraint::Fill(10),
+        Constraint::Fill(9),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    render_news_panel(frame, app, news);
+    render_stocks_panel(frame, app, stocks);
+    render_status_bar(frame, app, status);
+
+    // Floats over the stocks
+    render_weather_widget(frame, app, stocks);
+
+    if app.stock_browser_open {
+        render_stock_browser(frame, app, area);
+    }
+
+    if app.help_open {
+        render_help_overlay(frame, app, area);
+    }
+}
+
+fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![];
+
+    if app.fetching {
+        spans.push(Span::styled("Refreshing...", Color::Cyan));
+        spans.push(Span::raw(" | "));
+    }
+
+    let date_display = match app.selected_date {
+        None => "Today".to_string(),
+        Some(date) => date.strftime("%a %b %d").to_string(),
+    };
+
+    spans.push(Span::styled("◀ ", Color::DarkGray));
+    spans.push(Span::styled(
+        format!(" {} ", date_display),
+        Style::default().fg(Color::White).bg(Color::DarkGray),
+    ));
+    spans.push(Span::styled(" ▶", Color::DarkGray));
+    spans.push(Span::raw(" | "));
+
+    // A narrow terminal cuts off the end, so what helps most comes first
+    let keybinds = if app.config.general.vim_mode {
+        "[?] Help  [q] Quit  [m] View  [c] Source  [r] Refresh  [j/k] Nav  [h/l] Date"
+    } else {
+        "[?] Help  [q] Quit  [m] View  [c] Source  [r] Refresh  [↑/↓] Nav  [←/→] Date"
+    };
+
+    spans.push(Span::styled(keybinds, Color::DarkGray));
+
+    let status = Paragraph::new(Line::from(spans));
+    frame.render_widget(status, area);
+}
+
+/// Draw a bordered panel, highlighted when active, and return the area left for content.
+///
+/// Errors that fit go in the title. Longer ones are listed at the top of the panel, and
+/// the title counts them, as the panel can be too low for all.
+pub(crate) fn render_panel(
+    frame: &mut Frame,
+    area: Rect,
+    title: Vec<Span>,
+    errors: &[impl AsRef<str>],
+    is_active: bool,
+) -> Rect {
+    let warning = Color::Yellow;
+    let border = if is_active {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+
+    let mut title = Line::from(title);
+    let errors: Vec<&str> = errors.iter().map(AsRef::as_ref).collect();
+    let in_title = Span::styled(format!("⚠ {} ", errors.join("; ")), warning);
+    let fits = title.width() + in_title.width() + 2 <= area.width as usize;
+    let listed: Vec<Line> = match errors.len() {
+        0 => Vec::new(),
+        _ if fits => {
+            title.push_span(in_title);
+            Vec::new()
+        }
+        count => {
+            if count > 1 {
+                title.push_span(Span::styled(format!("⚠ {count} problems "), warning));
+            }
+            let line = |error| Line::styled(format!("⚠ {error}"), warning);
+            errors.into_iter().map(line).collect()
+        }
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if listed.is_empty() {
+        return inner;
+    }
+    // Half stays for content
+    let height = listed
+        .iter()
+        .map(
+            |error| match error.width().div_ceil(inner.width.max(1) as usize) {
+                1 => 1,
+                // One spare line, because wrapping at words can need it
+                lines => lines + 1,
+            },
+        )
+        .sum::<usize>()
+        .min(inner.height.div_ceil(2) as usize);
+    let [error_area, content] =
+        Layout::vertical([Constraint::Length(height as u16), Constraint::Fill(1)]).areas(inner);
+    let errors = Paragraph::new(listed).wrap(Wrap { trim: true });
+    frame.render_widget(errors, error_area);
+    content
+}
+
+pub(crate) fn format_or_na<T>(value: Option<T>, format: impl FnOnce(T) -> String) -> String {
+    value.map_or_else(|| "N/A".to_string(), format)
+}
+//! News headlines panel
+
+use ranking::{Ranked, View};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{List, ListItem, ListState, Paragraph},
+    Frame,
+};
+
+use super::layout::render_panel;
+use super::relative_time::format_relative_time;
+use app::{App, Panel};
+
+/// Below this height every line goes to headlines
+const MIN_HEIGHT_FOR_REASONS: u16 = 4;
+
+pub(crate) fn render_news_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let is_active = app.active_panel == Panel::News;
+
+    let mut title_parts = vec![
+        Span::raw(" NEWS "),
+        Span::styled(order(app), Color::DarkGray),
+    ];
+
+    if app.fetching {
+        title_parts.push(Span::styled("[Refreshing...] ", Color::Cyan));
+    }
+
+    let errors = app.errors.news_panel();
+    let mut content = render_panel(frame, area, title_parts, &errors, is_active);
+    if let Some(selected) = app.news.get(app.news_selected) {
+        if content.height >= MIN_HEIGHT_FOR_REASONS {
+            let [list, reasons] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
+            let line = Line::styled(format!("  {}", selected.reasons()), Color::DarkGray);
+            frame.render_widget(Paragraph::new(line), reasons);
+            content = list;
+        }
+    }
+
+    let items: Vec<ListItem> = if app.news.is_empty() {
+        let text = format!("  {}", app.why_no_news());
+        vec![ListItem::new(Line::styled(text, Color::DarkGray))]
+    } else {
+        app.news
+            .iter()
+            .map(|ranked| ListItem::new(row(ranked)))
+            .collect()
+    };
+
+    let list = List::new(items)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+
+    let mut state = ListState::default();
+    state.select(Some(app.news_selected));
+
+    frame.render_stateful_widget(list, content, &mut state);
+}
+
+/// Say how the news is ordered and which connector it is limited to
+fn order(app: &App) -> String {
+    let view = match app.view {
+        View::ForYou => format!("For you, {:.0}% popularity", app.virality() * 100.0),
+        View::Projects => format!("Your projects, {:.0}% popularity", app.virality() * 100.0),
+        View::Rising => "Rising".to_string(),
+        View::Latest => "Latest".to_string(),
+    };
+    match &app.connector {
+        Some(connector) => format!("{view}, only {connector} "),
+        None => format!("{view} "),
+    }
+}
+
+fn row(ranked: &Ranked) -> Line<'_> {
+    let item = &ranked.item;
+    let (marker, colour) = if ranked.rising {
+        ("↑", Color::Yellow)
+    } else if ranked.discovery {
+        ("◇", Color::Magenta)
+    } else {
+        ("•", Color::Reset)
+    };
+
+    let source = item.source.as_deref().unwrap_or(&item.connector);
+    let mut details = vec![source.to_string()];
+    if let Some(score) = item.score {
+        details.push(counted(score, "point"));
+    }
+    if let Some(comments) = item.comments {
+        details.push(counted(comments, "comment"));
+    }
+    let age = format_relative_time(item.published_at);
+    details.push(if item.dated {
+        age
+    } else {
+        format!("first seen {age}")
+    });
+
+    Line::from(vec![
+        Span::styled(format!("  {marker} "), colour),
+        Span::styled(&item.headline, Color::White),
+        Span::styled(format!(" ({})", details.join(", ")), Color::DarkGray),
+    ])
+}
+
+fn counted(count: u32, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+//! Stocks watchlist panel
+
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::Color,
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph},
+    Frame,
+};
+
+use super::layout::{format_or_na, render_panel};
+use super::relative_time::format_relative_time;
+use app::{App, Panel};
+use data::models::StockData;
+
+const MAX_STOCK_CARDS: usize = 6;
+
+pub(crate) fn render_stocks_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let is_active = app.active_panel == Panel::Stocks;
+
+    let mut title_parts = vec![Span::raw(" STOCKS ")];
+
+    if let Some(first_stock) = app.stocks.first() {
+        title_parts.push(Span::styled(
+            format!(
+                "Last updated: {} ",
+                format_relative_time(first_stock.fetched_at)
+            ),
+            Color::DarkGray,
+        ));
+    }
+
+    let hidden = app.stocks.len().saturating_sub(MAX_STOCK_CARDS);
+    if hidden > 0 {
+        title_parts.push(Span::styled(format!("+{} more ", hidden), Color::DarkGray));
+    }
+
+    let inner = render_panel(
+        frame,
+        area,
+        title_parts,
+        app.errors.stocks_panel().as_slice(),
+        is_active,
+    );
+
+    if app.stocks.is_empty() {
+        let text = if app.watchlist.is_empty() {
+            "No stocks in watchlist. Press 's' to add some."
+        } else {
+            "No stock prices yet. Press 'r' to refresh."
+        };
+        let msg = Paragraph::new(text).style(Color::DarkGray);
+        frame.render_widget(msg, inner);
+        return;
+    }
+
+    // A row of equally wide cards
+    let shown = app.stocks.len().min(MAX_STOCK_CARDS);
+    let widths = vec![Constraint::Ratio(1, shown as u32); shown];
+    let card_areas = Layout::horizontal(widths).split(inner);
+    for (stock, area) in app.stocks.iter().zip(card_areas.iter()) {
+        render_stock_card(frame, stock, *area);
+    }
+}
+
+fn render_stock_card(frame: &mut Frame, stock: &StockData, area: Rect) {
+    let price = format_or_na(stock.price, |p| format!("{:.2}", p));
+
+    let (change_str, change_color, arrow) = match stock.change_percent {
+        Some(pct) if pct > 0.0 => (format!("+{:.2}%", pct), Color::Green, "▲"),
+        Some(pct) if pct < 0.0 => (format!("{:.2}%", pct), Color::Red, "▼"),
+        Some(_) => ("0.00%".to_string(), Color::DarkGray, "─"),
+        None => ("N/A".to_string(), Color::DarkGray, " "),
+    };
+
+    let card = Block::default()
+        .title(Span::styled(&stock.symbol, Color::White))
+        .borders(Borders::ALL)
+        .border_style(Color::DarkGray);
+
+    let inner = card.inner(area);
+    frame.render_widget(card, area);
+
+    // Only render content if we have enough space
+    if inner.height >= 2 {
+        let mut content = vec![
+            Line::from(vec![Span::styled(price, Color::White)]),
+            Line::from(vec![
+                Span::styled(change_str, change_color),
+                Span::raw(" "),
+                Span::styled(arrow, change_color),
+            ]),
+        ];
+
+        if let Some(name) = stock.company_name() {
+            content.push(Line::styled(name, Color::DarkGray));
+        }
+
+        let paragraph = Paragraph::new(content);
+        frame.render_widget(paragraph, inner);
+    }
+}
+//! Floating weather widget
+
+use ratatui::{
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph},
+    Frame,
+};
+
+use super::layout::{format_or_na, render_panel};
+use super::relative_time::format_relative_time;
+use app::App;
+use data::models::WeatherData;
+
+pub(crate) fn render_weather_widget(frame: &mut Frame, app: &App, parent_area: Rect) {
+    if app.weather_expanded {
+        render_expanded_weather(frame, app, parent_area);
+    } else {
+        render_collapsed_weather(frame, app, parent_area);
+    }
+}
+
+fn render_collapsed_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
+    let content = match &app.weather {
+        Some(weather) => {
+            let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
+            let icon = get_weather_icon(weather.condition.as_deref());
+            let mut spans = Vec::new();
+
+            // The alert comes first so a narrow terminal cannot cut it off
+            if weather.alert_title.is_some() {
+                spans.push(Span::styled("⚠ ", Color::Yellow));
+            } else if weather.alerts_unavailable {
+                spans.push(Span::styled("alerts? ", Color::Yellow));
+            }
+            spans.extend([
+                Span::raw(icon),
+                Span::raw(" "),
+                Span::styled(&weather.location, Color::White),
+                Span::raw(" "),
+                Span::styled(temp, Color::Cyan),
+            ]);
+            Line::from(spans)
+        }
+        None => Line::styled("Weather unavailable", Color::DarkGray),
+    };
+
+    let mut title = vec![Span::styled("[w]", Color::DarkGray)];
+    if app.errors.weather.is_some() {
+        title.push(Span::styled(" error ", Color::Yellow));
+    }
+
+    // Position in bottom-left, as wide as the content needs
+    let width = (content.width() as u16).saturating_add(2).max(22);
+    let height = 3;
+    let area = Rect::new(
+        parent_area.x + 2,
+        parent_area.y + parent_area.height.saturating_sub(height + 1),
+        width.min(parent_area.width.saturating_sub(4)),
+        height,
+    )
+    .intersection(parent_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Color::DarkGray)
+        .title(Line::from(title));
+
+    // Clear the area behind the widget
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(content).block(block), area);
+}
+
+fn render_expanded_weather(frame: &mut Frame, app: &App, parent_area: Rect) {
+    let mut lines = match &app.weather {
+        Some(weather) => weather_lines(weather),
+        None => vec![Line::styled(
+            "Weather unavailable. Press 'r' to refresh.",
+            Color::DarkGray,
+        )],
+    };
+    // The selected story comes before the alert text, which is the part to lose if the
+    // terminal is too short
+    if let Some((location, weather)) = app.selected_story_weather() {
+        let position = lines.len().min(3);
+        lines.insert(position, story_line(location, weather));
+    }
+
+    // At the bottom of the parent area, with room for a wrapped error
+    let error_room = if app.errors.weather.is_some() { 2 } else { 0 };
+    let height = (lines.len() as u16 + 2 + error_room).max(8);
+    let y = parent_area.y + parent_area.height.saturating_sub(height);
+    let area = Rect::new(parent_area.x, y, parent_area.width, height).intersection(parent_area);
+    frame.render_widget(Clear, area);
+
+    let title = vec![Span::styled(" WEATHER ", Color::Cyan)];
+    let content = render_panel(frame, area, title, app.errors.weather.as_slice(), true);
+    frame.render_widget(Paragraph::new(lines), content);
+}
+
+fn weather_lines(weather: &WeatherData) -> Vec<Line<'_>> {
+    let condition = weather.condition.as_deref().unwrap_or("Unknown");
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(get_weather_icon(Some(condition))),
+            Span::raw(" "),
+            Span::styled(
+                &weather.location,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" - "),
+            Span::raw(condition),
+        ]),
+        Line::from(vec![
+            Span::raw("Temperature: "),
+            Span::styled(
+                format_or_na(weather.temperature, |t| format!("{:.0}°F", t)),
+                Color::Cyan,
+            ),
+            Span::raw("  │  Humidity: "),
+            Span::styled(
+                format_or_na(weather.humidity, |h| format!("{}%", h)),
+                Color::Blue,
+            ),
+            Span::raw("  │  Wind: "),
+            Span::styled(
+                format_or_na(weather.wind_speed, |w| format!("{:.1} mph", w)),
+                Color::Green,
+            ),
+        ]),
+        Line::styled(
+            format!("Updated: {}", format_relative_time(weather.fetched_at)),
+            Color::DarkGray,
+        ),
+    ];
+    lines.extend(alert_lines(weather));
+    lines
+}
+
+fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
+    let warning = Color::Yellow;
+    let Some(title) = &weather.alert_title else {
+        return if weather.alerts_unavailable {
+            vec![
+                Line::default(),
+                Line::styled(
+                    "Alerts unavailable: the National Weather Service check failed",
+                    warning,
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+    };
+
+    let severity = match weather.alert_severity.as_deref() {
+        None | Some("Unknown") => String::new(),
+        Some(severity) => format!(" ({severity})"),
+    };
+    let mut lines = vec![
+        Line::default(),
+        Line::styled(
+            format!("⚠ ALERT{severity}: {title}"),
+            Style::from(warning).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(description) = &weather.alert_description {
+        // Truncate long descriptions
+        let start: String = description.chars().take(80).collect();
+        lines.push(Line::styled(start, warning));
+    }
+    lines
+}
+
+/// The weather where the selected story takes place
+fn story_line<'a>(location: &'a str, weather: Option<&'a Result<WeatherData, String>>) -> Line<'a> {
+    let mut spans = vec![
+        Span::styled("Story: ", Color::Magenta),
+        Span::styled(location, Color::White),
+        Span::raw(" "),
+    ];
+    let quiet = Color::DarkGray;
+    match weather {
+        None => spans.push(Span::styled("loading...", quiet)),
+        Some(Err(e)) => spans.push(Span::styled(format!("unavailable: {e}"), quiet)),
+        Some(Ok(weather)) => {
+            let temp = format_or_na(weather.temperature, |t| format!("{:.0}°F", t));
+            spans.push(Span::styled(temp, Color::Cyan));
+            if let Some(condition) = &weather.condition {
+                spans.push(Span::raw(format!(", {condition}")));
+            }
+            let warning = Color::Yellow;
+            if let Some(alert) = &weather.alert_title {
+                spans.push(Span::styled(format!("  ⚠ {alert}"), warning));
+            } else if weather.alerts_unavailable {
+                spans.push(Span::styled("  alerts?", warning));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+/// Get weather icon based on condition
+fn get_weather_icon(condition: Option<&str>) -> &'static str {
+    match condition.map(|s| s.to_lowercase()).as_deref() {
+        Some(c) if c.contains("clear") || c.contains("sun") => "☀",
+        Some(c) if c.contains("cloud") => "☁",
+        Some(c) if c.contains("rain") || c.contains("drizzle") => "🌧",
+        Some(c) if c.contains("thunder") || c.contains("storm") => "⛈",
+        Some(c) if c.contains("snow") => "❄",
+        Some(c) if c.contains("fog") || c.contains("mist") => "🌫",
+        _ => "🌡",
+    }
+}
+//! Relative timestamps for display
+
+use jiff::{SignedDuration, Timestamp};
+
+/// Format relative time for display
+pub(crate) fn format_relative_time(dt: Timestamp) -> String {
+    format_age(Timestamp::now() - dt)
+}
+
+fn format_age(diff: SignedDuration) -> String {
+    if diff < SignedDuration::from_mins(1) {
+        "just now".to_string()
+    } else if diff < SignedDuration::from_hours(1) {
+        format!("{}m ago", diff.as_mins())
+    } else if diff < SignedDuration::from_hours(24) {
+        format!("{}h ago", diff.as_hours())
+    } else {
+        format!("{}d ago", diff.as_hours() / 24)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_each_unit_and_truncates_at_boundaries() {
+        let cases = [
+            // The computer's clock can be behind
+            (SignedDuration::from_hours(-2), "just now"),
+            (SignedDuration::ZERO, "just now"),
+            (SignedDuration::from_secs(59), "just now"),
+            (SignedDuration::from_mins(1), "1m ago"),
+            (SignedDuration::from_mins(59), "59m ago"),
+            (SignedDuration::from_hours(1), "1h ago"),
+            (SignedDuration::from_mins(90), "1h ago"),
+            (SignedDuration::from_hours(23), "23h ago"),
+            (SignedDuration::from_hours(24), "1d ago"),
+            (SignedDuration::from_hours(47), "1d ago"),
+            (SignedDuration::from_hours(24 * 30), "30d ago"),
+        ];
+        for (age, expected) in cases {
+            assert_eq!(format_age(age), expected);
+        }
+    }
+}
+//! UI rendering tests for The Daily Update TUI.
+//!
+//! Uses Ratatui's TestBackend to verify that all panels render correctly
+//! without needing a real terminal.
+
+use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
+
+use app::{App, Panel};
+use config::feed::ConnectorConfig;
+use config::settings::Config;
+use data::db::Database;
+use data::models::{NewsItem, StockData, WeatherData};
+use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
+use jiff::tz::TimeZone;
+use ranking::{Ranked, View};
+
+// ── Test Helpers ──
+
+fn draw(app: &App, width: u16, height: u16) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| ui::layout::render(f, app)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn render_sized(app: &App, width: u16, height: u16) -> String {
+    draw(app, width, height)
+        .content()
+        .chunks(width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
+fn render(app: &App) -> String {
+    render_sized(app, 120, 40)
+}
+
+#[track_caller]
+fn assert_shows(output: &str, expected: &[&str]) {
+    for text in expected {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+fn empty_app() -> App {
+    let config = Config {
+        connectors: ConnectorConfig::starter_set(),
+        ..Config::default()
+    };
+    App::new(config, Database::in_memory().unwrap(), TimeZone::UTC)
+}
+
+fn news(headline: &str, source: &str) -> NewsItem {
+    NewsItem {
+        source: Some(source.to_string()),
+        ..create_test_news_item(headline)
+    }
+}
+
+fn stock(symbol: &str, price: f64, change: f64) -> StockData {
+    StockData {
+        price: Some(price),
+        change_percent: Some(change),
+        ..create_test_stock_data(symbol)
+    }
+}
+
+fn weather(location: &str, condition: &str) -> WeatherData {
+    WeatherData {
+        condition: Some(condition.to_string()),
+        ..create_test_weather_data(location)
+    }
+}
+
+fn app_with_data() -> App {
+    let mut app = empty_app();
+    app.news = vec![
+        news("Tech stocks rally on earnings", "Reuters").into(),
+        news("Fed holds rates steady", "AP").into(),
+    ];
+    app.stocks = vec![stock("SPY", 450.25, 1.5), stock("AAPL", 175.50, -0.75)];
+    app.weather = Some(weather("New York", "Clear"));
+    app
+}
+
+// ── Dashboard ──
+
+#[test]
+fn dashboard_shows_all_panels() {
+    let output = render(&app_with_data());
+    assert_shows(
+        &output,
+        &[
+            "NEWS",
+            "Tech stocks rally on earnings",
+            "(Reuters, just now)",
+            "Fed holds rates steady",
+            "STOCKS",
+            "SPY",
+            "450.25",
+            "+1.50% ▲",
+            "SPY Inc.",
+            "AAPL",
+            "175.50",
+            "-0.75% ▼",
+            "New York",
+            "Today",
+        ],
+    );
+    for hidden in ["Help - The Daily Update", "Edit Watchlist", "Refreshing"] {
+        assert!(!output.contains(hidden), "{hidden:?} should be hidden");
+    }
+}
+
+#[test]
+fn empty_dashboard_shows_placeholders() {
+    assert_shows(
+        &render(&empty_app()),
+        &[
+            "No news. Press 'r' to refresh.",
+            "┌ STOCKS ",
+            "No stock prices yet",
+            "Weather unavailable",
+        ],
+    );
+}
+
+#[test]
+fn renders_at_small_and_large_sizes() {
+    let mut app = app_with_data();
+    assert_shows(&render_sized(&app, 40, 15), &["NEWS"]);
+    assert_shows(&render_sized(&app, 200, 60), &["NEWS", "STOCKS"]);
+
+    // Help and quitting stay in sight on a standard terminal, even at the busiest
+    app.fetching = true;
+    app.date_prev();
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &["Refreshing... |", "[?] Help", "[q] Quit"],
+    );
+
+    app.weather_expanded = true;
+    app.help_open = true;
+    assert_shows(&render_sized(&app, 200, 60), &["Help - The Daily Update"]);
+}
+
+#[test]
+fn fetch_state_and_errors_are_shown() {
+    let mut app = app_with_data();
+    app.fetching = true;
+    app.errors.news = Some("API rate limit exceeded".to_string());
+    app.errors.stocks = Some("Tiingo API error".to_string());
+    assert_shows(
+        &render(&app),
+        &[
+            "Refreshing...",
+            "⚠ API rate limit exceeded",
+            "⚠ Tiingo API error",
+        ],
+    );
+}
+
+#[test]
+fn active_panel_has_highlighted_border() {
+    let mut app = app_with_data();
+    let border_colors = |app: &App| {
+        let buffer = draw(app, 120, 40);
+        let stocks_top = (1..40).find(|&y| buffer[(0, y)].symbol() == "┌").unwrap();
+        (buffer[(0, 0)].fg, buffer[(0, stocks_top)].fg)
+    };
+
+    assert_eq!(app.active_panel, Panel::News);
+    assert_eq!(border_colors(&app), (Color::Cyan, Color::DarkGray));
+    app.next_panel();
+    assert_eq!(border_colors(&app), (Color::DarkGray, Color::Cyan));
+}
+
+// ── News ──
+
+#[test]
+fn stories_show_their_numbers_and_why_they_are_there() {
+    let mut app = empty_app();
+    let post = |headline: &str, score, comments| Ranked {
+        pace: Some(4.2),
+        ..Ranked::from(NewsItem {
+            connector: "lobsters".to_string(),
+            source: None,
+            score,
+            comments,
+            ..create_test_news_item(headline)
+        })
+    };
+    app.news = vec![
+        Ranked {
+            rising: true,
+            topics: vec!["rust".to_string()],
+            also_on: vec!["hackernews".to_string()],
+            ..post("A faster parser", Some(312), Some(1))
+        },
+        Ranked {
+            discovery: true,
+            ..post("Something else", Some(1), None)
+        },
+    ];
+    let output = render(&app);
+    assert_shows(
+        &output,
+        &[
+            "NEWS For you, 50% popularity",
+            "↑ A faster parser (lobsters, 312 points, 1 comment, just now)",
+            "◇ Something else (lobsters, 1 point, just now)",
+            "matches rust · 4.2x the usual pace · also on hackernews",
+        ],
+    );
+    assert!(!output.contains("outside your interests"), "not selected");
+
+    app.news_next();
+    assert_shows(&render(&app), &["popular, outside your interests"]);
+}
+
+#[test]
+fn a_story_without_a_date_says_when_it_was_first_seen() {
+    let mut app = empty_app();
+    let mut item = news("Undated", "Blog");
+    item.dated = false;
+    app.news = vec![item.into()];
+    assert_shows(&render(&app), &["Undated (Blog, first seen just now)"]);
+}
+
+#[test]
+fn the_title_names_the_view_and_the_filter() {
+    let mut app = empty_app();
+    app.next_view();
+    app.next_connector();
+    app.next_connector();
+    assert_shows(&render(&app), &["NEWS Rising, only hackernews"]);
+    assert_shows(&render(&app), &["No news from hackernews."]);
+}
+
+#[test]
+fn the_projects_view_says_which_project_a_story_fits() {

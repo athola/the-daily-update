@@ -160,7 +160,7 @@ of every share and how many followers each sharer has, so its model cannot be us
 ## Consequences
 ### Positive
 - Small sources compete with large ones, and feeds without points are not shut out
-- Every order can be explained, and the line under the news does so
+- Every order can be explained, and the selected story does so
 
 ### Negative
 - Topics are words, so "rust" also matches corrosion

@@ -9,9 +9,9 @@ use app::{App, Panel};
 use config::feed::ConnectorConfig;
 use config::settings::Config;
 use data::db::Database;
-use data::models::{NewsItem, StockData, WeatherData};
+use data::models::{Alert, Alerts, NewsItem, StockData, WeatherData};
 use data::test_helpers::{create_test_news_item, create_test_stock_data, create_test_weather_data};
-use jiff::tz::TimeZone;
+use jiff::{tz::TimeZone, SignedDuration, Timestamp};
 use ranking::{Ranked, View};
 
 // ── Test Helpers ──
@@ -71,6 +71,13 @@ fn weather(location: &str, condition: &str) -> WeatherData {
     }
 }
 
+fn alert(title: &str) -> Alerts {
+    Alerts::Active(Alert {
+        title: title.to_string(),
+        ..Alert::default()
+    })
+}
+
 fn app_with_data() -> App {
     let mut app = empty_app();
     app.news = vec![
@@ -92,7 +99,7 @@ fn dashboard_shows_all_panels() {
         &[
             "NEWS",
             "Tech stocks rally on earnings",
-            "(Reuters, just now)",
+            "Reuters",
             "Fed holds rates steady",
             "STOCKS",
             "SPY",
@@ -118,7 +125,8 @@ fn empty_dashboard_shows_placeholders() {
         &[
             "No news. Press 'r' to refresh.",
             "┌ STOCKS ",
-            "No stock prices yet",
+            "No stock prices yet. Press 'r' to",
+            "refresh.",
             "Weather unavailable",
         ],
     );
@@ -164,8 +172,13 @@ fn active_panel_has_highlighted_border() {
     let mut app = app_with_data();
     let border_colors = |app: &App| {
         let buffer = draw(app, 120, 40);
-        let stocks_top = (1..40).find(|&y| buffer[(0, y)].symbol() == "┌").unwrap();
-        (buffer[(0, 0)].fg, buffer[(0, stocks_top)].fg)
+        let output = render(app);
+        let title = |row: &str| Some(row[..row.find("┌ STOCKS")?].chars().count() as u16);
+        let (stocks_top, stocks_left) = (0..)
+            .zip(output.lines())
+            .find_map(|(y, row)| Some((y, title(row)?)))
+            .unwrap();
+        (buffer[(0, 0)].fg, buffer[(stocks_left, stocks_top)].fg)
     };
 
     assert_eq!(app.active_panel, Panel::News);
@@ -206,12 +219,17 @@ fn stories_show_their_numbers_and_why_they_are_there() {
         &output,
         &[
             "NEWS For you, 50% popularity",
-            "↑ A faster parser (lobsters, 312 points, 1 comment, just now)",
-            "◇ Something else (lobsters, 1 point, just now)",
-            "matches rust · 4.2x the usual pace · also on hackernews",
+            "↑ A faster parser",
+            "lobsters · 312 points · 1 comment · just now",
+            "◇ Something else",
+            "matches rust · 4.2x the usual pace · also on",
         ],
     );
     assert!(!output.contains("outside your interests"), "not selected");
+    assert_shows(
+        &render_sized(&app, 80, 24),
+        &["matches rust · 4.2x the usual pace · also on hackernews · lobsters"],
+    );
 
     app.news_next();
     assert_shows(&render(&app), &["popular, outside your interests"]);
@@ -223,7 +241,7 @@ fn a_story_without_a_date_says_when_it_was_first_seen() {
     let mut item = news("Undated", "Blog");
     item.dated = false;
     app.news = vec![item.into()];
-    assert_shows(&render(&app), &["Undated (Blog, first seen just now)"]);
+    assert_shows(&render(&app), &["Undated", "Blog · first seen just now"]);
 }
 
 #[test]
@@ -234,6 +252,8 @@ fn the_title_names_the_view_and_the_filter() {
     app.next_connector();
     assert_shows(&render(&app), &["NEWS Rising, only hackernews"]);
     assert_shows(&render(&app), &["No news from hackernews."]);
+    app.next_view();
+    assert_shows(&render(&app), &["NEWS Latest, only hackernews"]);
 }
 
 #[test]
@@ -302,7 +322,7 @@ fn collapsed_weather_shows_summary_and_alert_marker() {
     assert_shows(&output, &["☀", "Miami", "72°F"]);
     assert!(!output.contains("⚠"));
 
-    app.weather.as_mut().unwrap().alert_title = Some("Tornado Warning".to_string());
+    app.weather.as_mut().unwrap().alerts = alert("Tornado Warning");
     assert_shows(&render(&app), &["⚠"]);
 }
 
@@ -311,9 +331,11 @@ fn expanded_weather_shows_details_and_alert() {
     let mut app = empty_app();
     app.weather = Some(WeatherData {
         humidity: None,
-        alert_title: Some("Hurricane Warning".to_string()),
-        alert_description: Some("Major hurricane approaching".to_string()),
-        alert_severity: Some("Extreme".to_string()),
+        alerts: Alerts::Active(Alert {
+            title: "Hurricane Warning".to_string(),
+            description: "Major hurricane approaching".to_string(),
+            severity: "Extreme".to_string(),
+        }),
         ..weather("Miami", "Stormy")
     });
     app.weather_expanded = true;
@@ -329,6 +351,266 @@ fn expanded_weather_shows_details_and_alert() {
             "Major hurricane approaching",
         ],
     );
+}
+
+// ── Use of the Space ──
+
+/// Fifty stories, a usual watchlist and the weather
+fn full_app() -> App {
+    let mut app = empty_app();
+    let story = |n: u32| NewsItem {
+        score: Some(1000 + n),
+        comments: Some(100 + n),
+        url: Some(format!("https://example.com/{n}")),
+        ..news(
+            &format!("Story {n:02} with a headline of the usual length for a site"),
+            "Hacker News",
+        )
+    };
+    app.news = (0..50).map(|n| story(n).into()).collect();
+    for ranked in &mut app.news {
+        ranked.pace = Some(1.5);
+    }
+    app.stocks = vec![
+        stock("SPY", 512.3, 0.4),
+        stock("QQQ", 441.2, -0.8),
+        stock("DIA", 389.9, 0.1),
+    ];
+    app.weather = Some(weather("New York", "Clear"));
+    app
+}
+
+/// A closed and an open iPhone Duo, and common terminals
+const SIZES: [(u16, u16); 7] = [
+    (45, 31),
+    (80, 24),
+    (82, 50),
+    (118, 31),
+    (120, 40),
+    (200, 50),
+    (240, 60),
+];
+
+#[test]
+fn most_of_the_height_goes_to_stories() {
+    let app = full_app();
+    for (width, height) in SIZES {
+        let output = render_sized(&app, width, height);
+        let rows: Vec<&str> = output.lines().collect();
+        let stories = rows.iter().filter(|row| row.contains(" Story ")).count();
+        let least = (height as usize * 11 / 20).min(50);
+        assert!(stories >= least, "{width}x{height}: {stories}\n{output}");
+        // What tells stories apart must not be cut off with the end of a headline
+        for row in rows.iter().filter(|row| row.contains(" Story ")) {
+            assert!(
+                row.trim_end_matches('│').trim_end().ends_with("now"),
+                "{row}"
+            );
+        }
+        assert_shows(&output, &["SPY", "512.30", "+0.40%", "DIA", "72°F"]);
+    }
+}
+
+#[test]
+fn no_line_across_the_screen_is_empty() {
+    for (width, height) in SIZES {
+        let output = render_sized(&full_app(), width, height);
+        let empty = |row: &&str| row.chars().all(|c| c == ' ' || c == '│');
+        assert_eq!(output.lines().filter(empty).count(), 0, "{output}");
+    }
+}
+
+#[test]
+fn a_wide_screen_says_more_about_each_story() {
+    let mut app = full_app();
+    app.news[1].pace = Some(2.0);
+    for (width, shown) in [
+        (80, &["1000 pts"][..]),
+        (100, &["Hacker News        1001 pts"]),
+        (
+            200,
+            &["Hacker News", "1000 pts", "100 cmts", "2.0x the usual pace"],
+        ),
+    ] {
+        assert_shows(&render_sized(&app, width, 40), shown);
+    }
+    assert!(
+        !render_sized(&app, 100, 40).contains("2.0x"),
+        "not selected"
+    );
+}
+
+#[test]
+fn details_stay_together_on_a_very_wide_screen() {
+    let output = render_sized(&full_app(), 240, 60);
+    let row = output.lines().find(|row| row.contains(" Story 01"));
+    let inside = row.unwrap().trim_matches('│').trim();
+    // Between any two parts of a row
+    let widest = inside.split(|c| c != ' ').map(str::len).max();
+    assert!(widest.unwrap() < 45, "{inside}");
+}
+
+#[test]
+fn the_selected_story_is_shown_in_full() {
+    let mut app = empty_app();
+    let headline = "A headline that is much too long for one line of a phone, up to its end";
+    app.news = vec![NewsItem {
+        score: Some(312),
+        url: Some("https://example.com/story".to_string()),
+        ..news(headline, "Lobsters")
+    }
+    .into()];
+    for (width, height) in [(45, 31), (82, 50), (120, 40)] {
+        let output = render_sized(&app, width, height);
+        assert_shows(&output, &["STORY", "its end", "Lobsters · 312 points"]);
+    }
+    assert_shows(&render(&app), &["https://example.com/story"]);
+
+    // Without room for the panel, one line goes on where the row stops
+    let output = render_sized(&app, 80, 24);
+    assert!(!output.contains("STORY"));
+    let mut rows = output.lines().filter(|row| row.contains('…'));
+    let start = rows.next().unwrap().split_once('…').unwrap().0;
+    let start = start.trim_start_matches(['│', '▶', '•', ' ']);
+    let rest = rows.next().unwrap().split_once('…').unwrap().1;
+    let (rest, details) = rest.split_once(" · ").unwrap();
+    assert_eq!(format!("{start}{rest}"), headline);
+    assert!(details.contains("Lobsters"), "{details}");
+}
+
+#[test]
+fn dates_in_the_list_are_short_and_line_up() {
+    let mut app = empty_app();
+    let story = |days: i64, dated| NewsItem {
+        dated,
+        published_at: Timestamp::now() - SignedDuration::from_hours(24 * days + 1),
+        ..news(&format!("Story of {days} days"), "Blog")
+    };
+    app.news = [story(3, true), story(364, false), story(800, true)]
+        .map(Ranked::from)
+        .to_vec();
+    let output = render_sized(&app, 80, 24);
+    let ends = |text: &str| {
+        let row = output.lines().find(|row| row.contains(text)).unwrap();
+        row.trim_end_matches('│').to_string()
+    };
+    for (story, end) in [
+        ("3 days", "    3d"),
+        ("364 days", " ~364d"),
+        ("800 days", "    2y"),
+    ] {
+        assert!(ends(story).ends_with(end), "{output}");
+    }
+}
+
+#[test]
+fn the_layout_changes_only_with_the_size() {
+    let corners = |app: &App| -> Vec<Vec<(u16, u16)>> {
+        SIZES
+            .into_iter()
+            .map(|(width, height)| {
+                let buffer = draw(app, width, height);
+                let cells = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+                let is_corner = |place: &(u16, u16)| "┌┐└┘".contains(buffer[*place].symbol());
+                cells.filter(is_corner).collect()
+            })
+            .collect()
+    };
+    for weather_expanded in [false, true] {
+        let mut app = full_app();
+        app.weather_expanded = weather_expanded;
+        let before = corners(&app);
+        app.news_next();
+        app.news[1].item.headline = "Short".to_string();
+        app.news[1].item.location = Some("Boston, MA".to_string());
+        let error = "An error too long for the title of any panel here".to_string();
+        app.errors.stocks = Some(error.clone());
+        app.errors.weather = Some(error);
+        app.fetching = true;
+        // Not the bottom border, which says other things
+        assert_eq!(corners(&app), before);
+        app.weather = None;
+        assert_eq!(corners(&app), before);
+        app.news.clear();
+        assert_eq!(corners(&app), before);
+    }
+}
+
+#[test]
+fn expanded_weather_covers_nothing() {
+    let mut app = full_app();
+    app.weather_expanded = true;
+    for (width, height) in SIZES {
+        let output = render_sized(&app, width, height);
+        assert_shows(&output, &["SPY", "DIA", "WEATHER", "Humidity"]);
+    }
+
+    // Nor do a long alert on a low terminal and many stocks on a narrow one
+    app.weather.as_mut().unwrap().alerts = Alerts::Active(Alert {
+        title: "Flood Warning".to_string(),
+        description: "The river rises. ".repeat(60),
+        severity: "Severe".to_string(),
+    });
+    app.stocks = (0..20).map(|n| stock(&format!("S{n}"), 1.0, 0.0)).collect();
+    for (width, height) in SIZES.into_iter().chain([(80, 16), (100, 24), (100, 16)]) {
+        let output = render_sized(&app, width, height);
+        assert_shows(&output, &["NEWS", " Story 00", "Flood Warning", "S0 "]);
+        if width >= 100 {
+            assert_shows(&output, &["STORY"]);
+        }
+    }
+    // The alert goes on, and says so
+    assert_shows(&render_sized(&app, 80, 24), &[" … ┘"]);
+}
+
+#[test]
+fn an_open_alert_is_shown_to_its_end_at_every_width() {
+    let mut app = full_app();
+    app.weather_expanded = true;
+    app.weather.as_mut().unwrap().alerts = Alerts::Active(Alert {
+        title: "Extraordinarily Dangerous Thunderstorm Warning".to_string(),
+        description: "Take extraordinary precautions immediately and stay far away from \
+                      every window until the evening is OVER"
+            .to_string(),
+        severity: "Extreme".to_string(),
+    });
+    app.news[0].item.location = Some("Rome".to_string());
+    app.set_story_weather("Rome", Ok(weather("Rome", "Rain")));
+    for width in 30..=130 {
+        let output = render_sized(&app, width, 60);
+        assert_shows(&output, &["OVER", "Story: Rome", "Updated"]);
+    }
+}
+
+#[test]
+fn panels_change_place_at_their_limits() {
+    let app = full_app();
+    // Whether the story and the weather have a panel, and whether the story is beside the stocks
+    let panels = |width, height| {
+        let output = render_sized(&app, width, height);
+        let has = |title: &str| output.contains(title);
+        let mut rows = output.lines();
+        let beside = rows.any(|row| row.contains(" STORY ") && row.contains(" STOCKS "));
+        (has(" STORY "), has(" WEATHER "), beside)
+    };
+    assert_eq!(panels(59, 29), (false, false, false));
+    assert_eq!(panels(59, 30), (true, false, false));
+    assert_eq!(panels(60, 29), (false, true, false));
+    assert_eq!(panels(99, 30), (true, true, false));
+    assert_eq!(panels(100, 29), (true, true, true));
+}
+
+#[test]
+fn a_very_low_terminal_has_no_empty_boxes() {
+    for height in 1..=12 {
+        let output = render_sized(&full_app(), 80, height);
+        let rows: Vec<&str> = output.lines().collect();
+        let is_empty_box = |pair: &[&str]| pair[0].contains("┌ STOCKS") && pair[1].contains('└');
+        assert!(!rows.windows(2).any(is_empty_box), "{output}");
+        if height > 3 {
+            assert_shows(&output, &["Story 00"]);
+        }
+    }
 }
 
 // ── Modals ──
@@ -360,29 +642,34 @@ fn stock_browser_shows_list_filter_and_help() {
 
 #[test]
 fn every_state_renders_at_every_small_size() {
-    let mut app = app_with_data();
-    app.open_stock_browser();
-    let error = Some("An error too long for the title of a small panel".to_string());
-    app.errors.news = error.clone();
-    app.errors.stocks = error.clone();
-    app.errors.weather = error.clone();
-    app.stock_browser.error = error;
-    for (expanded, browser, help) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, true, true),
-    ] {
+    let render_all = |expanded, browser, help| {
+        let mut app = app_with_data();
+        app.open_stock_browser();
+        let error = Some("An error too long for the title of a small panel".to_string());
+        app.errors.news = error.clone();
+        app.errors.stocks = error.clone();
+        app.errors.weather = error.clone();
+        app.stock_browser.error = error;
         app.weather_expanded = expanded;
         app.stock_browser_open = browser;
         app.help_open = help;
         // Every height up to where all parts fit, at widths around each layout limit
-        for width in [1, 2, 3, 4, 5, 6, 12, 25, 30] {
-            for height in 1..=20 {
+        for width in [1, 2, 3, 4, 5, 6, 12, 25, 30, 59, 60, 69, 70, 99, 100, 140] {
+            for height in (1..=20).chain([27, 28, 40]) {
                 draw(&app, width, height);
             }
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        for (expanded, browser, help) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            scope.spawn(move || render_all(expanded, browser, help));
+        }
+    });
 }
 
 #[test]
@@ -410,7 +697,7 @@ fn help_fits_a_standard_terminal() {
             "News",
             "Actions",
             "Refresh all data",
-            "Toggle weather panel",
+            "Open or close the weather",
             "Open stock browser",
             "Quit application",
             "Show this help",
@@ -420,13 +707,18 @@ fn help_fits_a_standard_terminal() {
         ],
     );
     assert_shows(&render_sized(&app, 80, 12), &["Press any key to close"]);
+    assert_shows(
+        &render_sized(&app, 45, 31),
+        &["For you, rising, latest, projects│"],
+    );
 }
 
 #[test]
 fn weather_errors_are_shown() {
     let mut app = empty_app();
     app.errors.weather = Some("HTTP 401".to_string());
-    assert_shows(&render(&app), &["[w] error"]);
+    assert_shows(&render(&app), &["WEATHER ⚠ HTTP 401"]);
+    assert_shows(&render_sized(&app, 50, 30), &["[w] error"]);
     app.weather_expanded = true;
     assert_shows(&render(&app), &["⚠ HTTP 401"]);
 }
@@ -435,24 +727,73 @@ fn weather_errors_are_shown() {
 fn collapsed_weather_fits_long_city_names() {
     let mut app = empty_app();
     app.weather = Some(WeatherData {
-        alert_title: Some("Flood Warning".to_string()),
+        alerts: alert("Flood Warning"),
         ..weather("San Francisco", "Clear")
     });
-    assert_shows(&render(&app), &["San Francisco 72°F", "⚠"]);
+    assert_shows(&render(&app), &["San Francisco 72°F", "⚠ Flood Warning"]);
+
+    // An error must not hide that there is an alert
+    app.errors.weather = Some("An error that takes more than one line".to_string());
+    assert_shows(&render_sized(&app, 80, 24), &["⚠ ☀ San Francisco"]);
 }
 
 #[test]
-fn stocks_beyond_the_visible_cards_are_counted() {
+fn stocks_without_room_are_counted() {
     let mut app = empty_app();
     app.stocks = (0..8).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
-    assert_shows(&render(&app), &["+2 more"]);
+    assert_shows(&render(&app), &["S0", "S7"]);
+    assert_shows(&render_sized(&app, 45, 16), &["S0", "+5 more"]);
+    app.weather = Some(weather("A town with a name that is far too long", "Clear"));
+    assert_shows(&render_sized(&app, 45, 16), &["A town", " +5 more ┘"]);
+
+    app.stocks = (0..30).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
+    // Two columns of three
+    assert_shows(&render_sized(&app, 80, 24), &["S5 ", "+24 more"]);
+}
+
+#[test]
+fn six_stocks_are_in_sight_on_every_usual_terminal() {
+    let mut app = full_app();
+    app.stocks = (0..6).map(|i| stock(&format!("S{i}"), 1.0, 0.0)).collect();
+    for (width, height) in SIZES.into_iter().chain([(100, 24), (107, 24), (108, 24)]) {
+        assert_shows(&render_sized(&app, width, height), &["S0 ", "S5 "]);
+    }
+}
+
+#[test]
+fn prices_that_did_not_change_or_are_unknown_say_so() {
+    let mut app = empty_app();
+    let unknown = StockData {
+        price: None,
+        change_percent: None,
+        ..create_test_stock_data("NONE")
+    };
+    app.stocks = vec![stock("SAME", 12.5, 0.0), unknown];
+    assert_shows(
+        &render(&app),
+        &["SAME      12.50   0.00% ─", "NONE        N/A     N/A"],
+    );
+}
+
+#[test]
+fn stocks_in_two_columns_stay_apart() {
+    let mut app = empty_app();
+    let named = |i| StockData {
+        name: Some("A company with a very long name".to_string()),
+        ..stock(&format!("S{i}"), 1.0, 0.0)
+    };
+    app.stocks = (0..6).map(named).collect();
+    for (width, second_column) in [(80, "  S3 "), (90, "  S3 "), (120, "  S5 ")] {
+        let output = render_sized(&app, width, 24);
+        assert_shows(&output, &["S0", second_column, "S5"]);
+    }
 }
 
 #[test]
 fn a_failed_alert_check_is_visible() {
     let mut app = empty_app();
     app.weather = Some(WeatherData {
-        alerts_unavailable: true,
+        alerts: Alerts::Unknown,
         ..weather("Miami", "Clear")
     });
     assert_shows(&render(&app), &["alerts?"]);
@@ -544,11 +885,23 @@ fn the_selected_storys_weather_is_a_line_in_the_expanded_view() {
     assert!(!render(&app).contains("alerts?"));
 
     let unchecked = WeatherData {
-        alerts_unavailable: true,
+        alerts: Alerts::Unknown,
         ..weather("Boston", "Rain")
     };
     app.set_story_weather("Boston, MA", Ok(unchecked));
     assert_shows(&render(&app), &["Story: Boston, MA 72°F, Rain  alerts?"]);
+
+    // The story's city comes before the text of an alert here, which can be long
+    app.weather.as_mut().unwrap().alerts = alert("Heat Advisory");
+    let warned = WeatherData {
+        alerts: alert("Flood Warning"),
+        ..weather("Boston", "Rain")
+    };
+    app.set_story_weather("Boston, MA", Ok(warned));
+    let output = render(&app);
+    assert_shows(&output, &["Story: Boston, MA 72°F, Rain  ⚠ Flood Warning"]);
+    assert!(output.find("Story: Boston") < output.find("Heat Advisory"));
+    app.weather.as_mut().unwrap().alerts = Alerts::None;
 
     app.set_story_weather("Boston, MA", Err("Could not connect".to_string()));
     assert_shows(

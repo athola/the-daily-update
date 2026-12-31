@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Headlines come from strangers, so nothing from elsewhere may load or run -->
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; connect-src 'self'; img-src 'self'; manifest-src 'self'; script-src 'sha256-PwvD8XOu6wZSvfSB3BJ3n/PEhPPuN5tEccvFp/B5Pfs='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1416" media="(prefers-color-scheme: dark)">
+<title>The Daily Update</title>
+<link rel="manifest" href="app.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f4f6f8, #0e1416);
+  --card: light-dark(#ffffff, #182124);
+  --ink: light-dark(#14201f, #e8eeee);
+  --quiet: light-dark(#5a6769, #98a6a8);
+  --line: light-dark(#dfe5e7, #283437);
+  --accent: light-dark(#0b5c6b, #6fcfdf);
+  --bad: light-dark(#a8321f, #ff9c8a);
+  --good: light-dark(#1e7b34, #7fd694);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 17px/1.35 -apple-system, system-ui, sans-serif;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+header {
+  background: var(--page); border-bottom: 1px solid var(--line); padding: 8px 16px;
+}
+.line { display: flex; align-items: center; gap: 12px; }
+h1 { font-size: 18px; margin: 0; flex: 1; white-space: nowrap; }
+/* What is wrong and the age are below each other, as a closed phone has no room beside the title */
+#age { font-size: 13px; line-height: 1.25; white-space: pre; text-align: right; color: var(--quiet); }
+#age.old { color: var(--bad); font-weight: 600; }
+.controls { display: flex; gap: 8px; margin-top: 8px; }
+.choices { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
+button, .button, select {
+  font: inherit; font-size: 15px; color: var(--ink); background: var(--card); text-decoration: none;
+  border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 0 12px;
+  display: inline-flex; align-items: center; white-space: nowrap;
+}
+/* Safari zooms in on a field with text below 16px */
+select { font-size: 16px; margin-left: auto; width: 88px; padding: 0 6px; }
+button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--page); }
+main { padding: 0 16px 16px; max-width: 1100px; margin: auto; }
+ol { list-style: none; margin: 0; padding: 0; }
+#news li { border-bottom: 1px solid var(--line); }
+#news a, #news span.story { display: block; padding: 10px 0; color: inherit; text-decoration: none; }
+.title { font-weight: 600; overflow-wrap: anywhere; }
+.about { display: block; font-size: 14px; color: var(--quiet); margin-top: 2px; overflow-wrap: anywhere; }
+.rising { color: var(--accent); font-weight: 600; }
+/* Weather and stocks drift past in one line, faded at both ends */
+#ticker { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+#pause { border: 0; background: none; width: 44px; justify-content: center; color: var(--quiet); }
+#facts {
+  flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; white-space: nowrap; padding: 10px 0;
+  font-size: 15px; font-variant-numeric: tabular-nums;
+  overscroll-behavior-x: contain; -webkit-user-select: none; user-select: none;
+  mask-image: linear-gradient(to right, transparent, #000 24px calc(100% - 24px), transparent);
+}
+#facts .round { display: inline-flex; gap: 24px; padding-right: 24px; }
+#facts b { font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { #facts { mask-image: none; } #pause { display: none; } }
+.alert, #problems { color: var(--bad); font-size: 14px; overflow-wrap: anywhere; }
+.alert { padding: 8px 0; }
+summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+#problems ul { margin: 0; padding: 0 0 10px 18px; }
+.up { color: var(--good); } .down { color: var(--bad); }
+[hidden] { display: none !important; }
+/* Only for screen readers */
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* The open iPhone Duo is 669 wide upright and 951 on its side, the closed one 382. Two equal
+   columns keep words out of its fold. */
+@media (min-width: 640px) {
+  header { display: flex; gap: 16px; align-items: center; }
+  header .line { flex: 1; }
+  h1 { flex: none; }
+  .controls { margin: 0; }
+  select { width: auto; max-width: 200px; }
+  #news { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; }
+}
+@media (min-width: 640px) and (max-width: 899px) {
+  h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="line">
+    <h1>The Daily Update</h1><span id="age">Loading</span>
+    <span id="trouble" class="unseen" role="status"></span>
+    <a class="button" id="terminal" href="terminal.html" hidden>Terminal</a>
+  </div>
+  <div class="controls">
+    <div class="choices" id="views" role="group" aria-label="Order"></div>
+    <select id="sources" aria-label="Source"></select>
+  </div>
+</header>
+<main>
+  <div id="ticker" hidden>
+    <section id="facts" aria-label="Weather and stocks" tabindex="0"></section>
+    <button id="pause" aria-label="Pause weather and stocks" aria-pressed="false"></button>
+  </div>
+  <div class="alert" id="alert" hidden></div>
+  <details id="problems" hidden><summary></summary><ul></ul></details>
+  <section aria-label="News"><ol id="news"></ol></section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const MINUTE = 60_000, OLD = 2 * 60 * MINUTE;
+const PATIENCE = 10_000; // Milliseconds. Without Tailscale a request can hang for minutes.
+let today = null, view = "For you", source = null;
+// Why the last try to load the news failed, in a word and in full
+let trouble = null;
+
+// Text is only ever set as text: headlines can hold markup
+function make(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function age(since) {
+  const minutes = Math.floor((Date.now() - since) / MINUTE);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return minutes + "m ago";
+  if (minutes < 24 * 60) return Math.floor(minutes / 60) + "h ago";
+  return Math.floor(minutes / 60 / 24) + "d ago";
+}
+function counted(number, what) {
+  return number === null ? "" : `${number} ${what}${number === 1 ? "" : "s"}`;
+}
+function viewButtons(names) {
+  const box = $("views"), known = [...box.children].map(button => button.textContent);
+  // Replacing the buttons would take the focus from them
+  if (known.join() !== names.join()) {
+    box.replaceChildren(...names.map(name => {
+      const button = make("button", "", name);
+      button.onclick = () => { view = name; show(); scrollTo(0, 0); };
+      return button;
+    }));
+  }
+  for (const button of box.children) button.setAttribute("aria-pressed", button.textContent === view);
+}
+function sourceMenu(names) {
+  // Replacing an open menu would close it
+  const menu = $("sources"), known = [...menu.options].slice(1).map(option => option.value);
+  if (known.join() !== names.join() || !menu.options.length) {
+    menu.replaceChildren(new Option("All", ""), ...names.map(name => new Option(name, name)));
+  }
+  menu.value = source ?? "";
+  menu.hidden = names.length < 2;
+}
+$("sources").onchange = event => { source = event.target.value || null; show(); scrollTo(0, 0); };
+// A line that drifts to the left without end. A swipe moves it faster, a tap pauses it.
+const ticker = (() => {
+  const SPEED = 30, REST = 200; // Pixels a second, and milliseconds until a swipe is over
+  const line = $("facts"), pause = $("pause"), still = matchMedia("(prefers-reduced-motion: reduce)");
+  let facts = [], width = 0, place = 0, before = 0, swiped = -REST, frame = 0;
+  let held = false, paused = false, changed = false;
+
+  // Copies follow each other, so that there is always more on both sides
+  function draw() {
+    // The end of a touch is only reported if what was touched is still there
+    changed = held;
+    if (held) return;
+    $("ticker").hidden = !facts.length;
+    if (!facts.length) { width = 0; return; }
+    line.title = still.matches ? "Swipe to see more" : "Tap to pause, swipe to go faster";
+    const round = make("span", "round");
+    round.append(...facts.map(fact => fact.cloneNode(true)));
+    line.replaceChildren(round);
+    const old = width;
+    width = still.matches ? 0 : round.getBoundingClientRect().width;
+    if (!width) return;
+    const copies = Math.ceil(line.clientWidth / width) + 5;
+    for (let n = 1; n < copies; n++) {
+      const copy = round.cloneNode(true);
+      copy.setAttribute("aria-hidden", "true");
+      line.append(copy);
+    }
+    line.scrollLeft = width * 2 + (old ? place % old : 0) % width;
+    move();
+  }
+  // Frames cost battery, so there are none while nothing moves
+  function move() {
+    place = line.scrollLeft;
+    if (frame || paused || !width) return;
+    before = performance.now();
+    frame = requestAnimationFrame(step);
+  }
+  function step(now) {
+    frame = 0;
+    if (paused || !width) return;
+    const passed = Math.min(Math.max(now - before, 0), 100);
+    before = now;
+    // Moving the line during a swipe would stop the swipe
+    if (held || now - swiped < REST) place = line.scrollLeft;
+    else {
+      // Safari drops fractions of a pixel, so they are kept here
+      place = width * 2 + (place + SPEED * passed / 1000) % width;
+      line.scrollLeft = place;
+    }
+    frame = requestAnimationFrame(step);
+  }
+  function toggle() {
+    paused = !paused;
+    pause.setAttribute("aria-pressed", paused);
+    pause.textContent = paused ? "▶\uFE0E" : "❚❚";
+    move();
+  }
+  pause.textContent = "❚❚";
+  pause.onclick = toggle;
+  line.addEventListener("click", () => still.matches || toggle());
+  line.addEventListener("scroll", () => {
+    const now = performance.now();
+    if (held || now - swiped < REST || Math.abs(line.scrollLeft - place) > 2) swiped = now;
+    if (paused) place = line.scrollLeft;
+  }, { passive: true });
+  line.addEventListener("touchstart", () => held = true, { passive: true });
+  for (const end of ["touchend", "touchcancel"]) {
+    line.addEventListener(end, () => {
+      held = false;
+      swiped = performance.now();
+      if (changed) draw();
+    }, { passive: true });
+  }
+  still.addEventListener("change", draw);
+  // Folding the phone changes how many copies fill the line
+  addEventListener("resize", draw);
+
+  return {
+    fill(next) {
+      const text = all => all.map(fact => fact.outerHTML).join();
+      if (text(next) === text(facts)) return;
+      facts = next;
+      draw();
+    },
+  };
+})();
+function storyRow(story) {
+  const row = make("li"), body = make(story.url ? "a" : "span", story.url ? "" : "story");
+  if (story.url) { body.href = story.url; body.target = "_blank"; body.rel = "noopener noreferrer"; }
+  const counts = [
+    counted(story.score, "point"),
+    counted(story.comments, "comment"),
+  ];
+  const about = make("span", "about");
+  if (story.rising) about.append(make("span", "rising", "Rising"), " · ");
+  // Without a date from the source it is only known when the app first saw the story
+  const when = (story.dated === false ? "first seen " : "") + age(story.published);
+  about.append([story.source, when, ...counts, story.why].filter(Boolean).join(" · "));
+  body.append(make("span", "title", story.title), about);
+  row.append(body);
+  return row;
+}
+// How old the news is, and whether it could be loaded
+function status() {
+  // A file from before an update has only the time when it was written
+  const fetched = today?.fetched === undefined ? today?.written ?? null : today.fetched;
+  const old = fetched !== null && Date.now() - fetched > OLD;
+  const when = !today ? "" : fetched === null ? "No news yet" : age(fetched);
+  $("age").textContent = trouble ? [trouble.word, when].filter(Boolean).join("\n")
+    : (old ? "Out of date\n" : "") + (when || "Loading");
+  $("age").className = trouble || old ? "old" : "";
+  // Not the age, which would be read out every minute
+  if ($("trouble").textContent !== (trouble?.text ?? "")) $("trouble").textContent = trouble?.text ?? "";
+
+  const problems = [...trouble ? [trouble.text] : [], ...today?.problems ?? []];
+  const [summary, list] = $("problems").children;
+  $("problems").hidden = !problems.length;
+  summary.textContent = "⚠ " + counted(problems.length, "problem");
+  list.replaceChildren(...problems.map(problem => make("li", "", problem)));
+}
+const since = time => Date.now() - time > OLD ? ` (${age(time)})` : "";
+function show() {
+  status();
+  if (!today) return;
+  const current = today.views.find(v => v.name === view) ?? today.views[0];
+  view = current.name;
+  const sources = [...new Set(today.views.flatMap(v => v.stories.map(s => s.from)))].sort();
+  if (!sources.includes(source)) source = null;
+  viewButtons(today.views.map(v => v.name));
+  sourceMenu(sources);
+
+  const stories = current.stories.filter(s => source === null || s.from === source);
+  const focused = document.activeElement?.closest("#news a")?.href;
+  $("news").replaceChildren(...stories.map(storyRow));
+  if (focused) [...$("news").querySelectorAll("a")].find(a => a.href === focused)?.focus({ preventScroll: true });
+  if (!stories.length) {
+    const why = current.empty ?? `No stories from ${source ?? "any source"} in this view.`;
+    $("news").append(make("li", "about", why));
+  }
+
+  const { weather, stocks } = today;
+  const facts = [];
+  if (weather) {
+    const fact = make("span"), degrees = weather.fahrenheit;
+    fact.append(make("b", "", degrees === null ? "" : Math.round(degrees) + "°F "));
+    fact.append([weather.condition, weather.place].filter(Boolean).join(", "));
+    fact.append(since(weather.fetched));
+    facts.push(fact);
+  }
+  for (const { symbol, name, price, change_percent: change, fetched } of stocks) {
+    const fact = make("span");
+    fact.append(make("b", "", symbol), ` ${price === null ? "–" : price.toFixed(2)} `);
+    if (change !== null) {
+      fact.append(make("span", change < 0 ? "down" : "up", (change > 0 ? "+" : "") + change.toFixed(2) + "%"));
+    }
+    fact.append(since(fetched));
+    if (name) fact.title = name;
+    facts.push(fact);
+  }
+  ticker.fill(facts);
+
+  const alert = weather?.alert ? "⚠ " + weather.alert + since(weather.fetched)
+    : weather?.alerts_unknown ? "Weather alerts could not be checked" : "";
+  $("alert").hidden = !alert;
+  $("alert").textContent = alert;
+}
+// The stories on screen stay, but must not look current
+async function news() {
+  let answer;
+  try {
+    answer = await fetch("today.json", { cache: "no-store", signal: AbortSignal.timeout(PATIENCE) });
+  } catch (error) {
+    console.warn(error);
+    return { word: "Offline", text: "Your computer does not answer. Is it on, and Tailscale too?" };
+  }
+  if (!answer.ok) return { word: "No update", text: `Your computer answered with error ${answer.status}.` };
+  try {
+    const next = await answer.json();
+    if (!next.views.length) throw new Error("No views");
+    today = next;
+    return null;
+  } catch (error) {
+    console.error(error);
+    return { word: "No update", text: "The answer of your computer could not be read." };
+  }
+}
+async function load() {
+  trouble = await news();
+  show();
+}
+// The terminal is optional, and can be started later
+async function findTerminal() {
+  const options = { cache: "no-store", signal: AbortSignal.timeout(PATIENCE) };
+  const found = await fetch("terminal/", options).then(answer => answer.ok, () => false);
+  $("terminal").hidden = !found;
+}
+function refresh() {
+  load();
+  findTerminal();
+}
+refresh();
+setInterval(refresh, 5 * MINUTE);
+setInterval(status, MINUTE);
+// iOS pauses a page in the background, so the ages on it are old
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  show();
+  refresh();
+});
+</script>
+</body>
+</html>

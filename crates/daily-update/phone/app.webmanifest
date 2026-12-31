@@ -1,0 +1,9 @@
+{
+  "name": "The Daily Update",
+  "short_name": "Daily",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f4f6f8",
+  "theme_color": "#0b5c6b",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }]
+}

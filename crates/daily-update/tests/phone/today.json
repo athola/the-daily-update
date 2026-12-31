@@ -1,0 +1,32 @@
+{
+  "written": 1,
+  "fetched": 20,
+  "rising_pace": 3.0,
+  "views": [
+    {
+      "name": "For you",
+      "stories": [
+        {
+          "title": "<img src=x onerror=alert(1)> & <b>bold</b>", "url": "https://a.example/markup", "from": "hackernews",
+          "source": "a.example", "why": "matches hit", "published": 300, "dated": true, "score": 1, "comments": 12,
+          "pace": 4.5, "rising": true
+        },
+        {
+          "title": "Undated and fast", "url": null, "from": "lobsters", "source": "lobsters", "why": "",
+          "published": 90, "dated": false, "score": null, "comments": null, "pace": 9.0, "rising": false
+        }
+      ],
+      "empty": null
+    },
+    { "name": "Rising", "stories": [], "empty": "Nothing is rising right now." }
+  ],
+  "weather": {
+    "place": "Boston, MA", "fahrenheit": 72.5, "condition": "Sunny", "alert": "Flood Warning", "alerts_unknown": false,
+    "fetched": 40
+  },
+  "stocks": [
+    { "symbol": "MSFT", "name": "Microsoft", "price": 150.0, "change_percent": 1.5, "fetched": 50 },
+    { "symbol": "ZZZ", "name": null, "price": null, "change_percent": null, "fetched": 50 }
+  ],
+  "problems": []
+}

@@ -165,6 +165,15 @@ mod tests {
         build(&config.connectors[0], &config.api_keys(), &test_client())
     }
 
+    #[test]
+    fn only_known_sites_have_errors_that_anyone_may_read() {
+        let public = REGISTRY.iter().map(|(kind, _)| *kind);
+        let public = public.filter(|kind| !ConnectorConfig::new(kind).has_private_errors());
+        let expected = [config::feed::NEWSAPI, "hackernews", "lobsters", "feed"];
+        assert_eq!(public.collect::<Vec<_>>(), expected);
+        assert!(ConnectorConfig::new("added later").has_private_errors());
+    }
+
     fn build_from(entry: &str) -> Result<(), String> {
         connector(entry).map(|_| ())
     }

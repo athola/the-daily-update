@@ -6,7 +6,7 @@
 
 use jiff::Timestamp;
 
-use crate::models::{NewsItem, StockData, Story, WeatherData};
+use crate::models::{Alerts, NewsItem, StockData, Story, WeatherData};
 
 pub fn create_test_news_item(headline: &str) -> NewsItem {
     let story = Story {
@@ -33,10 +33,7 @@ pub fn create_test_weather_data(location: &str) -> WeatherData {
         condition: Some("Sunny".to_string()),
         humidity: Some(50),
         wind_speed: Some(10.0),
-        alert_title: None,
-        alert_description: None,
-        alert_severity: None,
-        alerts_unavailable: false,
+        alerts: Alerts::None,
         fetched_at: Timestamp::now(),
     }
 }
