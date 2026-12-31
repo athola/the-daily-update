@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use super::layout::render_panel;
-use super::relative_time::format_relative_time;
+use super::relative_time::short_age;
 use super::story_panel::details;
 use app::{App, Panel};
 
@@ -35,12 +35,21 @@ pub(crate) fn render_news_panel(frame: &mut Frame, app: &App, area: Rect, descri
 
     let errors = app.errors.news_panel();
     let mut content = render_panel(frame, area, title_parts, &errors, is_active);
+    let width = content
+        .width
+        .saturating_sub(Span::raw(SELECTION).width() as u16);
+    let columns = Columns::new(app, width);
     if let Some(selected) = app.news.get(app.news_selected) {
         if describe_selected && content.height >= MIN_HEIGHT_FOR_REASONS {
             let [list, reasons] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(content);
-            // The reason comes first, because the end can be cut off
-            let mut parts = vec![selected.reasons(), details(selected)];
+            // The end can be cut off, so what is nowhere else comes first
+            let (_, rest) = split(&selected.item.headline, columns.headline);
+            let rest = match rest {
+                "" => String::new(),
+                rest => format!("…{rest}"),
+            };
+            let mut parts = vec![rest, selected.reasons(), details(selected)];
             parts.retain(|part| !part.is_empty());
             let line = Line::styled(format!("  {}", parts.join(" · ")), Color::DarkGray);
             frame.render_widget(Paragraph::new(line), reasons);
@@ -52,10 +61,6 @@ pub(crate) fn render_news_panel(frame: &mut Frame, app: &App, area: Rect, descri
         let text = format!("  {}", app.why_no_news());
         vec![ListItem::new(Line::styled(text, Color::DarkGray))]
     } else {
-        let width = content
-            .width
-            .saturating_sub(Span::raw(SELECTION).width() as u16);
-        let columns = Columns::new(app, width);
         app.news
             .iter()
             .map(|ranked| ListItem::new(columns.row(ranked)))
@@ -91,17 +96,23 @@ fn order(app: &App) -> String {
     }
 }
 
-/// Widths of the parts of a row. Zero leaves a part out.
+/// What stands after the headline, in this order
+#[derive(Clone, Copy, PartialEq)]
+enum Detail {
+    Why,
+    Source,
+    Score,
+    Comments,
+    Age,
+}
+
+/// Widths of the parts of a row.
 ///
 /// The parts line up, so that stories can be compared by looking down a column. A headline
 /// that is too long is shortened, and what stands after it stays in sight.
 struct Columns {
     headline: usize,
-    why: usize,
-    source: usize,
-    score: usize,
-    comments: usize,
-    age: usize,
+    details: Vec<(Detail, usize)>,
 }
 
 const MARKER: usize = 2;
@@ -112,37 +123,34 @@ const MAX_WHY: usize = 56;
 impl Columns {
     fn new(app: &App, width: u16) -> Self {
         let has = |value: fn(&Ranked) -> bool| app.news.iter().any(value);
-        let from = |least: u16, column: usize| if width >= least { column } else { 0 };
-        let mut columns = Self {
-            headline: 0,
-            why: from(155, 36),
-            source: from(95, 16),
-            score: match has(|ranked| ranked.item.score.is_some()) {
-                true => from(55, 9),
-                false => 0,
-            },
-            comments: match has(|ranked| ranked.item.comments.is_some()) {
-                true => from(115, 10),
-                false => 0,
-            },
-            age: from(25, 4),
-        };
-        let others = [
-            columns.why,
-            columns.source,
-            columns.score,
-            columns.comments,
-            columns.age,
-        ];
-        let taken = others.iter().filter(|width| **width > 0);
-        let taken: usize = taken.map(|width| width + GAP.len()).sum();
-        columns.headline = (width as usize).saturating_sub(MARKER + taken);
-        if columns.why > 0 && columns.headline > MAX_HEADLINE {
-            let spare = columns.headline - MAX_HEADLINE;
-            columns.headline = MAX_HEADLINE;
-            columns.why = MAX_WHY.min(columns.why + spare);
+        // Each from the width at which it leaves enough for the headline
+        let mut details: Vec<(Detail, usize)> = [
+            (155, Detail::Why, 36),
+            (95, Detail::Source, 16),
+            (55, Detail::Score, 9),
+            (115, Detail::Comments, 10),
+            (25, Detail::Age, 5),
+        ]
+        .into_iter()
+        .filter(|(least, detail, _)| {
+            let is_known = match detail {
+                Detail::Score => has(|ranked| ranked.item.score.is_some()),
+                Detail::Comments => has(|ranked| ranked.item.comments.is_some()),
+                Detail::Why | Detail::Source | Detail::Age => true,
+            };
+            width >= *least && is_known
+        })
+        .map(|(_, detail, width)| (detail, width))
+        .collect();
+
+        let taken: usize = details.iter().map(|(_, width)| width + GAP.len()).sum();
+        let mut headline = (width as usize).saturating_sub(MARKER + taken);
+        if let Some((Detail::Why, why)) = details.first_mut() {
+            let spare = headline.saturating_sub(MAX_HEADLINE);
+            headline -= spare;
+            *why = MAX_WHY.min(*why + spare);
         }
-        columns
+        Self { headline, details }
     }
 
     fn row(&self, ranked: &Ranked) -> Line<'static> {
@@ -162,33 +170,21 @@ impl Columns {
         let count = |count: Option<u32>, unit| {
             count.map_or_else(String::new, |count| format!("{count} {unit}"))
         };
-        let age = format_relative_time(item.published_at);
-        let age = age.trim_start_matches("just ").trim_end_matches(" ago");
-        let quiet = Color::DarkGray;
-        for (width, text, colour, right) in [
-            (self.why, ranked.reasons(), Color::Cyan, false),
-            (self.source, item.publisher().to_string(), quiet, false),
-            (self.score, count(item.score, "pts"), quiet, true),
-            (self.comments, count(item.comments, "cmts"), quiet, true),
-            // The day it was first seen is not its date
-            (
-                self.age,
-                if item.dated {
-                    age.to_string()
-                } else {
-                    format!("~{age}")
-                },
-                quiet,
-                true,
-            ),
-        ] {
-            if width == 0 {
-                continue;
-            }
-            let text = if right {
-                format!("{text:>width$}")
-            } else {
-                fit(&text, width)
+        for &(detail, width) in &self.details {
+            let text = match detail {
+                Detail::Why => fit(&ranked.reasons(), width),
+                Detail::Source => fit(item.publisher(), width),
+                Detail::Score => fit_right(&count(item.score, "pts"), width),
+                Detail::Comments => fit_right(&count(item.comments, "cmts"), width),
+                Detail::Age => {
+                    // The day it was first seen is not its date
+                    let about = if item.dated { "" } else { "~" };
+                    fit_right(&format!("{about}{}", short_age(item.published_at)), width)
+                }
+            };
+            let colour = match detail {
+                Detail::Why => Color::Cyan,
+                _ => Color::DarkGray,
             };
             spans.push(Span::styled(format!("{GAP}{text}"), colour));
         }
@@ -196,27 +192,49 @@ impl Columns {
     }
 }
 
-/// Fill or shorten to this many terminal cells. Some characters take two.
-fn fit(text: &str, width: usize) -> String {
-    let cells = |text: &str| Span::raw(text).width();
-    let mut fitted = text.to_string();
-    if cells(text) > width {
-        fitted.clear();
-        let mut used = 0;
-        for character in text.chars() {
-            used += cells(character.encode_utf8(&mut [0; 4]));
-            // The last cell is for the ellipsis
-            if used >= width {
-                break;
-            }
-            fitted.push(character);
-        }
-        if width > 0 {
-            fitted.push('…');
-        }
+fn cells(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// Split a text that is wider than this many terminal cells, with one left for an ellipsis.
+/// Some characters take two, and some that follow each other are drawn as one.
+fn split(text: &str, width: usize) -> (&str, &str) {
+    if cells(text) <= width {
+        return (text, "");
     }
-    let missing = width.saturating_sub(cells(&fitted));
-    fitted + &" ".repeat(missing)
+    let (mut used, mut end) = (0, 0);
+    for part in Span::raw(text).styled_graphemes(Style::default()) {
+        used += cells(part.symbol);
+        if used >= width {
+            break;
+        }
+        end += part.symbol.len();
+    }
+    text.split_at(end)
+}
+
+fn shortened(text: &str, width: usize) -> (String, String) {
+    let (start, rest) = split(text, width);
+    let ellipsis = if rest.is_empty() || width == 0 {
+        ""
+    } else {
+        "…"
+    };
+    let fitted = format!("{start}{ellipsis}");
+    let missing = " ".repeat(width.saturating_sub(cells(&fitted)));
+    (fitted, missing)
+}
+
+/// Fill or shorten to this many terminal cells
+fn fit(text: &str, width: usize) -> String {
+    let (text, missing) = shortened(text, width);
+    text + &missing
+}
+
+/// The same with the text at the right
+fn fit_right(text: &str, width: usize) -> String {
+    let (text, missing) = shortened(text, width);
+    missing + &text
 }
 
 #[cfg(test)]
@@ -233,10 +251,15 @@ mod tests {
             ("日本語", 5, "日本…"),
             // Half a character cannot be shown
             ("日本語", 4, "日… "),
+            // A flag and a family are several characters each
+            ("🇩🇪🇫🇷🇮🇹", 5, "🇩🇪🇫🇷…"),
+            ("👩‍👩‍👧 abc", 4, "👩‍👩‍👧 …"),
             ("abc", 1, "…"),
             ("abc", 0, ""),
         ] {
             assert_eq!(fit(text, width), expected, "{text} in {width}");
         }
+        assert_eq!(fit_right("9 pts", 7), "  9 pts");
+        assert_eq!(fit_right("123456 pts", 7), "123456…");
     }
 }

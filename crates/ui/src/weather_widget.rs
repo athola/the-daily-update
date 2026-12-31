@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use super::layout::{format_or_na, render_on_bottom_border, render_panel, MEDIUM};
+use super::layout::{format_or_na, render_on_bottom_border, render_panel, wrapped_height, BORDERS};
 use super::relative_time::format_relative_time;
 use app::App;
 use data::models::{Alerts, WeatherData};
@@ -64,6 +64,10 @@ pub(crate) fn render_expanded_weather(frame: &mut Frame, app: &App, area: Rect) 
         let position = lines.len().min(3);
         lines.insert(position, story_line(location, weather));
     }
+    if wrapped_height(&lines, content.width) > content.height {
+        let more = Line::styled(" … ", Color::Yellow).right_aligned();
+        render_on_bottom_border(frame, area, more);
+    }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), content);
 }
 
@@ -71,14 +75,16 @@ pub(crate) fn render_expanded_weather(frame: &mut Frame, app: &App, area: Rect) 
 /// known, so that the panels do not move with a refresh or the selection. Only an alert, which
 /// is rare and matters, makes the panel higher.
 pub(crate) fn expanded_weather_height(app: &App, width: u16) -> u16 {
-    // The line with the numbers is wrapped on a phone
-    let usual = if width < MEDIUM { 5 } else { 4 };
-    let inside = width.saturating_sub(2).max(1) as usize;
+    let inside = width.saturating_sub(BORDERS);
+    // The place, the update and the story
+    let others = 3;
+    let numbers = wrapped_height(&[Line::raw(LONGEST_NUMBERS)], inside);
     let alert = app.weather.as_ref().map(alert_lines).unwrap_or_default();
-    let alert: usize = alert.iter().map(|line| line.width().div_ceil(inside)).sum();
-    let borders = 2;
-    usual + alert as u16 + borders
+    others + numbers + wrapped_height(&alert, inside) + BORDERS
 }
+
+/// As in `weather_lines`
+const LONGEST_NUMBERS: &str = "Temperature: 100°F  │  Humidity: 100%  │  Wind: 100.0 mph";
 
 fn expanded_lines(app: &App) -> Vec<Line<'_>> {
     match &app.weather {
@@ -177,9 +183,7 @@ fn alert_lines(weather: &WeatherData) -> Vec<Line<'_>> {
         Style::from(warning).add_modifier(Modifier::BOLD),
     )];
     if !alert.description.is_empty() {
-        // Truncate long descriptions
-        let start: String = alert.description.chars().take(80).collect();
-        lines.push(Line::styled(start, warning));
+        lines.push(Line::styled(&alert.description, warning));
     }
     lines
 }

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!-- Headlines come from strangers, so nothing from elsewhere may load or run -->
 <meta http-equiv="Content-Security-Policy"
-  content="default-src 'none'; connect-src 'self'; img-src 'self'; manifest-src 'self'; script-src 'sha256-ynQfe/upHet74rO8N03Ge+5V4vVfMqAmc+IQcR8QgCc='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  content="default-src 'none'; connect-src 'self'; img-src 'self'; manifest-src 'self'; script-src 'sha256-PwvD8XOu6wZSvfSB3BJ3n/PEhPPuN5tEccvFp/B5Pfs='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0e1416" media="(prefers-color-scheme: dark)">
@@ -35,7 +35,8 @@ header {
 }
 .line { display: flex; align-items: center; gap: 12px; }
 h1 { font-size: 18px; margin: 0; flex: 1; white-space: nowrap; }
-#age { font-size: 13px; color: var(--quiet); }
+/* What is wrong and the age are below each other, as a closed phone has no room beside the title */
+#age { font-size: 13px; line-height: 1.25; white-space: pre; text-align: right; color: var(--quiet); }
 #age.old { color: var(--bad); font-weight: 600; }
 .controls { display: flex; gap: 8px; margin-top: 8px; }
 .choices { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
@@ -266,8 +267,8 @@ function status() {
   const fetched = today?.fetched === undefined ? today?.written ?? null : today.fetched;
   const old = fetched !== null && Date.now() - fetched > OLD;
   const when = !today ? "" : fetched === null ? "No news yet" : age(fetched);
-  $("age").textContent = trouble ? [trouble.word, when].filter(Boolean).join(" · ")
-    : (old ? "Out of date: " : "") + (when || "Loading");
+  $("age").textContent = trouble ? [trouble.word, when].filter(Boolean).join("\n")
+    : (old ? "Out of date\n" : "") + (when || "Loading");
   $("age").className = trouble || old ? "old" : "";
   // Not the age, which would be read out every minute
   if ($("trouble").textContent !== (trouble?.text ?? "")) $("trouble").textContent = trouble?.text ?? "";
@@ -333,7 +334,7 @@ async function news() {
     console.warn(error);
     return { word: "Offline", text: "Your computer does not answer. Is it on, and Tailscale too?" };
   }
-  if (!answer.ok) return { word: "Not updated", text: `Your computer answered with error ${answer.status}.` };
+  if (!answer.ok) return { word: "No update", text: `Your computer answered with error ${answer.status}.` };
   try {
     const next = await answer.json();
     if (!next.views.length) throw new Error("No views");
@@ -341,7 +342,7 @@ async function news() {
     return null;
   } catch (error) {
     console.error(error);
-    return { word: "Not updated", text: "The answer of your computer could not be read." };
+    return { word: "No update", text: "The answer of your computer could not be read." };
   }
 }
 async function load() {

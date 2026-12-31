@@ -4,18 +4,33 @@ use jiff::{SignedDuration, Timestamp};
 
 /// Format relative time for display
 pub(crate) fn format_relative_time(dt: Timestamp) -> String {
-    format_age(Timestamp::now() - dt)
+    in_words(short_age(dt))
 }
 
-fn format_age(diff: SignedDuration) -> String {
-    if diff < SignedDuration::from_mins(1) {
-        "just now".to_string()
-    } else if diff < SignedDuration::from_hours(1) {
-        format!("{}m ago", diff.as_mins())
-    } else if diff < SignedDuration::from_hours(24) {
-        format!("{}h ago", diff.as_hours())
+fn in_words(short: String) -> String {
+    match short.as_str() {
+        "now" => "just now".to_string(),
+        _ => format!("{short} ago"),
+    }
+}
+
+/// For a narrow column: four cells at most, until something is a thousand years old
+pub(crate) fn short_age(dt: Timestamp) -> String {
+    shorten(Timestamp::now() - dt)
+}
+
+fn shorten(age: SignedDuration) -> String {
+    let days = age.as_hours() / 24;
+    if age < SignedDuration::from_mins(1) {
+        "now".to_string()
+    } else if age < SignedDuration::from_hours(1) {
+        format!("{}m", age.as_mins())
+    } else if days < 1 {
+        format!("{}h", age.as_hours())
+    } else if days < 365 {
+        format!("{days}d")
     } else {
-        format!("{}d ago", diff.as_hours() / 24)
+        format!("{}y", days / 365)
     }
 }
 
@@ -37,10 +52,12 @@ mod tests {
             (SignedDuration::from_hours(23), "23h ago"),
             (SignedDuration::from_hours(24), "1d ago"),
             (SignedDuration::from_hours(47), "1d ago"),
-            (SignedDuration::from_hours(24 * 30), "30d ago"),
+            (SignedDuration::from_hours(24 * 364), "364d ago"),
+            (SignedDuration::from_hours(24 * 365), "1y ago"),
+            (SignedDuration::from_hours(24 * 365 * 12), "12y ago"),
         ];
         for (age, expected) in cases {
-            assert_eq!(format_age(age), expected);
+            assert_eq!(in_words(shorten(age)), expected);
         }
     }
 }

@@ -47,7 +47,7 @@ test("old data says so", () => {
   });
   return inBrowser({ news }, async ({ $, all, wait, equal }) => {
     await wait("news", () => all("#news li").length);
-    equal($("#age").textContent, "Out of date: 5h ago");
+    equal($("#age").textContent, "Out of date\n5h ago");
     equal($("#alert").textContent, "⚠ Flood Warning (3h ago)");
     equal(all(".round:first-child > span").map(fact => fact.textContent),
       ["73°F Sunny, Boston, MA (3h ago)", "MSFT 150.00 +1.50% (3h ago)", "ZZZ – "]);
@@ -74,18 +74,19 @@ test("a failure is named, keeps the stories and outlives a tap", () => inBrowser
     const wake = () => page.document.dispatchEvent(new page.Event("visibilitychange"));
     const failures = {
       off: ["Offline", "Your computer does not answer. Is it on, and Tailscale too?"],
-      error: ["Not updated", "Your computer answered with error 502."],
-      nonsense: ["Not updated", "The answer of your computer could not be read."],
+      error: ["No update", "Your computer answered with error 502."],
+      nonsense: ["No update", "The answer of your computer could not be read."],
     };
     for (const [how, [word, text]] of Object.entries(failures)) {
       await answer(how);
       wake();
       await wait(how, () => $("#trouble").textContent === text);
       all("#views button")[0].click();
-      equal($("#age").textContent, `${word} · 20m ago`);
+      equal($("#age").textContent, `${word}\n20m ago`);
       equal($("#problems li").textContent, text);
       equal(all("#news li").length, 2);
-      if ($("header .line").scrollWidth > $("header .line").clientWidth) throw new Error("too wide");
+      const line = $("header .line");
+      equal([line.scrollWidth > line.clientWidth, line.clientHeight > 44], [false, false]);
     }
     await answer("news");
     wake();
