@@ -44,7 +44,7 @@ const LEAST_NEWS: u16 = 4;
 ///
 /// Sizes follow the terminal, the number of stocks and what the user opened, so panels do not
 /// move with a refresh or the selection. There are two exceptions: a stock that a headline adds
-/// to the watchlist, and a weather alert while the weather is open.
+/// to the watchlist, and a weather alert, or a failed check for one, while the weather is open.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);

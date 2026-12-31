@@ -45,8 +45,8 @@ their content:
 - `w` opens the whole weather in a panel of its own, which covers nothing.
 - Sizes follow the terminal, the number of stocks and `w`, so panels do not move with a refresh
   or the selection. There are two exceptions: a stock that a headline adds to the watchlist, and
-  a weather alert, which enlarges the weather panel while that is open. Two stories always stay
-  in sight.
+  a weather alert or a failed check for one, which enlarges the weather panel while that is open.
+  Two stories always stay in sight.
 
 The phone page follows the same idea: two equal columns of stories on an open phone, and the
 weather and stocks in one line above them. That line drifts to the left, so all of it is seen
