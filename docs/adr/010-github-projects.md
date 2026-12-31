@@ -26,7 +26,7 @@ GitHub, are looked for everywhere, and need no account.
 
 The view is the fourth one that `m` reaches, and only if it is set up. It orders stories by
 the formula of [ADR 009](009-feed-ranking.md), keeps no places for discovery, and names the
-project under the news. The projects do not change the other views, whose topics the reader
+project of the selected story. The projects do not change the other views, whose topics the reader
 sets.
 
 Of issues #10 and #11, two requests are not built: editing the filters in the app, and a

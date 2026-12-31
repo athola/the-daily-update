@@ -21,9 +21,10 @@ phone over HTTPS, inside the reader's private network.
 
 The app itself is reached through **`ttyd` and `tmux`**, on the same address under `/terminal`.
 `ttyd` listens on a socket that only the reader's account can open, and refuses requests
-without the header in which Tailscale names the sender. `tmux` keeps one app running, so opening the page again fetches
-nothing. All its keys are removed, so it opens no shell, and it ends with the app. The page
-around it has buttons for the missing keys.
+without the header in which Tailscale names the sender. `tmux` keeps one app running, so
+opening the page again fetches nothing. All its keys are removed, so it opens no shell, and it
+ends with the app. It does not start if the file that removes them is missing. The page around
+it has buttons for the missing keys.
 
 The widget is a **script for [Scriptable](https://scriptable.app/)**, a free app, and reads
 `today.json`. The reader enters the address on the phone, so it is in no file.
@@ -40,7 +41,8 @@ left out of them, since such a message can hold anything.
 - **A web server in the app**: could answer live, but would need its own login, certificates
   and a program that always runs.
 - **A native app with WidgetKit**: the best widget, but needs a Mac, and without a paid Apple
-  account it [stops after 7 days](https://developer.apple.com/support/compare-memberships/).
+  account it
+  [stops after 7 days](https://developer.apple.com/help/account/basics/about-your-developer-account).
 - **A widget in the Claude app**: needs no other app, but
   fetches from port 443 only, which often belongs to another service already.
 - **Publishing the page on the internet**: works without Tailscale, but shows the reader's
@@ -54,9 +56,13 @@ left out of them, since such a message can hold anything.
 
 ### Negative
 - The computer has to be on, and the phone needs Tailscale switched on
-- The page can be 30 minutes old. It says so after 2 hours.
-- Everyone whom the Tailscale access rules let in sees the page and shares the one running app
+- The page can be 30 minutes old. It always shows its age, and "Out of date" after 2 hours.
+- Everyone whom the Tailscale access rules let in sees the page and shares the one running app.
+  Devices with a tag have no user, so they can read the page but not use the app.
+- The user services run without a login only after `loginctl enable-linger`
 - The service files are for Linux with systemd only
 
 ### Neutral
-- The page and the running app each fetch for themselves, and share the database
+- The page and the running app share the database. The app shows what the timer stored, and
+  fetches by itself only at the start and for `r`. Both count towards the same limits: the timer
+  makes 48 of the 100 requests a day that NewsAPI allows.

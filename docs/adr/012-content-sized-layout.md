@@ -5,8 +5,8 @@ Accepted
 
 ## Context
 News and stocks used to share the height 10 to 9, whatever they had to say. A stock card holds
-three lines, so with three stocks a third to two thirds of the screen was blank, the more the
-larger the terminal. The weather floated over the stocks and hid part of them. Long headlines
+three lines, so with three stocks a third to two thirds of the stocks panel was blank, the more
+the larger the terminal. That was 20 to 36 percent of the whole screen. The weather floated over the stocks and hid part of them. Long headlines
 pushed the age and the points of a story off the screen, which are what tells stories apart.
 
 What others found:
@@ -38,16 +38,19 @@ their content:
 - A story is a row of aligned columns. The headline is shortened, and what follows it stays.
   Wider terminals add points, source, comments and the reason, in that order.
 - The story panel has the whole headline, the numbers, the reason and the address. Where it
-  does not fit, one line under the news starts with the reason.
-- Stocks are rows that continue in a second column, so more than six are visible.
+  does not fit, one line under the news goes on where the headline was cut off, followed by the
+  reason.
+- Stocks are rows that continue in a second column. The panel is high enough for six of them on
+  every usual terminal, as before, and shows more where there is width for more columns.
 - `w` opens the whole weather in a panel of its own, which covers nothing.
-- Sizes follow the terminal, the watchlist and `w`. They do not follow what was fetched or
-  selected, so panels do not move by themselves. Only a weather alert enlarges the weather
-  panel, while that is open.
+- Sizes follow the terminal, the number of stocks and `w`, so panels do not move with a refresh
+  or the selection. There are two exceptions: a stock that a headline adds to the watchlist, and
+  a weather alert, which enlarges the weather panel while that is open. Two stories always stay
+  in sight.
 
 The phone page follows the same idea: two equal columns of stories on an open phone, and the
 weather and stocks in one line above them. That line drifts to the left, so all of it is seen
-without a touch. A swipe moves it faster, a tap pauses it, and it stands still for readers who
+without a touch. A swipe moves it faster, a tap or its button pauses it, and it stands still for readers who
 turned on reduced motion.
 
 ### Alternatives considered
@@ -76,7 +79,10 @@ With 50 stories and 3 stocks:
 | 200×50 | 23 | 40 |
 
 ### Negative
-- Long headlines are shortened in the list. Selecting one shows it in full.
+- Long headlines are shortened in the list. Selecting one shows it in full, except for very long
+  ones where the story panel does not fit.
+- With more than three stocks in a narrow terminal, or five in one of 100 to 107 columns, the
+  news has up to three lines less than in the table
 - Very wide terminals still have much room beside short headlines
 
 ### Neutral
