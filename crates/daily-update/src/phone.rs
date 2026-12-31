@@ -271,6 +271,45 @@ mod tests {
         App::new(config, db, TimeZone::UTC)
     }
 
+    /// The names of all fields, also in the first item of each list
+    fn shape(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let fields = fields.iter();
+                fields
+                    .map(|(name, value)| (name.clone(), shape(value)))
+                    .collect()
+            }
+            Value::Array(items) => items.first().map(shape).into_iter().collect(),
+            _ => Value::Null,
+        }
+    }
+
+    #[test]
+    fn the_buttons_of_the_terminal_page_are_keys_of_the_app() {
+        let mut app = app("", |_, _| ());
+        app.help_open = true;
+        let backend = ratatui::backend::TestBackend::new(80, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| ui::layout::render(frame, &app))
+            .unwrap();
+        let help = terminal.backend().to_string();
+
+        let page = include_str!("../phone/terminal.html");
+        // ["View", "m", "View: the next"]
+        let buttons = page.split("[\"").skip(1);
+        let keys = buttons.filter_map(|button| button.split("\", \"").nth(1));
+        let keys: Vec<&str> = keys.filter(|key| key.trim().len() == 1).collect();
+        assert_eq!(keys.len(), 7, "{keys:?}");
+        for key in keys {
+            assert!(
+                help.contains(&format!("│{key}   ")),
+                "{key} is not in\n{help}"
+            );
+        }
+    }
+
     fn json_of(app: &App) -> Value {
         serde_json::to_value(today(app, Vec::new())).unwrap()
     }
@@ -340,6 +379,10 @@ mod tests {
         });
 
         let mut today = json_of(&app);
+        // The tests of the page and the widget use this file
+        let sample = include_str!("../tests/phone/today.json");
+        assert_eq!(shape(&today), shape(&serde_json::from_str(sample).unwrap()));
+
         let written = today["written"].take().as_i64().unwrap();
         // The clock can be set back in the meantime
         assert!((written - start).abs() < 60_000, "{written}");

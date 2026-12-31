@@ -1,0 +1,2 @@
+# The pages allow their script by its hash, which other line ends would change
+crates/daily-update/phone/*.html text eol=lf
